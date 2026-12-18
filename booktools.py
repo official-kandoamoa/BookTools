@@ -1,0 +1,5679 @@
+#!/usr/bin/env python3
+"""
+booktools.py - five small tools for ebooks and PDFs in one file.
+
+    python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
+    python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
+    python booktools.py merge-pdfs   a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
+    python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
+    python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
+    python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
+    python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
+
+Every command has its own help, with all options and examples:
+    python booktools.py merge-epubs --help
+
+Needs Python 3.8+. A command needs only what it uses:
+    merge-epubs    nothing (standard library); Pillow is optional, to convert WebP covers
+    merge-pdfs     pip install pypdf
+    unlock-pdfs    pip install pikepdf
+    rename-epubs   nothing (standard library)
+    serve          nothing (standard library)
+
+Original files are never modified by any command (rename-epubs only changes file names; serve only reads).
+"""
+from __future__ import annotations
+
+import sys
+
+if sys.version_info < (3, 8):  # checked before anything newer is imported or used
+    sys.exit(
+        'error: booktools.py needs Python 3.8 or newer '
+        f'(this is {sys.version_info[0]}.{sys.version_info[1]}). Install a newer Python and run '
+        'it with that, e.g. "python3.11 booktools.py serve book.epub".'
+    )
+
+import argparse
+import bisect
+import configparser
+import csv
+import datetime
+import difflib
+import errno
+import getpass
+import glob
+import hashlib
+import html
+import html.entities as html_entities
+import mimetypes
+import os
+import posixpath
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import traceback
+import unicodedata
+import uuid
+import webbrowser
+import zipfile
+import zlib
+import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from html import unescape as html_unescape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import List, NamedTuple, Optional
+from urllib.parse import quote, unquote, urlsplit
+from xml.sax.saxutils import escape, quoteattr
+
+PROG = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "booktools.py"
+
+# The two PDF libraries are only imported when a command needs them, so the EPUB commands work without them.
+PdfReader = PdfWriter = PdfReadError = None
+pikepdf = None
+
+
+def require_pypdf():
+    global PdfReader, PdfWriter, PdfReadError
+    if PdfReader is None:
+        try:
+            from pypdf import PdfReader as _reader, PdfWriter as _writer
+            from pypdf.errors import PdfReadError as _error
+        except ImportError:
+            sys.exit("error: this command needs pypdf. Install it with:  pip install pypdf")
+        PdfReader, PdfWriter, PdfReadError = _reader, _writer, _error
+
+
+def require_pikepdf():
+    global pikepdf
+    if pikepdf is None:
+        try:
+            import pikepdf as _pikepdf
+        except ImportError:
+            sys.exit("Missing dependency. Install it with:  pip install pikepdf")
+        pikepdf = _pikepdf
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------- small helpers
+
+def local(tag):
+    """'{namespace}name' -> 'name'."""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def natural_key(name):
+    """Sort key that puts 'ebook 2' before 'ebook 10'."""
+    return [int(p) if i % 2 else p.casefold() for i, p in enumerate(re.split(r"(\d+)", name))]
+
+
+def unique(values):
+    seen, out = set(), []
+    for value in values:
+        if value and value.casefold() not in seen:
+            seen.add(value.casefold())
+            out.append(value)
+    return out
+
+
+def same_file(a, b):
+    """True if two paths name the same file (also across symlinks and, where the system ignores it, letter case)."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+SORT_MODES = ("natural", "name")
+
+
+def sort_key(mode):
+    """How file names are put in order. 'natural' counts numbers as numbers (part 2 comes before part 10);
+    'name' is plain alphabetical order, letter by letter (part 10 comes before part 2)."""
+    if mode == "natural":
+        return lambda name: (natural_key(name), name)
+    return lambda name: (name.casefold(), name)
+
+
+def files_in_folder(folder, extension, sort="natural", reverse=False, skip=None):
+    """The files of one type directly inside `folder` (not in its sub-folders), in order.
+
+    Hidden files (names that start with a dot, such as the '._x.pdf' copies macOS leaves behind) and the
+    file `skip` (the output file, so a merge is never fed its own result) are left out."""
+    try:
+        names = os.listdir(folder)
+    except OSError as exc:
+        raise ValueError(f"cannot read the folder {folder}: {exc.strerror or exc}")
+    found = sorted((n for n in names
+                    if n.lower().endswith(extension) and not n.startswith(".")
+                    and os.path.isfile(os.path.join(folder, n))),
+                   key=sort_key(sort), reverse=reverse)
+    paths = [os.path.normpath(os.path.join(folder, n)) for n in found]
+    return [p for p in paths if not (skip and same_file(p, skip))]
+
+
+def gather_inputs(arguments, extension, sort="natural", reverse=False, skip=None):
+    """Turn what was typed on the command line into the list of files to merge.
+
+    A file stands for itself and keeps the place where it was typed. A folder stands for every file of that
+    type inside it, in the chosen order. A pattern such as part*.pdf (which Windows does not expand by itself)
+    stands for the files that match it, in the chosen order. With nothing typed, the current folder is used.
+    Returns (files, expanded); `expanded` is True when anything came from a folder or a pattern."""
+    files, expanded = [], False
+    for argument in arguments or ["."]:
+        if os.path.isdir(argument):
+            files += files_in_folder(argument, extension, sort, reverse, skip)
+            expanded = True
+        elif not os.path.exists(argument) and any(c in argument for c in "*?["):
+            matches = [m for m in glob.glob(argument)
+                       if os.path.isfile(m) and m.lower().endswith(extension)
+                       and not os.path.basename(m).startswith(".") and not (skip and same_file(m, skip))]
+            if not matches:
+                raise ValueError(f"no {extension} files match: {argument}")
+            files += sorted(matches, key=sort_key(sort), reverse=reverse)
+            expanded = True
+        else:
+            files.append(argument)
+    return files, expanded
+
+
+def announce_files(files, expanded, args):
+    """Show the order the files will be merged in (when they came from a folder, or with --dry-run).
+
+    Returns an exit code if the run should stop here (--dry-run, or the answer was 'no'), else None."""
+    if not (expanded or args.dry_run):
+        return None
+    if expanded:
+        how = ("sorted by name, numbers counted as numbers (part 2 before part 10)" if args.sort == "natural"
+               else "sorted by name, letter by letter (part 10 before part 2)")
+        print(f"{len(files)} files, {how}{', last to first' if args.reverse else ''}:")
+    else:
+        print(f"{len(files)} files, in the order given:")
+    for n, name in enumerate(files, 1):
+        print(f"  {n}. {name}")
+    if args.dry_run:
+        print("(preview only - nothing was merged)")
+        return 0
+    if expanded and not args.yes and sys.stdin.isatty():
+        try:
+            answer = input("Continue? [Y/n] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() in ("n", "no"):
+            return 1
+    return None
+
+
+def add_folder_options(parser):
+    """The options that decide which files of a folder are merged, and in which order."""
+    parser.add_argument("--sort", choices=SORT_MODES, default="natural",
+                        help="order of the files found in a folder: 'natural' (default) counts numbers as numbers, "
+                             "so part 2 comes before part 10; 'name' is plain alphabetical order, so part 10 "
+                             "comes before part 2")
+    parser.add_argument("--reverse", action="store_true", help="put the files found in a folder in the opposite order")
+    parser.add_argument("--dry-run", action="store_true", help="only show the order the files would be merged in")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="do not ask for confirmation before merging the files of a folder")
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+def warn(msg: str) -> None:
+    print(f"[warn] {msg}", file=sys.stderr)
+
+
+def make_console_safe() -> None:
+    """Never crash on odd characters in file names (e.g. cp1252 consoles)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# merge-epubs
+# ---------------------------------------------------------------------------
+
+MERGE_EPUBS_HELP = r"""
+merge-epubs: merge two or more EPUB files into a single EPUB.
+
+Needs Python 3.8+ and nothing else (standard library only). Pillow (pip install pillow) or the 'dwebp' tool
+is optional: with one of them a cover image stored as WebP is converted to PNG, see the note near the end of this text.
+
+Examples
+    python booktools.py merge-epubs "ebook 1.epub" "ebook 2.epub"
+    python booktools.py merge-epubs vol1.epub vol2.epub vol3.epub -o omnibus.epub -t "The Complete Saga" -d "All three volumes."
+    python booktools.py merge-epubs                    # merges every .epub in the current folder (asks first)
+    python booktools.py merge-epubs "D:\My Books\Saga" # merges every .epub in the folder you name
+    python booktools.py merge-epubs Saga --sort name   # plain alphabetical order instead of number order
+    python booktools.py merge-epubs Saga --dry-run     # only shows the order, merges nothing
+    python booktools.py merge-epubs Saga "extra.epub"  # a folder, then one more book at the end
+
+What the merged book looks like
+  * The books follow each other in the order you list them. A folder you name (or the current folder, when
+    you name nothing) stands for all the .epub files directly inside it, in name order: by default numbers
+    count as numbers ("book 2" before "book 10"); --sort name gives plain alphabetical order ("book 10"
+    before "book 2"); --reverse turns the order around. Names starting with a dot are skipped, and so is the
+    output file. A pattern like "vol*.epub" works too (Windows does not expand it for you). --dry-run only
+    shows the order; -y skips the question before a whole folder is merged.
+  * Every book keeps its own CSS, fonts, images and internal links: its files go into their own sub-folder
+    (book1/, book2/, ...), keeping their relative layout, so identical file names (cover.jpg, style.css)
+    cannot clash.
+  * The table of contents has one entry per book. Under it come a "Cover" link, a "Description" chapter and
+    a "Details" page (when the book has a cover image, a description, or details such as author, publisher,
+    subjects, date, ISBN or rights, respectively), followed by that book's own chapters, nested as they were
+    in the original book. A book that has none of these simply gets none of these pages. A book that has no
+    table of contents of its own gets one entry per section. No separate cover page is generated when a book
+    already opens with its own; in that case the description and details pages follow that cover. The labels
+    ("Cover", "Description", "Details", "Author", ...) are translated for common languages, following each
+    book's own language.
+    --flat-toc puts all chapters on a single level instead, without book entries and without the generated
+    cover and description pages (neither in the contents nor in the reading order).
+  * Metadata is combined: authors and contributors (with their roles and sort names), languages, publishers,
+    subjects, rights, the first publication date and any ISBNs. The title is "Title 1 + Title 2" unless
+    you give one with -t; each book's own title also stays in the contents list. Descriptions are kept too: one
+    the books share (or the only one there is) is used as it is, different ones are all kept and labelled with
+    their book's title; -d sets your own (-d "" leaves the description out). The cover comes from the first
+    book that has one; --cover N prefers the N-th book. Series information is not carried over (a warning
+    says so).
+  * The result is EPUB 3 if any input is EPUB 3, otherwise EPUB 2. A legacy NCX contents file is always
+    included, so older readers work as well.
+
+Your original files are only read, never modified. An existing output file is only replaced after
+confirmation (or with --force). Set SOURCE_DATE_EPOCH for byte-identical rebuilds.
+
+What is changed inside a book's files (everything else is copied byte for byte):
+  * Cover repair: some books keep WebP data in a file called cover.png (or declare the wrong image type).
+    Several readers (MuPDF-based ones, for example) cannot show WebP/AVIF and print "[image]" instead. The
+    script checks the real bytes of each cover: WebP/AVIF is converted to PNG when Pillow is installed (the
+    file gets a .png extension and the book's own references to it are updated), otherwise a warning is
+    printed; a wrong declared image type is corrected.
+  * Root-absolute links: a link such as src="/OEBPS/images/a.png" points into the original archive. It is
+    rewritten to the file's new location (links inside XHTML, CSS and SVG files only).
+"""
+
+
+NS_DC = "http://purl.org/dc/elements/1.1/"
+
+
+NS_OPF = "http://www.idpf.org/2007/opf"
+
+
+NS_OPS = "http://www.idpf.org/2007/ops"
+
+
+NCX_TYPE = "application/x-dtbncx+xml"
+
+
+# The only two "encryption" schemes that are really just font obfuscation (not DRM):
+FONT_IDPF = "http://www.idpf.org/2008/embedding"
+
+
+FONT_ADOBE = "http://ns.adobe.com/pdf/enc#RC"
+
+
+# Files that sometimes ride along in an EPUB archive without being part of the book (no warning for these):
+JUNK_FILES = {".DS_Store", "Thumbs.db", "iTunesMetadata.plist", "iTunesArtwork", "calibre_bookmarks.txt"}
+
+
+# Refuse to unpack absurdly large books (guards against zip bombs; the merge holds one file in memory at a time).
+MAX_UNPACKED_BYTES = 4 * 1024 ** 3
+
+
+# EPUB 3 metadata that the merged book cannot carry over (reported once per book as a warning):
+DROPPED_META_PROPERTIES = {"belongs-to-collection", "collection-type", "group-position",
+                           "media:duration", "media:active-class", "media:playback-active-class", "media:narrator"}
+
+
+DROPPED_META_NAMES = {"calibre:series", "calibre:series_index"}
+
+
+XHTML_TYPE = "application/xhtml+xml"
+
+
+XHTML11_DOCTYPE = ('<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
+                   '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">')
+
+
+# Files whose text may contain links that have to be rewritten:
+TEXT_TYPES = (XHTML_TYPE, "text/html", "text/css", "image/svg+xml")
+
+
+ABSOLUTE_LINK = re.compile(
+    r"""(?P<pre>\b(?:href|src|poster|data|xlink:href)\s*=\s*["']|url\(\s*["']?|@import\s+["'])"""
+    r"""/(?!/)(?P<path>[^"'()\s#?<>]+)""", re.I)
+
+
+CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+
+
+class EpubError(Exception):
+    """A problem with an input book that makes merging impossible."""
+
+
+class Labels(NamedTuple):
+    """The few words the script adds to a book itself."""
+    cover: str
+    description: str
+    section: str
+    contents: str
+    details: str
+    author: str
+    contributor: str
+    publisher: str
+    subjects: str
+    language: str
+    published: str
+    isbn: str
+    rights: str
+
+
+LABELS = {
+    "en": Labels("Cover", "Description", "Section", "Contents", "Details", "Author", "Contributor", "Publisher", "Subjects", "Language", "Published", "ISBN", "Rights"),
+    "de": Labels("Cover", "Beschreibung", "Abschnitt", "Inhalt", "Details", "Autor", "Mitwirkende", "Verlag", "Themen", "Sprache", "Erschienen", "ISBN", "Rechte"),
+    "fr": Labels("Couverture", "Description", "Section", "Table des matières", "Détails", "Auteur", "Contributeur", "Éditeur", "Sujets", "Langue", "Publication", "ISBN", "Droits"),
+    "es": Labels("Portada", "Descripción", "Sección", "Contenido", "Detalles", "Autor", "Colaborador", "Editorial", "Temas", "Idioma", "Publicado", "ISBN", "Derechos"),
+    "it": Labels("Copertina", "Descrizione", "Sezione", "Indice", "Dettagli", "Autore", "Collaboratore", "Editore", "Argomenti", "Lingua", "Pubblicato", "ISBN", "Diritti"),
+    "pt": Labels("Capa", "Descrição", "Seção", "Conteúdo", "Detalhes", "Autor", "Colaborador", "Editora", "Assuntos", "Idioma", "Publicado", "ISBN", "Direitos"),
+    "nl": Labels("Omslag", "Beschrijving", "Sectie", "Inhoud", "Details", "Auteur", "Bijdrager", "Uitgever", "Onderwerpen", "Taal", "Gepubliceerd", "ISBN", "Rechten"),
+    "sv": Labels("Omslag", "Beskrivning", "Avsnitt", "Innehåll", "Detaljer", "Författare", "Medverkande", "Förlag", "Ämnen", "Språk", "Utgiven", "ISBN", "Rättigheter"),
+    "da": Labels("Omslag", "Beskrivelse", "Afsnit", "Indhold", "Detaljer", "Forfatter", "Bidragyder", "Forlag", "Emner", "Sprog", "Udgivet", "ISBN", "Rettigheder"),
+    "no": Labels("Omslag", "Beskrivelse", "Avsnitt", "Innhold", "Detaljer", "Forfatter", "Bidragsyter", "Forlag", "Emner", "Språk", "Utgitt", "ISBN", "Rettigheter"),
+    "nb": Labels("Omslag", "Beskrivelse", "Avsnitt", "Innhold", "Detaljer", "Forfatter", "Bidragsyter", "Forlag", "Emner", "Språk", "Utgitt", "ISBN", "Rettigheter"),
+    "fi": Labels("Kansi", "Kuvaus", "Osa", "Sisällys", "Tiedot", "Kirjoittaja", "Avustaja", "Kustantaja", "Aiheet", "Kieli", "Julkaistu", "ISBN", "Oikeudet"),
+    "pl": Labels("Okładka", "Opis", "Sekcja", "Spis treści", "Szczegóły", "Autor", "Współtwórca", "Wydawca", "Tematy", "Język", "Data wydania", "ISBN", "Prawa"),
+    "cs": Labels("Obálka", "Popis", "Oddíl", "Obsah", "Podrobnosti", "Autor", "Přispěvatel", "Nakladatel", "Témata", "Jazyk", "Vydáno", "ISBN", "Práva"),
+    "ru": Labels("Обложка", "Описание", "Раздел", "Содержание", "Сведения", "Автор", "Участник", "Издатель", "Темы", "Язык", "Опубликовано", "ISBN", "Права"),
+    "tr": Labels("Kapak", "Açıklama", "Bölüm", "İçindekiler", "Ayrıntılar", "Yazar", "Katkıda bulunan", "Yayıncı", "Konular", "Dil", "Yayın tarihi", "ISBN", "Haklar"),
+    "ja": Labels("表紙", "説明", "セクション", "目次", "詳細", "著者", "寄稿者", "出版社", "主題", "言語", "出版日", "ISBN", "権利"),
+    "zh": Labels("封面", "简介", "章节", "目录", "详情", "作者", "贡献者", "出版社", "主题", "语言", "出版日期", "ISBN", "版权"),
+}
+
+
+def labels_for(lang):
+    """The labels for a language code such as 'de', 'de-AT' or 'pt_BR' (English when unknown)."""
+    primary = (lang or "en").lower().replace("_", "-").split("-")[0]
+    return LABELS.get(primary, LABELS["en"])
+
+
+def text_of(el):
+    """All text inside an element, whitespace normalised."""
+    return " ".join("".join(el.itertext()).split())
+
+
+def block_text(el):
+    """Like text_of, but keeps line breaks (descriptions often consist of several paragraphs)."""
+    raw = "".join(el.itertext()).replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(" ".join(line.split()) for line in raw.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def parse_xml(data):
+    return ET.fromstring(data.lstrip())
+
+
+def is_external(href):
+    return re.match(r"[A-Za-z][A-Za-z0-9+.\-]*:", href) is not None
+
+
+def make_id(prefix, original):
+    return re.sub(r"[^A-Za-z0-9_.\-]", "_", f"{prefix}_{original}")
+
+
+def reserve_id(used, base):
+    """`base`, or `base_2`, `base_3` ... if that is taken; the result is recorded in `used`."""
+    new_id, count = base, 1
+    while new_id in used:
+        count += 1
+        new_id = f"{base}_{count}"
+    used.add(new_id)
+    return new_id
+
+
+def attrs(pairs):
+    """{'id': 'x', 'href': 'y'} -> id="x" href="y" (empty values are left out)."""
+    return " ".join(f"{k}={quoteattr(v)}" for k, v in pairs.items() if v)
+
+
+def count_nodes(nodes):
+    return sum(1 + count_nodes(n.children) for n in nodes)
+
+
+def depth(nodes):
+    return max((1 + depth(n.children) for n in nodes), default=0)
+
+
+def common_root(items):
+    """The folder that all of a book's files share (so it can be dropped from their new paths)."""
+    folders = [posixpath.dirname(i.path) for i in items if i.media_type != NCX_TYPE]
+    if not folders:
+        return ""
+    try:
+        return posixpath.commonpath(folders)
+    except ValueError:
+        return ""
+
+
+def normalize_isbn(value, scheme=""):
+    """'urn:isbn:978-3-16-148410-0' / 'ISBN 3161484100' / (scheme ISBN) -> 'urn:isbn:...', or None."""
+    bare = re.sub(r"(?i)^(urn:isbn:|isbn[:\s]*)", "", value.strip())
+    digits = re.sub(r"[\s-]", "", bare)
+    if not re.fullmatch(r"\d{9}[\dXx]|\d{13}", digits):
+        return None
+    marked = scheme.lower() == "isbn" or bare != value.strip()
+    if marked or (len(digits) == 13 and digits.startswith(("978", "979"))):
+        return "urn:isbn:" + digits.upper()
+    return None
+
+
+def deobfuscate(data, algorithm, identifier):
+    """Undo EPUB font obfuscation.
+
+    The obfuscation key is derived from the book's identifier. A merged book gets a new identifier,
+    so the fonts are stored de-obfuscated (which every reader accepts)."""
+    if algorithm == FONT_IDPF:
+        key = hashlib.sha1(re.sub(r"[ \t\r\n]", "", identifier).encode("utf-8")).digest()
+        size = 1040
+    else:  # Adobe scheme: the key is the book's UUID
+        try:
+            key = bytes.fromhex(re.sub(r"(?i)^urn:uuid:|-|\s", "", identifier))
+        except ValueError:
+            key = b""
+        if len(key) != 16:
+            raise EpubError("a font is obfuscated with Adobe's scheme but the book's identifier is not a UUID")
+        size = 1024
+    head = bytes(b ^ key[i % len(key)] for i, b in enumerate(data[:size]))
+    return head + data[size:]
+
+
+IMAGE_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif",
+               "webp": "image/webp", "avif": "image/avif"}
+
+
+NEEDS_CONVERSION = ("webp", "avif")     # formats many readers (e.g. MuPDF) cannot display
+
+
+def sniff_image(data):
+    """The real image format of some bytes ('png', 'jpeg', 'gif', 'webp', 'avif'), or None."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:4] == b"GIF8":
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
+        return "avif"
+    return None
+
+
+def image_to_png(data):
+    """Convert image bytes to PNG with Pillow (an optional dependency; raises ImportError without it)."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    has_alpha = img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
+    out = io.BytesIO()
+    img.convert("RGBA" if has_alpha else "RGB").save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def convert_to_png(data, kind):
+    """Image bytes -> PNG bytes. Uses Pillow; when Pillow is missing or was built without WebP support, a WebP
+    is converted with the 'dwebp' command line tool instead (Termux: pkg install libwebp), if there is one."""
+    try:
+        return image_to_png(data)
+    except Exception:
+        exe = shutil.which("dwebp") if kind == "webp" else None
+        if not exe:
+            raise
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "in.webp"), os.path.join(tmp, "out.png")
+            with open(src, "wb") as fh:
+                fh.write(data)
+            result = subprocess.run([exe, src, "-o", dst], capture_output=True)
+            if result.returncode != 0 or not os.path.exists(dst):
+                raise
+            with open(dst, "rb") as fh:
+                return fh.read()
+
+
+# --------------------------------------------------------------------------- data classes
+
+@dataclass
+class Item:
+    """One <item> of a book's manifest."""
+    id: str
+    path: str                       # where the file lives inside the source EPUB
+    media_type: str
+    properties: list
+    fallback: Optional[str] = None
+    overlay: Optional[str] = None
+
+
+@dataclass
+class SpineRef:
+    idref: str
+    linear: Optional[str] = None
+    properties: Optional[str] = None
+
+
+@dataclass
+class TocNode:
+    """A table-of-contents entry as found in a source book."""
+    title: str
+    path: Optional[str] = None      # file inside the source EPUB (None = heading without a link)
+    frag: str = ""
+    children: list = field(default_factory=list)
+
+
+@dataclass
+class OutNode:
+    """A table-of-contents entry of the merged book (href is relative to the OEBPS folder)."""
+    title: str
+    href: str
+    children: list = field(default_factory=list)
+
+
+@dataclass
+class Person:
+    """An author or contributor, with the role (a MARC relator code such as 'aut') and sort name if known."""
+    name: str
+    role: str = ""
+    file_as: str = ""
+
+
+# --------------------------------------------------------------------------- reading a book
+
+class Book:
+    def __init__(self, file, index):
+        self.file = file
+        self.index = index                  # 1-based position in the merge
+        self.prefix = f"book{index}"        # sub-folder inside the merged EPUB
+        self.warnings = []
+        self._toc = None
+        try:
+            self.zf = zipfile.ZipFile(file)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise EpubError(f"{file}: cannot be opened as an EPUB ({exc})")
+        self.names = {i.filename for i in self.zf.infolist() if not i.filename.endswith("/")}
+        self.guide_cover = None             # path of the image/page named by <guide><reference type="cover">
+        self._dropped_meta = False
+        try:
+            if sum(i.file_size for i in self.zf.infolist()) > MAX_UNPACKED_BYTES:
+                raise EpubError(f"{file}: the unpacked book is larger than "
+                                f"{MAX_UNPACKED_BYTES // 1024 ** 3} GiB, refusing to merge it")
+            self._read_package()
+            self._read_encryption()
+            self._check_contents()
+        except Exception:
+            self.zf.close()
+            raise
+
+    # -- basics ---------------------------------------------------------------------------------
+    @property
+    def title(self):
+        return (self.meta.get("title") or [os.path.splitext(os.path.basename(self.file))[0]])[0]
+
+    @property
+    def lang(self):
+        return (self.meta.get("language") or ["en"])[0]
+
+    @property
+    def words(self):
+        """The labels in this book's language."""
+        return labels_for(self.lang)
+
+    def _xml(self, name):
+        try:
+            return parse_xml(self.zf.read(name))
+        except KeyError:
+            raise EpubError(f"{self.file}: '{name}' is missing, so this is not a valid EPUB")
+        except ET.ParseError as exc:
+            raise EpubError(f"{self.file}: cannot parse '{name}' ({exc})")
+
+    def resolve(self, base, href):
+        """Turn a link found inside file `base` into (path inside the archive, fragment without '#')."""
+        href, _, frag = href.partition("#")
+        if not href:
+            return base, frag
+        folder = posixpath.dirname(base)
+        decoded = posixpath.normpath(posixpath.join(folder, unquote(href)))
+        raw = posixpath.normpath(posixpath.join(folder, href))
+        return (raw if raw in self.names and decoded not in self.names else decoded), frag
+
+    # -- package document (.opf) ------------------------------------------------------------------
+    def _read_package(self):
+        container = self._xml("META-INF/container.xml")
+        rootfile = next((e for e in container.iter() if local(e.tag) == "rootfile" and e.get("full-path")), None)
+        if rootfile is None:
+            raise EpubError(f"{self.file}: container.xml does not point to a package (.opf) file")
+        self.opf_path = posixpath.normpath(unquote(rootfile.get("full-path")))
+        opf = self._xml(self.opf_path)
+
+        self.version = opf.get("version", "2.0")
+        self.meta = {}              # Dublin Core element name -> [values]
+        self.identifiers = []       # [(id attribute, value)]
+        self.isbns = []             # ['urn:isbn:...']
+        self.people = {"creator": [], "contributor": []}
+        self._raw_people = []       # (kind, id, name, role, file-as) as written in the package
+        self._refines = {}          # element id -> {"role": ..., "file-as": ...} (EPUB 3 <meta refines="#id">)
+        self.cover_meta = None      # EPUB 2 style <meta name="cover" content="item id">
+        self.items = {}             # manifest id -> Item
+        self.spine = []
+        self.spine_toc = None
+        self._remote = []
+        for section in opf:
+            kind = local(section.tag)
+            if kind == "metadata":
+                self._read_metadata(section)
+            elif kind == "manifest":
+                self._read_manifest(section)
+            elif kind == "spine":
+                self.spine_toc = section.get("toc")
+                self.spine = [SpineRef(e.get("idref"), e.get("linear"), e.get("properties"))
+                              for e in section if local(e.tag) == "itemref" and e.get("idref")]
+            elif kind == "guide":
+                for ref in section:
+                    href = ref.get("href")
+                    if (local(ref.tag) == "reference" and (ref.get("type") or "").lower() == "cover"
+                            and href and not is_external(href)):
+                        self.guide_cover = self.resolve(self.opf_path, href)[0]
+        for kind, pid, name, role, file_as in self._raw_people:
+            refined = self._refines.get(pid, {}) if pid else {}
+            self.people[kind].append(Person(name, role or refined.get("role", ""),
+                                            file_as or refined.get("file-as", "")))
+        if self._remote:
+            self.warnings.append(f"{len(self._remote)} remote resource(s) not copied (they only display if the "
+                                 f"reader can go online), e.g. {self._remote[0]}")
+        by_id = {i: v for i, v in self.identifiers if i}
+        first = self.identifiers[0][1] if self.identifiers else ""
+        self.unique_id = by_id.get(opf.get("unique-identifier")) or first
+
+    def _read_metadata(self, section):
+        for el in section:
+            name = local(el.tag)
+            if el.tag == f"{{{NS_DC}}}{name}":
+                value = block_text(el) if name == "description" else text_of(el)
+                if name == "identifier":
+                    self.identifiers.append((el.get("id"), value))
+                    isbn = normalize_isbn(value, el.get(f"{{{NS_OPF}}}scheme", ""))
+                    if isbn:
+                        self.isbns.append(isbn)
+                elif name in ("creator", "contributor"):
+                    if value:
+                        self._raw_people.append((name, el.get("id"), value, el.get(f"{{{NS_OPF}}}role", ""),
+                                                 el.get(f"{{{NS_OPF}}}file-as", "")))
+                elif value:
+                    self.meta.setdefault(name, []).append(value)
+            elif name == "meta":
+                refines = el.get("refines") or ""
+                if refines.startswith("#") and el.get("property") in ("role", "file-as"):
+                    self._refines.setdefault(refines[1:], {})[el.get("property")] = text_of(el)
+                if el.get("name") == "cover":
+                    self.cover_meta = el.get("content")
+                if (el.get("property") in DROPPED_META_PROPERTIES or el.get("name") in DROPPED_META_NAMES) \
+                        and not self._dropped_meta:
+                    self._dropped_meta = True
+                    self.warnings.append("series/collection and media-overlay timing metadata are not carried over")
+                if el.get("property") == "rendition:layout" and text_of(el) == "pre-paginated":
+                    self.warnings.append("this is a fixed-layout book; its layout settings are not carried over, "
+                                         "so the pages may look different")
+
+    def _read_manifest(self, section):
+        for el in section:
+            item_id, href = el.get("id"), el.get("href")
+            if local(el.tag) != "item" or not item_id or not href:
+                continue
+            if is_external(href):
+                self._remote.append(href)
+                continue
+            path = self.resolve(self.opf_path, href)[0]
+            if path.startswith(("/", "../")) or path == "..":
+                self.warnings.append(f"file outside the book skipped: {href}")
+                continue
+            self.items[item_id] = Item(item_id, path, el.get("media-type", ""),
+                                       (el.get("properties") or "").split(), el.get("fallback"),
+                                       el.get("media-overlay"))
+
+    def _read_encryption(self):
+        """Font obfuscation is handled; real encryption (DRM) makes the merge impossible."""
+        self.obfuscated = {}        # path in archive -> algorithm
+        if "META-INF/encryption.xml" not in self.names:
+            return
+        for data in self._xml("META-INF/encryption.xml").iter():
+            if local(data.tag) != "EncryptedData":
+                continue
+            method = next((e for e in data.iter() if local(e.tag) == "EncryptionMethod"), None)
+            ref = next((e for e in data.iter() if local(e.tag) == "CipherReference"), None)
+            algorithm = method.get("Algorithm") if method is not None else None
+            if algorithm not in (FONT_IDPF, FONT_ADOBE) or ref is None:
+                raise EpubError(f"{self.file}: the book is encrypted (DRM-protected) and cannot be merged")
+            uri = ref.get("URI", "")
+            decoded = posixpath.normpath(unquote(uri))
+            raw = posixpath.normpath(uri)
+            self.obfuscated[decoded] = algorithm
+            if raw != decoded:
+                self.obfuscated[raw] = algorithm
+
+    def _check_contents(self):
+        missing = [i for i, item in self.items.items() if item.path not in self.names]
+        if missing:
+            self.warnings.append(f"{len(missing)} file(s) listed in the manifest are missing from the archive "
+                                 f"(e.g. {self.items[missing[0]].path}) and were skipped")
+            for i in missing:
+                del self.items[i]
+        self.spine = [r for r in self.spine if r.idref in self.items]
+        if not any(self.items[r.idref].media_type != NCX_TYPE for r in self.spine):
+            raise EpubError(f"{self.file}: the book has no readable content (its spine is empty)")
+        listed = {item.path for item in self.items.values()} | {self.opf_path, "mimetype"}
+        extra = sorted(n for n in self.names
+                       if n not in listed and not n.startswith(("META-INF/", "__MACOSX/"))
+                       and posixpath.basename(n) not in JUNK_FILES)
+        if extra:
+            self.warnings.append(f"{len(extra)} file(s) that are not listed in the manifest were left out "
+                                 f"(e.g. {extra[0]})")
+
+    def data(self, item):
+        """File contents, with obfuscated fonts restored to their real bytes."""
+        blob = self.zf.read(item.path)
+        algorithm = self.obfuscated.get(item.path)
+        return deobfuscate(blob, algorithm, self.unique_id) if algorithm else blob
+
+    def cover_id(self):
+        """Manifest id of this book's cover image, or None."""
+        for item in self.items.values():
+            if "cover-image" in item.properties:
+                return item.id
+        item = self.items.get(self.cover_meta)
+        if item is not None and item.media_type.startswith("image/"):
+            return item.id
+        if self.guide_cover:
+            for item in self.items.values():
+                if item.path == self.guide_cover and item.media_type.startswith("image/"):
+                    return item.id
+
+        def looks_like_cover(name):
+            # 'cover', 'cover-image', 'cover_1' ... but not 'discover', 'covers-of-x' or 'cover-back'
+            name = name.lower()
+            return re.match(r"cover(image|page)?([^a-z]|$)", name) is not None and "back" not in name
+
+        for item in self.items.values():
+            stem = posixpath.splitext(posixpath.basename(item.path))[0]
+            if item.media_type.startswith("image/") and (looks_like_cover(stem) or looks_like_cover(item.id)):
+                return item.id
+        return None
+
+    def opens_with_cover(self, cover_item):
+        """True if the book's first section already is a cover page (so none needs to be generated)."""
+        first = next((self.items[r.idref] for r in self.spine
+                      if self.items[r.idref].media_type != NCX_TYPE), None)
+        if first is None:
+            return False
+        if first.id == cover_item.id:
+            return True
+        if first.media_type != XHTML_TYPE:
+            return False
+        stem = posixpath.splitext(posixpath.basename(first.path))[0].lower()
+        if re.match(r"cover(page)?([^a-z]|$)", stem):
+            return True
+        name = posixpath.basename(cover_item.path)
+        try:
+            text = self.zf.read(first.path).decode("utf-8", "ignore")
+        except (KeyError, zipfile.BadZipFile, NotImplementedError, RuntimeError):
+            return False
+        return name in text or quote(name) in text
+
+    # -- table of contents ------------------------------------------------------------------------
+    def toc(self):
+        """The book's own table of contents as a tree of TocNode (empty if it has none)."""
+        if self._toc is None:
+            self._toc = []
+            nav = next((i for i in self.items.values() if "nav" in i.properties), None)
+            ncx = self.items.get(self.spine_toc) or next(
+                (i for i in self.items.values() if i.media_type == NCX_TYPE), None)
+            order = [(nav, self._parse_nav), (ncx, self._parse_ncx)]
+            if not self.version.startswith("3"):
+                order.reverse()
+            for item, parse in order:
+                if item is None:
+                    continue
+                try:
+                    nodes = parse(item)
+                except EpubError:
+                    continue
+                if nodes:
+                    self._toc = nodes
+                    break
+        return self._toc
+
+    def _parse_ncx(self, item):
+        root = self._xml(item.path)
+        navmap = next((e for e in root.iter() if local(e.tag) == "navMap"), None)
+
+        def walk(parent):
+            nodes = []
+            for point in parent:
+                if local(point.tag) != "navPoint":
+                    continue
+                label = next((c for c in point if local(c.tag) == "navLabel"), None)
+                content = next((c for c in point if local(c.tag) == "content"), None)
+                src = content.get("src") if content is not None else None
+                path, frag = self.resolve(item.path, src) if src and not is_external(src) else (None, "")
+                nodes.append(TocNode(text_of(label) if label is not None else "", path, frag, walk(point)))
+            return nodes
+
+        return walk(navmap) if navmap is not None else []
+
+    def _parse_nav(self, item):
+        root = self._xml(item.path)
+        nav = next((e for e in root.iter()
+                    if local(e.tag) == "nav"
+                    and "toc" in (e.get(f"{{{NS_OPS}}}type") or e.get("type") or "").split()), None)
+        top = next((e for e in nav.iter() if local(e.tag) == "ol"), None) if nav is not None else None
+
+        def walk(ol):
+            nodes = []
+            for li in ol:
+                if local(li.tag) != "li":
+                    continue
+                label = next((c for c in li if local(c.tag) in ("a", "span")), None)
+                href = label.get("href") if label is not None and local(label.tag) == "a" else None
+                path, frag = self.resolve(item.path, href) if href and not is_external(href) else (None, "")
+                sub = next((c for c in li if local(c.tag) == "ol"), None)
+                nodes.append(TocNode(text_of(label) if label is not None else "", path, frag,
+                                     walk(sub) if sub is not None else []))
+            return nodes
+
+        return walk(top) if top is not None else []
+
+
+# --------------------------------------------------------------------------- generated pages and files
+
+BLOCK_TAGS = (r"</?(?:p|br|hr|div|li|ul|ol|dl|dt|dd|h[1-6]|blockquote|table|tr|td|th|section|article|pre|figure)"
+              r"\b[^<>]*>")
+
+
+ANY_TAG = r"<!--.*?-->|</?[A-Za-z][^<>]*>"
+
+
+def paragraphs_of(markup):
+    """Split a description into plain-text paragraphs. Calibre and other programs store descriptions as HTML,
+    so tags are removed (block-level tags separate paragraphs, every other tag is simply dropped) and
+    entities decoded. Text such as "1 < 2" is not a tag and stays."""
+    text = re.sub(r"(?i)" + BLOCK_TAGS, "\n\n", markup)
+    text = html_unescape(re.sub(ANY_TAG, "", text, flags=re.S))
+    paras = (" ".join(p.split()) for p in re.split(r"\n\s*\n", text))
+    return [p for p in paras if p]
+
+
+def description_paragraphs(book):
+    """The book's description(s) as a list of plain-text paragraphs (HTML stripped)."""
+    return [p for raw in book.meta.get("description", []) for p in paragraphs_of(raw)]
+
+
+def combine_descriptions(books, labels):
+    """One description for the merged book.
+
+    A description the books share (or the only one there is) is used as it is; when they differ, every
+    description is kept and labelled with the title of the book it belongs to."""
+    found = [(label, "\n\n".join(description_paragraphs(b)))
+             for b, label in zip(books, labels) if description_paragraphs(b)]
+    distinct = unique(text for _, text in found)
+    if len(distinct) <= 1:
+        return distinct[0] if distinct else ""
+    return "\n\n".join(f"{label}: {text}" for label, text in found)
+
+
+def remap_toc(nodes, book, path_map):
+    """Point a source book's TOC entries at the files' new locations in the merged book."""
+    out = []
+    for n in nodes:
+        kids = remap_toc(n.children, book, path_map)
+        target = path_map.get((book.index, n.path)) if n.path else None
+        if target:
+            href = quote(target) + (f"#{n.frag}" if n.frag else "")
+        elif kids:
+            href = kids[0].href         # a heading without a link: point at its first child
+        else:
+            continue                    # nothing to link to
+        out.append(OutNode(n.title or "(untitled)", href, kids))
+    return out
+
+
+def render_ncx(identifier, title, nodes):
+    counter = [0]
+    orders = {}                         # entries with the same target share their playOrder
+
+    def points(level, pad):
+        out = []
+        for n in level:
+            counter[0] += 1
+            order = orders.setdefault(n.href, len(orders) + 1)
+            out.append(f'{pad}<navPoint id="navPoint-{counter[0]}" playOrder="{order}">')
+            out.append(f"{pad}  <navLabel><text>{escape(n.title)}</text></navLabel>")
+            out.append(f"{pad}  <content src={quoteattr(n.href)}/>")
+            out += points(n.children, pad + "  ")
+            out.append(f"{pad}</navPoint>")
+        return out
+
+    head = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">',
+        "  <head>",
+        f"    <meta name=\"dtb:uid\" content={quoteattr(identifier)}/>",
+        f'    <meta name="dtb:depth" content="{depth(nodes)}"/>',
+        '    <meta name="dtb:totalPageCount" content="0"/>',
+        '    <meta name="dtb:maxPageNumber" content="0"/>',
+        "  </head>",
+        f"  <docTitle><text>{escape(title)}</text></docTitle>",
+        "  <navMap>",
+    ]
+    return "\n".join(head + points(nodes, "    ") + ["  </navMap>", "</ncx>", ""])
+
+
+def render_nav(title, lang, heading, nodes):
+    def lists(level, pad):
+        out = [f"{pad}<ol>"]
+        for n in level:
+            link = f"<a href={quoteattr(n.href)}>{escape(n.title)}</a>"
+            if n.children:
+                out.append(f"{pad}  <li>{link}")
+                out += lists(n.children, pad + "    ")
+                out.append(f"{pad}  </li>")
+            else:
+                out.append(f"{pad}  <li>{link}</li>")
+        out.append(f"{pad}</ol>")
+        return out
+
+    head = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        "<!DOCTYPE html>",
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" '
+        f"lang={quoteattr(lang)} xml:lang={quoteattr(lang)}>",
+        f'<head><meta charset="utf-8"/><title>{escape(title)}</title></head>',
+        "<body>",
+        '<nav epub:type="toc" id="toc">',
+        f"  <h1>{escape(heading)}</h1>",
+    ]
+    return "\n".join(head + lists(nodes, "  ") + ["</nav>", "</body>", "</html>", ""])
+
+
+def page_head(epub3, title, lang, extra_head=()):
+    """Opening of a generated XHTML page. EPUB 3 gets the HTML5 doctype; EPUB 2 (which validators and older
+    readers expect to be XHTML 1.1) gets that doctype and none of the EPUB 3-only markup."""
+    if epub3:
+        top = ["<!DOCTYPE html>",
+               f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" '
+               f"lang={quoteattr(lang)} xml:lang={quoteattr(lang)}>",
+               "<head>", '  <meta charset="utf-8"/>']
+    else:
+        top = [XHTML11_DOCTYPE, f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang={quoteattr(lang)}>',
+               "<head>", '  <meta http-equiv="Content-Type" content="application/xhtml+xml; charset=utf-8"/>']
+    return ['<?xml version="1.0" encoding="utf-8"?>'] + top + [f"  <title>{escape(title)}</title>",
+                                                                 *extra_head, "</head>"]
+
+
+def make_cover_page(image_href, book_title, word, lang, epub3=True):
+    """XHTML page that shows a cover image, centred and scaled to fit (plain CSS, no flexbox, so old
+    readers cope as well). max-height is given twice: readers without 'vh' units keep the percentage."""
+    body_attr = ' epub:type="cover"' if epub3 else ""
+    style = ['  <style type="text/css">',
+             "    body { margin: 0; padding: 0; text-align: center; }",
+             "    img { max-width: 100%; max-height: 98%; max-height: 98vh; height: auto; }",
+             "  </style>"]
+    return "\n".join(page_head(epub3, f"{book_title} — {word}", lang, style) + [
+        f"<body{body_attr}>",
+        f'  <div><img src={quoteattr(quote(image_href))} alt={quoteattr(book_title + " — " + word.lower())}/></div>',
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def make_description_page(book_title, word, lang, paragraphs, epub3=True):
+    """XHTML chapter containing a book's description as plain-text paragraphs."""
+    body = "\n".join(f"    <p>{escape(p)}</p>" for p in paragraphs)
+    return "\n".join(page_head(epub3, f"{book_title} — {word}", lang) + [
+        "<body>",
+        f"  <h1>{escape(book_title)}</h1>",
+        body,
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def info_rows(book):
+    """The (label, value) pairs for a book's details page. Language alone does not justify a page, so the
+    list is empty unless the book has at least one other detail."""
+    words, meta = book.words, book.meta
+    fields = [(words.author, [p.name for p in book.people["creator"]]),
+              (words.contributor, [p.name for p in book.people["contributor"]]),
+              (words.publisher, unique(meta.get("publisher", []))),
+              (words.subjects, unique(meta.get("subject", []))),
+              (words.language, unique(meta.get("language", []))),
+              (words.published, meta.get("date", [])[:1]),
+              (words.isbn, [i.replace("urn:isbn:", "") for i in unique(book.isbns)]),
+              (words.rights, unique(meta.get("rights", [])))]
+    if not any(values for label, values in fields if label != words.language):
+        return []
+    return [(label, ", ".join(values)) for label, values in fields if values]
+
+
+def make_info_page(book_title, word, lang, rows, epub3=True):
+    """XHTML page listing a book's details (author, publisher, ...) as a simple two-column list."""
+    style = ['  <style type="text/css">',
+             "    dt { font-weight: bold; margin-top: 0.8em; }",
+             "    dd { margin: 0 0 0 1em; }",
+             "  </style>"]
+    body = "\n".join(f"    <dt>{escape(label)}</dt>\n    <dd>{escape(value)}</dd>" for label, value in rows)
+    return "\n".join(page_head(epub3, f"{book_title} — {word}", lang, style) + [
+        "<body>",
+        f"  <h1>{escape(book_title)}</h1>",
+        "  <dl>",
+        body,
+        "  </dl>",
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def manifest_entry(item_id, href, media_type, properties="", fallback="", overlay=""):
+    return {"id": item_id, "href": href, "media-type": media_type, "properties": properties,
+            "fallback": fallback, "media-overlay": overlay}
+
+
+def render_people(tag, people, epub3):
+    """<dc:creator> / <dc:contributor> lines. EPUB 3 states role and sort name with <meta refines>, EPUB 2
+    with opf: attributes."""
+    lines = []
+    for n, p in enumerate(people, 1):
+        if epub3:
+            pid = f"{tag}{n}"
+            lines.append(f'    <dc:{tag} id="{pid}">{escape(p.name)}</dc:{tag}>')
+            if p.role:
+                scheme = ' scheme="marc:relators"' if re.fullmatch(r"[a-z]{3}", p.role) else ""
+                lines.append(f'    <meta refines="#{pid}" property="role"{scheme}>{escape(p.role)}</meta>')
+            if p.file_as:
+                lines.append(f'    <meta refines="#{pid}" property="file-as">{escape(p.file_as)}</meta>')
+        else:
+            extra = attrs({"opf:role": p.role, "opf:file-as": p.file_as})
+            lines.append(f"    <dc:{tag}{' ' + extra if extra else ''}>{escape(p.name)}</dc:{tag}>")
+    return lines
+
+
+# --------------------------------------------------------------------------- the merge itself
+
+class Merger:
+    """Builds the merged book step by step; `run()` goes through all of them."""
+
+    def __init__(self, books, title=None, author=None, cover_book=1, flat_toc=False, description=None):
+        self.books = books
+        self.title = title
+        self.author = author
+        self.cover_book = cover_book
+        self.flat_toc = flat_toc
+        self.description = description
+        self.version = "3.0" if any(b.version.startswith("3") for b in books) else "2.0"
+        self.epub3 = self.version == "3.0"
+        self.titles = [b.title for b in books]
+        self.names = [t if self.titles.count(t) == 1
+                      else f"{t} ({os.path.splitext(os.path.basename(b.file))[0]})"
+                      for b, t in zip(books, self.titles)]
+        self.used = set()           # every id given out so far
+        self.id_map = {}            # (book index, manifest id) -> new id
+        self.path_map = {}          # (book index, path in source) -> path below OEBPS in the merged book
+        self.fixed_images = {}      # (book index, manifest id) -> (bytes, media type) for repaired covers
+        self.renames = {}           # book index -> [(old file name, new file name)] inside that book
+        self.own_cover = set()      # books whose first section already is their cover
+        self.cover_pages = {}       # book index -> (id, path, page text)
+        self.desc_pages = {}        # book index -> (id, path, page text)
+        self.info_pages = {}        # book index -> (id, path, page text)
+        self.first_href = {}        # book index -> href of the first page of that book in the reading order
+        self.unresolved = {}        # book index -> root-absolute links that point to nothing known
+        self.cover_key = None
+
+    # 1) Every resource gets a new id and a new home: <book prefix>/<its path relative to the book's root>.
+    #    Old NCX files are dropped (a fresh contents file is built); so are EPUB 3 navigation documents that
+    #    are not part of the reading order (the merged book gets its own).
+    def plan_resources(self):
+        for b in self.books:
+            root = common_root(b.items.values())
+            in_spine = {r.idref for r in b.spine}
+            for item in b.items.values():
+                if item.media_type == NCX_TYPE or ("nav" in item.properties and item.id not in in_spine):
+                    continue
+                self.id_map[(b.index, item.id)] = reserve_id(self.used, make_id(f"b{b.index}", item.id))
+                inner = posixpath.relpath(item.path, root) if root else item.path
+                self.path_map[(b.index, item.path)] = f"{b.prefix}/{inner}"
+
+    # 2) Cover repair: look at the real bytes of every cover image. WebP/AVIF is converted to PNG (needs
+    #    Pillow, or dwebp for WebP) and the file gets a .png name; a wrongly declared type is corrected.
+    def repair_covers(self):
+        pillow_missing = False
+        for b in self.books:
+            cid = b.cover_id()
+            if not cid:
+                continue
+            item = b.items[cid]
+            data = b.data(item)
+            kind = sniff_image(data)
+            if kind is None:
+                continue
+            media = IMAGE_TYPES[kind]
+            if kind in NEEDS_CONVERSION:
+                try:
+                    data, media = convert_to_png(data, kind), "image/png"
+                except ImportError:
+                    if not pillow_missing:
+                        pillow_missing = True
+                        print(f"warning: the cover of book {b.index} is {kind.upper()} data, which some readers "
+                              f"(e.g. MuPDF) show as '[image]'. Install Pillow (pip install pillow; on Termux: "
+                              f"pkg install python-pillow) and run again to convert it to PNG automatically.",
+                              file=sys.stderr)
+                    continue
+                except Exception as exc:        # unreadable image, or Pillow built without that codec
+                    print(f"warning: could not convert the {kind.upper()} cover of book {b.index} to PNG ({exc})",
+                          file=sys.stderr)
+                    if not pillow_missing:
+                        pillow_missing = True
+                        print("         Pillow may lack WebP support. Either install a Pillow with it (Termux: "
+                              "pip uninstall pillow, then pkg install python-pillow) or install the 'dwebp' "
+                              "tool (Termux: pkg install libwebp; Debian/Ubuntu: apt install webp) and run again.",
+                              file=sys.stderr)
+                    continue
+                renamed = self._rename_to_png(b, item)
+                print(f"note: the cover of book {b.index} ({item.path}) was {kind.upper()} data; converted to "
+                      f"PNG{' and renamed to ' + renamed if renamed else ''}", file=sys.stderr)
+            elif media != item.media_type:
+                print(f"note: the cover of book {b.index} ({item.path}) is declared as {item.media_type} but is "
+                      f"really {media}; corrected", file=sys.stderr)
+            else:
+                continue
+            self.fixed_images[(b.index, item.id)] = (data, media)
+
+    def _rename_to_png(self, b, item):
+        """Give a converted cover a .png extension (readers that go by the extension need it). Returns the new
+        file name, or None when nothing had to change or the name is already taken."""
+        old = self.path_map[(b.index, item.path)]
+        stem, ext = posixpath.splitext(old)
+        new = stem + ".png"
+        if ext.lower() == ".png" or new in set(self.path_map.values()):
+            return None
+        self.path_map[(b.index, item.path)] = new
+        self.renames.setdefault(b.index, []).append((posixpath.basename(old), posixpath.basename(new)))
+        return posixpath.basename(new)
+
+    # 3) The cover of the merged book: the preferred book's cover if it has one, otherwise the first book's.
+    def choose_cover(self):
+        preferred = self.books[self.cover_book - 1]
+        for b in [preferred] + [x for x in self.books if x is not preferred]:
+            cover = b.cover_id()
+            if cover:
+                if b is not preferred:
+                    print(f"note: book {preferred.index} has no cover image, so the cover of book {b.index} "
+                          f"is used for the merged book", file=sys.stderr)
+                return (b.index, cover)
+        return None
+
+    # 4) Generated pages: a cover page (unless the book opens with its own cover) and a description page per
+    #    book, stored under bookN/ with names that cannot clash with the book's own files.
+    def build_generated_pages(self):
+        for b in self.books:
+            cid = b.cover_id()
+            if cid and b.opens_with_cover(b.items[cid]):
+                self.own_cover.add(b.index)
+            if self.flat_toc:
+                continue
+            if cid and b.index not in self.own_cover:
+                img_path = self.path_map[(b.index, b.items[cid].path)]
+                page_id = reserve_id(self.used, make_id(f"b{b.index}", "coverpage"))
+                self.cover_pages[b.index] = (
+                    page_id, f"{b.prefix}/__merge_cover.xhtml",
+                    make_cover_page(posixpath.relpath(img_path, b.prefix), b.title, b.words.cover, b.lang,
+                                    self.epub3))
+            paras = description_paragraphs(b)
+            if paras:
+                page_id = reserve_id(self.used, make_id(f"b{b.index}", "descpage"))
+                self.desc_pages[b.index] = (
+                    page_id, f"{b.prefix}/__merge_description.xhtml",
+                    make_description_page(b.title, b.words.description, b.lang, paras, self.epub3))
+            rows = info_rows(b)
+            if rows:
+                page_id = reserve_id(self.used, make_id(f"b{b.index}", "infopage"))
+                self.info_pages[b.index] = (
+                    page_id, f"{b.prefix}/__merge_details.xhtml",
+                    make_info_page(b.title, b.words.details, b.lang, rows, self.epub3))
+
+    # 5) Manifest and spine. Reading order of a book: cover, description, then its own sections; a book that
+    #    opens with its own cover keeps that cover first and gets the description right after it.
+    def build_manifest_and_spine(self):
+        entries, spine, href_of = [], [], {}
+        for b in self.books:
+            generated = []
+            for page in (self.cover_pages.get(b.index), self.desc_pages.get(b.index),
+                         self.info_pages.get(b.index)):
+                if page:
+                    entries.append(manifest_entry(page[0], quote(page[1]), XHTML_TYPE))
+                    href_of[page[0]] = quote(page[1])
+                    generated.append({"idref": page[0], "linear": "yes", "properties": ""})
+
+            for item in b.items.values():
+                key = (b.index, item.id)
+                if key not in self.id_map:
+                    continue
+                props = [p for p in item.properties if p not in ("nav", "cover-image")]
+                if self.epub3 and not b.version.startswith("3") and item.media_type == XHTML_TYPE:
+                    # EPUB 2 documents carry no properties; EPUB 3 wants them declared, so look for them.
+                    markup = b.data(item).lower()
+                    for prop, marker in (("svg", b"<svg"), ("scripted", b"<script"), ("mathml", b"<math")):
+                        if marker in markup and prop not in props:
+                            props.append(prop)
+                if key == self.cover_key:
+                    props.append("cover-image")
+                href = quote(self.path_map[key[0], item.path])
+                href_of[self.id_map[key]] = href
+                entries.append(manifest_entry(
+                    self.id_map[key], href,
+                    self.fixed_images[key][1] if key in self.fixed_images else item.media_type,
+                    " ".join(props) if self.epub3 else "",
+                    self.id_map.get((b.index, item.fallback), ""),
+                    self.id_map.get((b.index, item.overlay), "") if self.epub3 else ""))
+
+            own = [{"idref": self.id_map[(b.index, r.idref)], "linear": r.linear,
+                    "properties": r.properties if self.epub3 else ""}
+                   for r in b.spine if (b.index, r.idref) in self.id_map]
+            if b.index in self.own_cover and b.index not in self.cover_pages and own:
+                ordered = own[:1] + generated + own[1:]         # the book's own cover stays first
+            else:
+                ordered = generated + own
+            spine += ordered
+            if ordered:
+                self.first_href[b.index] = href_of[ordered[0]["idref"]]
+        return entries, spine
+
+    # 6) Table of contents: one entry per book (or all chapters on one level with --flat-toc).
+    def build_toc(self):
+        toc = []
+        for b, name in zip(self.books, self.names):
+            nodes = remap_toc(b.toc(), b, self.path_map)
+            if not nodes:       # the book has no usable contents of its own: one entry per section instead
+                prefix = f"{name}: " if self.flat_toc else ""
+                refs = [r for r in b.spine if (b.index, r.idref) in self.id_map]
+                nodes = [OutNode(f"{prefix}{b.words.section} {n}",
+                                 quote(self.path_map[(b.index, b.items[r.idref].path)]))
+                         for n, r in enumerate(refs, 1)]
+            if self.flat_toc:
+                toc += nodes
+                continue
+            href = self.first_href.get(b.index) or (nodes[0].href if nodes else None)
+            if not href:
+                continue
+            children = []
+            if b.index in self.cover_pages:
+                children.append(OutNode(b.words.cover, quote(self.cover_pages[b.index][1])))
+            if b.index in self.desc_pages:
+                children.append(OutNode(b.words.description, quote(self.desc_pages[b.index][1])))
+            if b.index in self.info_pages:
+                children.append(OutNode(b.words.details, quote(self.info_pages[b.index][1])))
+            children.extend(nodes)
+            toc.append(OutNode(name, href, children))
+        if not toc:
+            raise EpubError("nothing to merge: none of the books has readable content")
+        return toc
+
+    # 7) Metadata of the merged book.
+    def collect_people(self, kind):
+        if kind == "creator" and self.author:
+            return [Person(self.author)]
+        seen, out = set(), []
+        for b in self.books:
+            for p in b.people[kind]:
+                if p.name.casefold() not in seen:
+                    seen.add(p.name.casefold())
+                    out.append(p)
+        return out
+
+    def build_metadata(self):
+        books = self.books
+        meta = {"title": self.title or " + ".join(unique(self.titles))}
+        meta["description"] = (self.description if self.description is not None   # -d "" means: none at all
+                               else combine_descriptions(books, self.names))
+        meta["creators"] = self.collect_people("creator")
+        meta["contributors"] = self.collect_people("contributor")
+        meta["languages"] = unique(v for b in books for v in b.meta.get("language", [])) or ["en"]
+        meta["isbns"] = unique(i for b in books for i in b.isbns)
+        meta["date"] = unique(v for b in books for v in b.meta.get("date", []))[:1]
+        # Same books, same order and same settings -> same id; a different title or layout -> a different book
+        # to readers that track books by identifier.
+        seed = "|".join([b.unique_id or os.path.basename(b.file) for b in books]
+                        + [meta["title"], "|".join(p.name for p in meta["creators"]), meta["description"] or "",
+                           str(self.cover_book), str(self.flat_toc)])
+        meta["identifier"] = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, "epub-merge:" + seed))
+        stamp = datetime.datetime.now(datetime.timezone.utc)
+        if os.environ.get("SOURCE_DATE_EPOCH", "").isdigit():       # reproducible builds
+            stamp = datetime.datetime.fromtimestamp(int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc)
+        stamp = stamp.replace(microsecond=0)
+        meta["modified"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta["zip_time"] = max(stamp.timetuple()[:6], (1980, 1, 1, 0, 0, 0))   # zip cannot go before 1980
+        return meta
+
+    def build_opf(self, entries, spine, meta):
+        opf = [
+            '<?xml version="1.0" encoding="utf-8"?>',
+            f'<package xmlns="http://www.idpf.org/2007/opf" version="{self.version}" unique-identifier="bookid">',
+            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">',
+            f'    <dc:identifier id="bookid">{meta["identifier"]}</dc:identifier>',
+        ]
+        opf += [f"    <dc:identifier>{escape(i)}</dc:identifier>" for i in meta["isbns"]]
+        opf.append(f"    <dc:title>{escape(meta['title'])}</dc:title>")
+        opf += render_people("creator", meta["creators"], self.epub3)
+        opf += render_people("contributor", meta["contributors"], self.epub3)
+        opf += [f"    <dc:language>{escape(lang)}</dc:language>" for lang in meta["languages"]]
+        if meta["description"]:
+            opf.append(f"    <dc:description>{escape(meta['description'])}</dc:description>")
+        opf += [f"    <dc:date>{escape(d)}</dc:date>" for d in meta["date"]]
+        for tag in ("publisher", "subject", "rights"):
+            opf += [f"    <dc:{tag}>{escape(v)}</dc:{tag}>"
+                    for v in unique(x for b in self.books for x in b.meta.get(tag, []))]
+        if self.epub3:
+            opf.append(f'    <meta property="dcterms:modified">{meta["modified"]}</meta>')
+        if self.cover_key:
+            opf.append(f"    <meta name=\"cover\" content={quoteattr(self.id_map[self.cover_key])}/>")
+        opf += ["  </metadata>", "  <manifest>", f'    <item id="ncx" href="toc.ncx" media-type="{NCX_TYPE}"/>']
+        if self.epub3:
+            opf.append('    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>')
+        opf += [f"    <item {attrs(e)}/>" for e in entries]
+        opf += ["  </manifest>", '  <spine toc="ncx">']
+        opf += [f"    <itemref {attrs(s)}/>" for s in spine]
+        opf += ["  </spine>", "</package>", ""]
+        return "\n".join(opf)
+
+    # 8) Text files: follow renamed covers and turn root-absolute links ("/OEBPS/x.png") into links to the
+    #    file's new place. Everything else is copied byte for byte.
+    def rewrite(self, b, item, data):
+        if item.media_type not in TEXT_TYPES:
+            return data
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data
+
+        def absolute(match):
+            target = posixpath.normpath(unquote(match.group("path")))
+            new = self.path_map.get((b.index, target))
+            if new is None:
+                self.unresolved[b.index] = self.unresolved.get(b.index, 0) + 1
+                return match.group(0)
+            return match.group("pre") + "/OEBPS/" + quote(new)
+
+        new_text = ABSOLUTE_LINK.sub(absolute, text)
+        for old, new in self.renames.get(b.index, []):
+            for spelling in unique([old, quote(old)]):
+                new_text = re.sub(r"(?<![\w%.\-])" + re.escape(spelling) + r"(?![\w\-])",
+                                  quote(new) if spelling != old else new, new_text)
+        return new_text.encode("utf-8") if new_text != text else data
+
+    # 9) Write the EPUB (to a temporary file first, so a failure never leaves a half-written book behind).
+    def write_epub(self, output, opf, toc, meta):
+        tmp = output + ".part"
+        try:
+            with zipfile.ZipFile(tmp, "w") as zf:
+                deflate = zipfile.ZIP_DEFLATED
+
+                def put(name, data, compress_type):
+                    info = zipfile.ZipInfo(name, date_time=meta["zip_time"])     # fixed timestamp: reproducible
+                    info.compress_type = compress_type
+                    info.external_attr = 0o644 << 16
+                    zf.writestr(info, data)
+
+                put("mimetype", "application/epub+zip", zipfile.ZIP_STORED)       # first, uncompressed
+                put("META-INF/container.xml", CONTAINER_XML, deflate)
+                put("OEBPS/content.opf", opf, deflate)
+                put("OEBPS/toc.ncx", render_ncx(meta["identifier"], meta["title"], toc), deflate)
+                if self.epub3:
+                    put("OEBPS/nav.xhtml", render_nav(meta["title"], meta["languages"][0],
+                                                      labels_for(meta["languages"][0]).contents, toc), deflate)
+                written = set()
+                for b in self.books:
+                    for item in b.items.values():
+                        new_path = self.path_map.get((b.index, item.path))
+                        if new_path is None or new_path in written:
+                            continue
+                        written.add(new_path)
+                        fixed = self.fixed_images.get((b.index, item.id))
+                        put("OEBPS/" + new_path, fixed[0] if fixed else self.rewrite(b, item, b.data(item)),
+                            deflate)
+                    for page in (self.cover_pages.get(b.index), self.desc_pages.get(b.index),
+                                 self.info_pages.get(b.index)):
+                        if page and page[1] not in written:
+                            written.add(page[1])
+                            put("OEBPS/" + page[1], page[2], deflate)
+            os.replace(tmp, output)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    def report(self):
+        """Say, per book, what happened with its cover and description (and why nothing was added)."""
+        for b in self.books:
+            if self.flat_toc:
+                state = "--flat-toc is on, so no cover or description page is generated"
+            else:
+                if b.index in self.cover_pages:
+                    cover = "cover page added"
+                elif b.index in self.own_cover:
+                    cover = "the book opens with its own cover, so none was added"
+                elif b.cover_id():
+                    cover = "cover image found but no page generated"
+                else:
+                    cover = "no cover image found in the book"
+                desc = ("description page added" if b.index in self.desc_pages
+                        else "no description in the book's metadata")
+                info = ("details page added" if b.index in self.info_pages
+                        else "no author/publisher/subject/date/ISBN/rights details to list")
+                state = f"{cover}; {desc}; {info}"
+            print(f"     book {b.index}: {state}", file=sys.stderr)
+
+    def run(self, output):
+        self.plan_resources()
+        self.repair_covers()
+        self.cover_key = self.choose_cover()
+        self.build_generated_pages()
+        self.report()
+        entries, spine = self.build_manifest_and_spine()
+        toc = self.build_toc()
+        meta = self.build_metadata()
+        self.write_epub(output, self.build_opf(entries, spine, meta), toc, meta)
+        for index, count in sorted(self.unresolved.items()):
+            print(f"note: book {index} has {count} root-absolute link(s) that point to files not in the book; "
+                  f"they were left as they are", file=sys.stderr)
+
+
+def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=False, description=None):
+    Merger(books, title, author, cover_book, flat_toc, description).run(output)
+
+
+# --------------------------------------------------------------------------- command line
+
+def merge_epubs_main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
+
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} merge-epubs", description=MERGE_EPUBS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="With nothing named, every .epub in the current folder is merged. Name a folder to merge the .epub "
+               "files in that folder instead. Files from a folder are put in order by name, with numbers counted "
+               "as numbers ('ebook 2' comes before 'ebook 10'); --sort name gives plain alphabetical order.")
+    parser.add_argument("inputs", nargs="*", metavar="EPUB_OR_FOLDER",
+                        help="the books to merge, in reading order; a folder stands for all the .epub files in it "
+                             "(with nothing named, the current folder is used)")
+    add_folder_options(parser)
+    parser.add_argument("-o", "--output", default="merged.epub", help="output file (default: merged.epub)")
+    parser.add_argument("-t", "--title", help="title of the merged book (default: 'Title 1 + Title 2 + ...')")
+    parser.add_argument("-a", "--author", help="author of the merged book (default: the authors of the inputs)")
+    parser.add_argument("-d", "--description",
+                        help="description of the merged book (default: the descriptions of the inputs)")
+    parser.add_argument("--cover", type=int, default=1, metavar="N",
+                        help="use the cover of the N-th book (default: 1)")
+    parser.add_argument("--flat-toc", action="store_true",
+                        help="list all chapters on one level instead of one entry per book "
+                             "(and leave out the generated cover and description pages)")
+    parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
+    args = parser.parse_args(argv)
+
+    output = args.output if args.output.lower().endswith(".epub") else args.output + ".epub"
+    try:
+        inputs, expanded = gather_inputs(args.inputs, ".epub", args.sort, args.reverse, skip=output)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len(inputs) < 2:
+        parser.error(f"need at least two EPUB files to merge, but found {len(inputs)}. Name the files, or give "
+                     f"the folder they are in (with nothing named, the current folder is used)")
+    stop = announce_files(inputs, expanded, args)
+    if stop is not None:
+        return stop
+    if not 1 <= args.cover <= len(inputs):
+        parser.error(f"--cover must be a number from 1 to {len(inputs)}")
+    if any(same_file(output, f) for f in inputs):
+        parser.error("the output file would overwrite one of the input books - choose another name with -o")
+    if os.path.exists(output) and not args.force:
+        if sys.stdin.isatty():
+            try:
+                answer = input(f"{output} already exists. Overwrite? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                return 1
+        else:
+            parser.error(f"{output} already exists - choose another name with -o or use --force")
+
+    books = []
+    try:
+        for n, name in enumerate(inputs, 1):
+            books.append(Book(name, n))
+        print("Merging:", flush=True)
+        for b in books:
+            print(f"  {b.index}. {b.title}  (EPUB {b.version}, {len(b.spine)} sections, "
+                  f"{count_nodes(b.toc())} contents entries)", flush=True)
+            for warning in b.warnings:
+                print(f"     warning: {warning}", file=sys.stderr, flush=True)
+        merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description)
+    except (EpubError, zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        for b in books:
+            b.zf.close()
+    print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# merge-pdfs
+# ---------------------------------------------------------------------------
+
+MERGE_PDFS_HELP = r"""
+merge-pdfs: merge two or more PDF files into a single PDF.
+
+Needs Python 3.8+ and pypdf (pip install pypdf). Nothing else.
+
+Examples
+    python booktools.py merge-pdfs "part 1.pdf" "part 2.pdf"
+    python booktools.py merge-pdfs a.pdf b.pdf c.pdf -o book.pdf -t "The Complete Book" -a "Jane Doe"
+    python booktools.py merge-pdfs "a.pdf:1-3,7" "b.pdf:5-"       # only some pages of each file
+    python booktools.py merge-pdfs --password secret locked.pdf other.pdf
+    python booktools.py merge-pdfs                                  # merges every .pdf in the current folder (asks first)
+    python booktools.py merge-pdfs "D:\My Scans\Report"             # merges every .pdf in the folder you name
+    python booktools.py merge-pdfs Report --sort name               # plain alphabetical order instead of number order
+    python booktools.py merge-pdfs Report --dry-run                 # only shows the order, merges nothing
+    python booktools.py merge-pdfs Report "appendix.pdf:1-3"        # a folder, then three pages of one more file
+
+What the merged PDF looks like
+  * The files follow each other in the order you list them. A folder you name (or the current folder, when
+    you name nothing) stands for all the .pdf files directly inside it, in name order: by default numbers
+    count as numbers ("part 2" before "part 10"); --sort name gives plain alphabetical order ("part 10"
+    before "part 2"); --reverse turns the order around. Names starting with a dot are skipped, and so is the
+    output file. A pattern like "part*.pdf" works too (Windows does not expand it for you). --dry-run only
+    shows the order; -y skips the question before a whole folder is merged.
+  * The bookmarks (outline) have one entry per file, named after the file's title (or its file name), and
+    each file's own bookmarks are kept nested below it. --no-bookmarks leaves them out, --keep-bookmarks-only
+    drops the per-file entries and keeps just the files' own bookmarks.
+  * Links inside a file keep working: they are re-pointed at the pages' new positions. Page labels
+    ("i, ii, 1, 2 ...") and fill-in form fields are not specially handled; check them in the result if
+    your files use them.
+  * Page selection: "file.pdf:1-3,7,9-" takes pages 1 to 3, page 7 and page 9 to the end (1-based). A file
+    name that really contains a colon after its last dot-extension still works: only a trailing
+    ":<digits, commas, dashes>" is read as a page selection.
+  * Document information: the title is "Title 1 + Title 2" unless you give one with -t; authors are combined
+    unless you give one with -a; subject and keywords are kept when all files that have them agree.
+    Other details (creator program, dates) are not carried over.
+
+  * Encrypted files: a PDF that opens without a password (only printing/copying is restricted) is merged
+    as it is. For one that needs a password give -p (repeat it to try several, in order), --password-env
+    VAR or --password-file FILE (one password per line); each file uses the first one that fits.
+    The merged file is not encrypted. To remove restrictions from single files, use unlock-pdfs.
+
+Your original files are only read, never modified. An existing output file is only replaced after
+confirmation (or with --force). The output is written to a temporary file first, so a failure never leaves a
+half-written PDF behind.
+"""
+
+
+class PdfMergeError(Exception):
+    """A problem with an input file that makes merging impossible."""
+
+
+SELECTION = re.compile(r"^(?P<path>.*?):(?P<pages>\d*(?:-\d*)?(?:,\d*(?:-\d*)?)*)$")
+
+
+def split_selection(argument):
+    """'a.pdf:1-3,7' -> ('a.pdf', '1-3,7'); 'a.pdf' -> ('a.pdf', None).
+
+    A real file with that exact name wins, so a name such as 'report:2020.pdf' is never misread."""
+    if os.path.exists(argument):
+        return argument, None
+    match = SELECTION.match(argument)
+    if match and match.group("pages") and re.search(r"\d", match.group("pages")):
+        return match.group("path"), match.group("pages")
+    return argument, None
+
+
+def parse_pages(spec, count, label):
+    """'1-3,7,9-' -> [0, 1, 2, 6, 8, ...] (zero-based page indexes, in the order written)."""
+    pages = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_text, _, end_text = part.partition("-")
+            start = int(start_text) if start_text else 1
+            end = int(end_text) if end_text else count
+        else:
+            start = end = int(part)
+        if start < 1 or end < start or end > count:
+            raise PdfMergeError(f"{label}: the page selection '{part}' does not fit a document with "
+                                f"{count} page(s)")
+        pages.extend(range(start - 1, end))
+    if not pages:
+        raise PdfMergeError(f"{label}: the page selection '{spec}' selects no pages")
+    return pages
+
+
+# --------------------------------------------------------------------------- reading a file
+
+@dataclass
+class Source:
+    path: str
+    index: int                      # 1-based position in the merge
+    reader: PdfReader
+    pages: List[int]                # zero-based page indexes that go into the merged file
+    selection: Optional[str] = None
+
+    @property
+    def info(self):
+        try:
+            return self.reader.metadata or {}
+        except Exception:           # a damaged information dictionary must not stop the merge
+            return {}
+
+    @property
+    def title(self):
+        title = (self.info.get("/Title") or "").strip()
+        return title or os.path.splitext(os.path.basename(self.path))[0]
+
+
+def open_source(argument, index, password=None):
+    require_pypdf()
+    path, selection = split_selection(argument)
+    try:
+        reader = PdfReader(path)
+    except FileNotFoundError:
+        raise PdfMergeError(f"{path}: file not found")
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise PdfMergeError(f"{path}: cannot be opened as a PDF ({exc})")
+    if reader.is_encrypted:
+        # `password` may be one password or a list; an empty one is tried first (owner-only protection).
+        candidates = [password] if isinstance(password, str) else list(password or [])
+        if not any(reader.decrypt(pw) for pw in [""] + candidates):
+            raise PdfMergeError(f"{path}: the PDF is password protected "
+                                f"({'none of the passwords given fits' if candidates else 'use --password'})")
+    try:
+        count = len(reader.pages)
+    except Exception as exc:
+        raise PdfMergeError(f"{path}: the page tree is damaged ({exc})")
+    if count == 0:
+        raise PdfMergeError(f"{path}: the PDF has no pages")
+    pages = parse_pages(selection, count, path) if selection else list(range(count))
+    return Source(path, index, reader, pages, selection)
+
+
+# --------------------------------------------------------------------------- the merge itself
+
+def combined_info(sources, title, author):
+    """Title, author and the other document information fields of the merged PDF."""
+    info = {"/Title": title or " + ".join(unique(s.title for s in sources))}
+    authors = [author] if author else unique(str(s.info.get("/Author") or "").strip() for s in sources)
+    if authors:
+        info["/Author"] = ", ".join(authors)
+    for key in ("/Subject", "/Keywords"):
+        values = unique(str(s.info.get(key) or "").strip() for s in sources)
+        if len(values) == 1:                    # kept only when every file that has it agrees
+            info[key] = values[0]
+    return info
+
+
+def merge_pdfs(sources, output, title=None, author=None, bookmarks="files"):
+    """bookmarks: 'files' (one entry per file, its own bookmarks nested), 'own' (only the files' own
+    bookmarks) or 'none'."""
+    require_pypdf()
+    writer = PdfWriter()
+    for s in sources:
+        whole = s.pages == list(range(len(s.reader.pages)))
+        # pypdf takes a page selection as a list of indexes; None means the whole file.
+        pages = None if whole else s.pages
+        outline_title = s.title if bookmarks == "files" else None
+        try:
+            writer.append(s.reader, outline_item=outline_title, pages=pages,
+                          import_outline=bookmarks != "none")
+        except Exception as exc:
+            raise PdfMergeError(f"{s.path}: could not be added ({exc})")
+    writer.add_metadata(combined_info(sources, title, author))
+    total = len(writer.pages)
+    tmp = output + ".part"
+    try:
+        with open(tmp, "wb") as fh:
+            writer.write(fh)
+        os.replace(tmp, output)
+    finally:
+        writer.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return total
+
+
+# --------------------------------------------------------------------------- command line
+
+def merge_pdfs_main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
+
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} merge-pdfs", description=MERGE_PDFS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="With nothing named, every .pdf in the current folder is merged. Name a folder to merge the .pdf "
+               "files in that folder instead. Files from a folder are put in order by name, with numbers counted "
+               "as numbers ('part 2' comes before 'part 10'); --sort name gives plain alphabetical order.")
+    parser.add_argument("inputs", nargs="*", metavar="PDF_OR_FOLDER",
+                        help="the files to merge, in order; 'file.pdf:1-3,7' selects pages; a folder stands for "
+                             "all the .pdf files in it (with nothing named, the current folder is used)")
+    add_folder_options(parser)
+    parser.add_argument("-o", "--output", default="merged.pdf", help="output file (default: merged.pdf)")
+    parser.add_argument("-t", "--title", help="title of the merged PDF (default: 'Title 1 + Title 2 + ...')")
+    parser.add_argument("-a", "--author", help="author of the merged PDF (default: the authors of the inputs)")
+    parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                        help="password for encrypted input files; repeat it to try several in order")
+    parser.add_argument("--password-env", metavar="VAR",
+                        help="read a password from this environment variable")
+    parser.add_argument("--password-file", metavar="FILE",
+                        help="text file with one password per line (passwords you already know)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--no-bookmarks", action="store_true", help="leave bookmarks out completely")
+    group.add_argument("--keep-bookmarks-only", action="store_true",
+                       help="keep the files' own bookmarks but add no entry per file")
+    parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
+    args = parser.parse_args(argv)
+
+    output = args.output if args.output.lower().endswith(".pdf") else args.output + ".pdf"
+    try:
+        inputs, expanded = gather_inputs(args.inputs, ".pdf", args.sort, args.reverse, skip=output)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len(inputs) < 2:
+        parser.error(f"need at least two PDF files to merge, but found {len(inputs)}. Name the files, or give "
+                     f"the folder they are in (with nothing named, the current folder is used)")
+    stop = announce_files(inputs, expanded, args)
+    if stop is not None:
+        return stop
+    if any(same_file(output, split_selection(f)[0]) for f in inputs):
+        parser.error("the output file would overwrite one of the input files - choose another name with -o")
+    if os.path.exists(output) and not args.force:
+        if sys.stdin.isatty():
+            try:
+                answer = input(f"{output} already exists. Overwrite? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                return 1
+        else:
+            parser.error(f"{output} already exists - choose another name with -o or use --force")
+
+    bookmarks = "none" if args.no_bookmarks else "own" if args.keep_bookmarks_only else "files"
+    try:
+        passwords = load_passwords(args)
+        sources = [open_source(name, n, passwords) for n, name in enumerate(inputs, 1)]
+        print("Merging:", flush=True)
+        for s in sources:
+            part = f", pages {s.selection}" if s.selection else ""
+            print(f"  {s.index}. {s.title}  ({len(s.pages)} of {len(s.reader.pages)} pages{part})", flush=True)
+        total = merge_pdfs(sources, output, args.title, args.author, bookmarks)
+    except (PdfMergeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Saved {output} ({total} pages, {os.path.getsize(output) / 1024:.0f} KB)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# unlock-pdfs
+# ---------------------------------------------------------------------------
+
+UNLOCK_PDFS_HELP = r"""
+unlock-pdfs: batch-create unlocked (decrypted, restriction-free) copies of PDFs.
+
+Handles two cases:
+  1. Owner-password-only PDFs (open freely, but block printing/copying/editing).
+     Unlocked automatically; no password needed.
+  2. PDFs with an open (user) password. You must supply the password
+     (-p/--password, --password-env, --password-file, a per-file sidecar
+     text file, or an interactive prompt). Give -p more than once to try a
+     short chain of candidates in order, e.g. -p old -p new tries "old"
+     first and "new" if that fails. This script never guesses or
+     brute-forces passwords.
+
+     By default, for a PDF named "secret.pdf" the script also looks for a
+     same-name "secret.txt" next to it and tries the password(s) in that
+     file first. Point it at a different extension with --sidecar-ext, or
+     turn this off with --no-sidecar.
+
+Safety guarantees:
+  * Originals are never modified.
+  * Each output is written to a temp file, verified (opens, unencrypted, same
+    page count), then atomically moved into place. A failed file never leaves
+    a partial or corrupt output behind.
+  * The output folder is excluded from scanning, so re-runs never re-process
+    their own output.
+
+Requirements:
+    pip install pikepdf
+
+Examples:
+    python booktools.py unlock-pdfs                 # unlock every PDF in the current folder
+    python booktools.py unlock-pdfs secret.pdf
+    python booktools.py unlock-pdfs C:\docs\pdfs --recursive -o C:\docs\unlocked
+    python booktools.py unlock-pdfs secret.pdf -p old_password -p new_password -p backup_password
+    python booktools.py unlock-pdfs "C:\docs\*.pdf" --password-env PDF_PASS
+    python booktools.py unlock-pdfs folder -r --password-file known_passwords.txt --log report.csv
+    python booktools.py unlock-pdfs folder --dry-run
+    python booktools.py unlock-pdfs folder -r --sidecar-ext pwd   # secret.pdf -> secret.pwd
+    python booktools.py unlock-pdfs folder -r --no-sidecar        # ignore any secret.txt files
+
+Exit codes: 0 all good, 1 one or more files failed, 2 usage/setup error,
+            130 interrupted (Ctrl+C).
+"""
+
+
+MAX_PROMPT_ATTEMPTS = 3
+
+
+@dataclass
+class Result:
+    src: Path
+    status: str          # ok | skipped | failed | dry
+    detail: str
+    output: Path | None = None
+
+
+class NeedPassword(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# Input discovery
+# --------------------------------------------------------------------------- #
+def expand_inputs(inputs):
+    """Expand wildcards ourselves (Windows cmd/PowerShell don't)."""
+    out = []
+    for item in inputs:
+        if any(c in item for c in "*?[") and not os.path.exists(item):
+            matches = sorted(glob.glob(item, recursive=True))
+            if not matches:
+                warn(f"no files match pattern: {item}")
+            out.extend(matches)
+        else:
+            out.append(item)
+    return out
+
+
+def collect_jobs(inputs, recursive: bool, out_dir: Path):
+    """Return [(pdf_path, relative_subdir)] with duplicates and output dir removed."""
+    jobs, seen = [], set()
+
+    def add(path: Path, rel: Path):
+        try:
+            rp = path.resolve()
+        except OSError:
+            return
+        if rp in seen or out_dir in rp.parents:
+            return
+        seen.add(rp)
+        jobs.append((path, rel))
+
+    for item in expand_inputs(inputs):
+        p = Path(item)
+        if p.is_file():
+            if p.suffix.lower() == ".pdf":
+                add(p, Path("."))
+            else:
+                warn(f"skipping (not a .pdf): {p}")
+        elif p.is_dir():
+            if recursive:
+                def on_error(e):
+                    warn(f"cannot read folder: {e}")
+                for root, dirs, files in os.walk(p, onerror=on_error):
+                    dirs.sort()
+                    # prune the output folder so we never scan our own output
+                    dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != out_dir]
+                    rel = Path(root).relative_to(p)
+                    for name in sorted(files):
+                        if name.lower().endswith(".pdf"):
+                            add(Path(root) / name, rel)
+            else:
+                try:
+                    names = sorted(os.listdir(p))
+                except OSError as e:
+                    warn(f"cannot read folder {p}: {e}")
+                    continue
+                for name in names:
+                    f = p / name
+                    if name.lower().endswith(".pdf") and f.is_file():
+                        add(f, Path("."))
+        else:
+            warn(f"not found: {p}")
+    return jobs
+
+
+# --------------------------------------------------------------------------- #
+# Passwords
+# --------------------------------------------------------------------------- #
+def read_password_lines(path: Path) -> list:
+    """One password per line from a text file. Handles BOM, CRLF, and lone-CR
+    line endings; trailing spaces on a line are kept (a password can
+    legitimately end in a space), only the line ending is stripped, and
+    truly empty lines are skipped. A whitespace-only line is NOT empty, so
+    a password that consists solely of whitespace is preserved."""
+    # utf-8-sig tolerates the BOM Windows Notepad adds.
+    text = path.read_text(encoding="utf-8-sig")
+    # Normalise line endings ourselves instead of using str.splitlines(),
+    # which also splits on \x0b, \x1c, \x85, \u2028, \u2029, etc. and would
+    # silently corrupt a password containing one of those characters.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return [line for line in text.split("\n") if line]
+
+
+def load_passwords(args):
+    """Build the ordered list of passwords to try per file (first match wins).
+
+    Order: each -p/--password, in the order given, then --password-env,
+    then each line of --password-file. (Any per-file sidecar password is
+    tried before all of these -- see sidecar_passwords().)
+    """
+    pwds = []
+    if args.password:
+        pwds.extend(args.password)
+    if args.password_env:
+        val = os.environ.get(args.password_env)
+        if val:
+            pwds.append(val)
+        else:
+            warn(f"environment variable {args.password_env} is not set or empty")
+    if args.password_file:
+        try:
+            pwds.extend(read_password_lines(Path(args.password_file)))
+        except (OSError, UnicodeDecodeError) as e:
+            sys.exit(f"Could not read password file: {e}")
+    # de-duplicate, keep order
+    return list(dict.fromkeys(pwds))
+
+
+def sidecar_path(src: Path, ext: str) -> Path:
+    # src.with_suffix() mishandles names with dots (e.g. "v1.2.pdf" -> "v1.txt"),
+    # so build the sidecar name from the full filename instead.
+    return src.with_name(src.stem + "." + ext.lstrip("."))
+
+
+def sidecar_passwords(src: Path, args) -> list:
+    """Passwords from <same name as src>.<sidecar-ext> (default: .txt), if any.
+
+    One password per line, so a sidecar can hold a short list of candidates
+    (e.g. a couple of guesses) and not just a single password.
+    """
+    if args.no_sidecar:
+        return []
+    path = sidecar_path(src, args.sidecar_ext)
+    if path.resolve() == src.resolve() or not path.is_file():
+        return []
+    try:
+        pwds = read_password_lines(path)
+    except (OSError, UnicodeDecodeError) as e:
+        warn(f"cannot read password sidecar {path.name}: {e}")
+        return []
+    if not pwds:
+        warn(f"password sidecar {path.name} is empty")
+    return pwds
+
+
+def open_pdf(src: Path, passwords: list, interactive: bool):
+    """Open src, trying no password, each candidate in `passwords`, then
+    (optionally) an interactive prompt.
+
+    Returns (pdf, how, matched_password). `matched_password` is the entry
+    from `passwords` that worked, or None if no password was needed or one
+    was typed at the prompt (callers that care about the typed one should
+    look at `how == "entered password"` and keep track of it themselves).
+    """
+    try:
+        return pikepdf.open(src), "no password needed", None
+    except pikepdf.PasswordError:
+        pass
+
+    for pw in passwords:
+        try:
+            return pikepdf.open(src, password=pw), "supplied password", pw
+        except pikepdf.PasswordError:
+            continue
+
+    if interactive:
+        for _ in range(MAX_PROMPT_ATTEMPTS):
+            pw = getpass.getpass(f"Password for '{src.name}' (blank to skip): ")
+            if not pw:
+                break
+            try:
+                pdf = pikepdf.open(src, password=pw)
+                return pdf, "entered password", pw
+            except pikepdf.PasswordError:
+                print("  incorrect password")
+        raise NeedPassword("password required (skipped or incorrect)")
+
+    raise NeedPassword("password required (none supplied; prompting disabled)")
+
+
+# --------------------------------------------------------------------------- #
+# PDF inspection
+# --------------------------------------------------------------------------- #
+def describe_encryption(pdf) -> str:
+    if not pdf.is_encrypted:
+        return "was not encrypted"
+    try:
+        enc = pdf.encryption
+        return f"removed encryption (R{enc.R}, {enc.bits}-bit)"
+    except Exception:
+        return "removed encryption"
+
+
+def has_signature(pdf) -> bool:
+    try:
+        acro = pdf.Root.get("/AcroForm")
+        return acro is not None and (int(acro.get("/SigFlags", 0)) & 1) == 1
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Output handling
+# --------------------------------------------------------------------------- #
+def choose_output(dst: Path, policy: str) -> Path | None:
+    if not dst.exists() or policy == "overwrite":
+        return dst
+    if policy == "skip":
+        return None
+    n = 1
+    while True:
+        cand = dst.with_name(f"{dst.stem}_{n}{dst.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def save_verified(pdf, final: Path, expected_pages: int) -> None:
+    """Write to a temp file, verify it, then atomically move it into place."""
+    final.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".unlock_", suffix=".tmp", dir=final.parent)
+    os.close(fd)
+    # mkstemp creates the file with mode 0600; apply the usual default
+    # (0666 & ~umask) so the output isn't unexpectedly owner-only.
+    try:
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+        os.chmod(tmp_name, 0o666 & ~current_umask)
+    except (OSError, AttributeError):
+        pass
+    try:
+        pdf.save(tmp_name, encryption=False)
+        try:
+            with pikepdf.open(tmp_name) as check:  # must open with NO password
+                if check.is_encrypted:
+                    raise RuntimeError("verification failed: output is still encrypted")
+                if len(check.pages) != expected_pages:
+                    raise RuntimeError(
+                        f"verification failed: page count {len(check.pages)} != {expected_pages}"
+                    )
+        except pikepdf.PasswordError:
+            raise RuntimeError("verification failed: output still needs a password")
+        os.replace(tmp_name, final)
+    except BaseException:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# Per-file work
+# --------------------------------------------------------------------------- #
+def process_one(src: Path, rel: Path, args, passwords, interactive, out_dir: Path) -> Result:
+    try:
+        if src.stat().st_size == 0:
+            return Result(src, "failed", "file is empty (0 bytes)")
+    except OSError as e:
+        return Result(src, "failed", f"cannot read: {e}")
+
+    pdf = None
+    try:
+        # Pick the destination and check --on-exists / self-overwrite *before*
+        # opening the PDF, so we never prompt for a password on a file whose
+        # output would just be skipped.
+        dst = choose_output(out_dir / rel / f"{src.stem}{args.suffix}.pdf", args.on_exists)
+        if dst is None:
+            return Result(src, "skipped", "output already exists (--on-exists skip)")
+        if dst.resolve() == src.resolve():
+            return Result(src, "failed", "refusing to overwrite the original file")
+
+        sidecar = sidecar_passwords(src, args)
+        # Try this file's own sidecar password(s) first (most likely to
+        # match), then the batch-wide ones. A sidecar password is never
+        # added to the batch-wide list, so it can't leak into other files.
+        try_order = list(dict.fromkeys(sidecar + passwords))
+        try:
+            pdf, how, matched = open_pdf(src, try_order, interactive)
+        except NeedPassword as e:
+            return Result(src, "failed", str(e))
+        except (pikepdf.PdfError, OSError) as e:
+            return Result(src, "failed", f"cannot open: {e}")
+
+        if how == "supplied password" and matched in sidecar:
+            how = "sidecar password"
+        elif how == "entered password":
+            # Remember it for the rest of the batch. (An interactive password
+            # can never be a duplicate: the batch list was already tried, and
+            # pikepdf's password check is deterministic.)
+            passwords.append(matched)
+
+        was_encrypted = pdf.is_encrypted
+        if args.skip_unencrypted and not was_encrypted:
+            return Result(src, "skipped", "not encrypted (--skip-unencrypted)")
+
+        note = describe_encryption(pdf)
+        if has_signature(pdf):
+            note += "; WARNING: digital signature will no longer validate"
+        detail = f"{note} ({how})"
+
+        if args.dry_run:
+            return Result(src, "dry", f"would write {dst}  [{detail}]", dst)
+
+        try:
+            save_verified(pdf, dst, len(pdf.pages))
+        except (pikepdf.PdfError, OSError, RuntimeError) as e:
+            return Result(src, "failed", f"cannot save: {e}")
+        return Result(src, "ok", detail, dst)
+    except Exception as e:  # last-resort guard: one bad file must not stop the batch
+        return Result(src, "failed", f"unexpected error: {type(e).__name__}: {e}")
+    finally:
+        if pdf is not None:
+            try:
+                pdf.close()
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def unlock_build_parser():
+    ap = argparse.ArgumentParser(
+        prog=f"{PROG} unlock-pdfs", description=UNLOCK_PDFS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("inputs", nargs="*",
+                    help="PDF files, folders, and/or wildcards "
+                         "(default: every PDF in the current folder)")
+    ap.add_argument("-o", "--output", default="unlocked_pdfs",
+                    help="Output folder (default: ./unlocked_pdfs)")
+    ap.add_argument("-r", "--recursive", action="store_true",
+                    help="Search folders recursively (subfolder layout is preserved)")
+    ap.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                    help="Open password to try. Repeat to try several in order, "
+                         "e.g. -p first -p second -p third tries 'first'; if that's "
+                         "wrong, tries 'second'; if that's wrong, tries 'third'. "
+                         "Visible in process lists; prefer --password-env or "
+                         "--password-file for anything sensitive.")
+    ap.add_argument("--password-env", metavar="VAR",
+                    help="Read an open password from this environment variable")
+    ap.add_argument("--password-file", metavar="FILE",
+                    help="Text file with one password per line "
+                         "(passwords YOU already know, not a cracking wordlist)")
+    ap.add_argument("--sidecar-ext", default="txt", metavar="EXT",
+                    help="For each PDF, also try the password(s) in a same-name "
+                         "file with this extension before anything else, e.g. "
+                         "secret.pdf -> secret.txt (default: txt). One password "
+                         "per line; a missing sidecar file is fine, it's just "
+                         "skipped.")
+    ap.add_argument("--no-sidecar", action="store_true",
+                    help="Don't look for per-file <name>.<sidecar-ext> password files")
+    ap.add_argument("--no-prompt", action="store_true",
+                    help="Never ask for a password interactively")
+    ap.add_argument("--suffix", default="_unlocked",
+                    help="Suffix added to output names (default: _unlocked)")
+    ap.add_argument("--on-exists", choices=["rename", "skip", "overwrite"],
+                    default="rename",
+                    help="If an output file already exists (default: rename)")
+    ap.add_argument("--skip-unencrypted", action="store_true",
+                    help="Don't copy PDFs that aren't encrypted")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Show what would happen; write nothing")
+    ap.add_argument("--log", metavar="CSV", help="Write a per-file CSV report")
+    return ap
+
+
+def write_log(path: str, results) -> None:
+    try:
+        with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["source", "status", "output", "detail"])
+            for r in results:
+                w.writerow([str(r.src), r.status, str(r.output or ""), r.detail])
+        print(f"Report written: {path}")
+    except OSError as e:
+        warn(f"could not write log file: {e}")
+
+
+def unlock_pdfs_main(argv=None) -> int:
+    make_console_safe()
+    require_pikepdf()
+    parser = unlock_build_parser()
+    args = parser.parse_args(argv)
+    no_args_given = not args.inputs
+    if no_args_given:
+        args.inputs = ["."]
+
+    # Reject path separators / '..' in name components that get joined into
+    # output paths, otherwise --suffix / --sidecar-ext could write outside
+    # the output folder.
+    for flag_name, value in (("--suffix", args.suffix),
+                             ("--sidecar-ext", args.sidecar_ext)):
+        if (os.sep in value
+                or (os.altsep is not None and os.altsep in value)
+                or ".." in value):
+            parser.error(f"{flag_name} must not contain path separators or '..'")
+
+    out_dir = Path(args.output).resolve()
+    if not args.suffix and not args.dry_run and args.on_exists == "overwrite":
+        print("Refusing: empty --suffix with --on-exists overwrite risks overwriting "
+              "originals.", file=sys.stderr)
+        return 2
+
+    jobs = collect_jobs(args.inputs, args.recursive, out_dir)
+    if not jobs:
+        print("No PDF files found.", file=sys.stderr)
+        return 2
+
+    if not args.dry_run:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"Cannot create output folder {out_dir}: {e}", file=sys.stderr)
+            return 2
+
+    passwords = load_passwords(args)
+    interactive = (not args.no_prompt) and sys.stdin is not None and sys.stdin.isatty()
+
+    print(f"Found {len(jobs)} PDF(s). Output folder: {out_dir}"
+          f"{'  [DRY RUN]' if args.dry_run else ''}\n")
+
+    results: list[Result] = []
+    interrupted = False
+    try:
+        for i, (src, rel) in enumerate(jobs, 1):
+            r = process_one(src, rel, args, passwords, interactive, out_dir)
+            results.append(r)
+            tag = {"ok": " OK ", "skipped": "SKIP", "failed": "FAIL", "dry": "DRY "}[r.status]
+            target = f" -> {r.output.name}" if r.output and r.status == "ok" else ""
+            print(f"[{tag}] ({i}/{len(jobs)}) {src.name}{target}  {r.detail}")
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrupted. Finished files are kept; the file in progress was discarded.")
+
+    ok = sum(r.status == "ok" for r in results)
+    skipped = sum(r.status == "skipped" for r in results)
+    failed = [r for r in results if r.status == "failed"]
+    dry = sum(r.status == "dry" for r in results)
+    remaining = len(jobs) - len(results)
+
+    summary = f"\nDone. {ok} unlocked, {skipped} skipped, {len(failed)} failed"
+    if dry:
+        summary += f", {dry} would be processed (dry run)"
+    if remaining:
+        summary += f", {remaining} not processed"
+    print(summary + ".")
+    if failed:
+        print("\nFailures:")
+        for r in failed:
+            print(f"  - {r.src}: {r.detail}")
+
+    if args.log:
+        write_log(args.log, results)
+
+    if interrupted:
+        return 130
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
+# rename-epubs
+# ---------------------------------------------------------------------------
+
+RENAME_EPUBS_HELP = r"""Rename every .epub in the current directory to the title stored in its OPF.
+
+Usage:
+    python booktools.py rename-epubs                   # "Title.epub"
+    python booktools.py rename-epubs --author          # "Title - Author.epub"
+    python booktools.py rename-epubs --author-first    # "Author - Title.epub"
+    python booktools.py rename-epubs --dry-run         # preview only (combine with any option)
+    python booktools.py rename-epubs ~/books           # a folder instead of the current one
+
+Filenames are sanitized so they are valid on both Linux and Windows.
+Standard library only. Files are only renamed, never changed.
+"""
+
+
+NS_OPF_BRACED = "{http://www.idpf.org/2007/opf}"
+
+
+# Characters illegal on Windows (superset of Linux's "/" and NUL), plus ";"
+ILLEGAL = re.compile(r'[<>:"/\\|?*;\x00-\x1f\x7f]')
+
+
+# Device names Windows refuses as filenames (with or without extension)
+RESERVED = {"CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10))}
+
+
+MAX_LEN = 150      # leaves room for ".epub" and " (n)" suffixes
+
+
+MAX_AUTHORS = 3    # more than this becomes "First Author et al."
+
+
+def clean_text(el):
+    """All text inside an element, with whitespace flattened."""
+    return " ".join("".join(el.itertext()).split())
+
+
+def pick_title(opf):
+    """Main <dc:title>, whatever attributes the tags carry."""
+    titles = []  # (id, text)
+    for el in opf.iter():
+        if local(el.tag) == "title":
+            text = clean_text(el)
+            if text:
+                titles.append((el.attrib.get("id"), text))
+    if not titles:
+        return None
+
+    # EPUB 3: <meta refines="#id" property="title-type">main</meta>
+    main_ids = {
+        el.attrib.get("refines", "").lstrip("#")
+        for el in opf.iter()
+        if local(el.tag) == "meta"
+        and el.attrib.get("property") == "title-type"
+        and (el.text or "").strip() == "main"
+    }
+    for tid, text in titles:
+        if tid and tid in main_ids:
+            return text
+    return titles[0][1]  # EPUB 2 / no markers: first title wins
+
+
+def pick_author(opf):
+    """Author(s) from <dc:creator>, preferring ones with role 'aut'."""
+    # EPUB 3 roles: <meta refines="#id" property="role">aut</meta>
+    roles = {}
+    for el in opf.iter():
+        if local(el.tag) == "meta" and el.attrib.get("property") == "role":
+            roles[el.attrib.get("refines", "").lstrip("#")] = (el.text or "").strip()
+
+    creators = []  # (text, role)
+    for el in opf.iter():
+        if local(el.tag) == "creator":
+            text = clean_text(el)
+            if not text:
+                continue
+            # EPUB 2: opf:role="aut"  /  EPUB 3: refines meta above
+            role = el.attrib.get(NS_OPF_BRACED + "role") or roles.get(el.attrib.get("id", ""))
+            creators.append((text, role))
+    if not creators:
+        return None
+
+    authors = [t for t, r in creators if r == "aut"] or [t for t, _ in creators]
+    authors = list(dict.fromkeys(authors))  # drop duplicates, keep order
+    if len(authors) > MAX_AUTHORS:
+        return f"{authors[0]} et al."
+    return ", ".join(authors)
+
+
+def get_metadata(epub_path):
+    """Return (title, author) from the book's OPF; either may be None."""
+    with zipfile.ZipFile(epub_path) as z:
+        container = ET.fromstring(z.read("META-INF/container.xml"))
+        opf_path = None
+        for el in container.iter():
+            if local(el.tag) == "rootfile":
+                opf_path = unquote(el.attrib["full-path"])
+                break
+        if not opf_path:
+            return None, None
+        opf = ET.fromstring(z.read(opf_path))
+    return pick_title(opf), pick_author(opf)
+
+
+def sanitize(name):
+    name = name.replace(":", " -")        # "Title: Sub" -> "Title - Sub"
+    name = ILLEGAL.sub("", name)          # drop everything else illegal
+    name = re.sub(r"\s+", " ", name)      # collapse whitespace/newlines
+    name = name.strip(" .")               # Windows disallows trailing dot/space
+    name = name[:MAX_LEN].rstrip(" .")
+    if name.split(".")[0].upper() in RESERVED:
+        name = "_" + name
+    return name
+
+
+def build_stem(title, author, mode):
+    """Combine title/author per mode: 'title', 'author', or 'author-first'."""
+    title = sanitize(title) if title else ""
+    author = sanitize(author) if author else ""
+    if not title:
+        return ""
+    if mode == "title" or not author:
+        return title
+    parts = [title, author] if mode == "author" else [author, title]
+    return sanitize(" - ".join(parts))   # re-check combined length / edge cases
+
+
+def unique_path(folder, stem, taken):
+    """Pick a name that doesn't clash (case-insensitively, for Windows)."""
+    candidate, n = f"{stem}.epub", 2
+    while candidate.lower() in taken:
+        candidate = f"{stem} ({n}).epub"
+        n += 1
+    return folder / candidate
+
+
+def rename_epubs_main(argv=None):
+    parser = argparse.ArgumentParser(prog=f"{PROG} rename-epubs", description=RENAME_EPUBS_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", nargs="?", default=".",
+                        help="folder with the .epub files (default: the current folder)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--author", action="store_true", help='name files "Title - Author.epub"')
+    group.add_argument("--author-first", action="store_true", help='name files "Author - Title.epub"')
+    parser.add_argument("--dry-run", action="store_true", help="preview only; rename nothing")
+    args = parser.parse_args(argv)
+    dry_run = args.dry_run
+    mode = "author-first" if args.author_first else "author" if args.author else "title"
+
+    folder = Path(args.folder).resolve()
+    if not folder.is_dir():
+        print(f"error: not a folder: {folder}", file=sys.stderr)
+        return 2
+    epubs = sorted(p for p in folder.iterdir()
+                   if p.is_file() and p.suffix.lower() == ".epub")
+    if not epubs:
+        print("No .epub files found in", folder)
+        return 0
+
+    taken = {p.name.lower() for p in epubs}
+    renamed = failed = 0
+    for path in epubs:
+        try:
+            title, author = get_metadata(path)
+        except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as e:
+            print(f"SKIP  {path.name}: unreadable ({e})")
+            continue
+
+        stem = build_stem(title, author, mode)
+        if not stem:
+            print(f"SKIP  {path.name}: no usable title")
+            continue
+        if path.name == f"{stem}.epub":
+            print(f"OK    {path.name}: already named correctly")
+            continue
+
+        taken.discard(path.name.lower())
+        target = unique_path(folder, stem, taken)
+        taken.add(target.name.lower())
+
+        print(f"{'WOULD ' if dry_run else ''}RENAME  {path.name}  ->  {target.name}")
+        if not dry_run:
+            try:
+                path.rename(target)
+            except OSError as e:
+                print(f"FAIL  {path.name}: cannot rename ({e})")
+                taken.discard(target.name.lower())
+                taken.add(path.name.lower())
+                failed += 1
+                continue
+        renamed += 1
+
+    print(f"\n{renamed} file(s) {'would be ' if dry_run else ''}renamed.")
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
+# serve
+# ---------------------------------------------------------------------------
+
+# This section is the single-file server from github.com/official-kandoamoa/epub-server
+# (MIT License, Copyright (c) 2026 official-kandoamoa), with five names changed so they do not clash
+# with the rest of this file: Book -> ServedBook, open_source -> open_book_source,
+# parse_xml -> parse_untrusted_xml, warn -> serve_warn, main -> serve_main.
+
+SERVE_HELP = r"""serve: serve an EPUB as a local website so you can read it in a browser.
+
+Stdlib only - no pip installs needed, works anywhere Python does (including
+Termux). Reads the epub's own container.xml to find the OPF file, whatever
+it's actually named, and always serves text with an explicit UTF-8 charset
+so accented characters, curly quotes, CJK, emoji, etc. don't turn into
+mojibake, no matter what encoding the original files were authored in.
+
+Aims to support "all kinds" of epub in the wild, not just tidy ones:
+  - EPUB2 (toc.ncx) and EPUB3 (nav.xhtml) table of contents, nested, with a
+    heuristic per-chapter fallback when neither is present or parseable.
+  - Cover image, on the index page, from either EPUB3 or EPUB2 metadata.
+  - Multiple authors, right-to-left languages.
+  - Percent-encoded / oddly-normalized / legacy-CP437 filenames inside the
+    zip, which real-world epubs from a variety of tools do use.
+  - Embedded fonts obfuscated with the standard IDPF or Adobe schemes are
+    de-obfuscated on the fly, so custom typefaces actually render.
+  - Genuine DRM (anything else listed in encryption.xml) is detected and
+    reported clearly instead of being served as garbage or crashing - this
+    tool does not attempt to circumvent real content-protection schemes.
+
+Works on a raw .epub file, or a folder you already extracted one into.
+
+It can also host PDFs: point it at a single .pdf, or at a folder of PDFs (searched
+recursively) and it serves a library page plus an in-browser viewer. PDFs are
+streamed straight from disk with HTTP Range support, so big files open quickly
+and the browser can jump around in them without downloading everything first.
+
+Usage:
+    python booktools.py serve book.epub
+    python booktools.py serve book.epub --port 9000
+    python booktools.py serve ./already-extracted-folder
+    python booktools.py serve paper.pdf
+    python booktools.py serve ./folder-of-pdfs
+"""
+
+
+CONTAINER_NS = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container'}
+
+
+OPF_NS = {'opf': 'http://www.idpf.org/2007/opf'}
+
+
+DC_NS = {'dc': 'http://purl.org/dc/elements/1.1/'}
+
+
+XHTML_NS_URI = 'http://www.w3.org/1999/xhtml'
+
+
+EPUB_OPS_NS_URI = 'http://www.idpf.org/2007/ops'
+
+
+NCX_NS_URI = 'http://www.daisy.org/z3986/2005/ncx/'
+
+
+XML_ENC_NS_URI = 'http://www.w3.org/2001/04/xmlenc#'
+
+
+TAG_RE = re.compile(r'<[^<>]*>')
+
+
+XML_DECL_RE = re.compile(r'^\s*<\?xml[^>]*\?>\s*')
+
+
+# Everything below that looks through a chapter's markup is written to take time proportional
+# to the chapter's size, whatever it contains. A pattern like `<!--.*?-->` is not: given a
+# file with thousands of unterminated `<!--`, each one rescans the rest of the file, so a
+# few hundred KB of hostile markup can freeze the (single-threaded-in-practice) server for
+# minutes. So the openers are matched with patterns that cannot run past the next `<` or `>`,
+# and the closers are looked for with one forward search that, on failure, ends the work.
+_SKIP_START_RE = re.compile(r'<!--|<!\[CDATA\[|<(script|style)\b[^<>]*>', re.IGNORECASE)
+
+
+_COMMENT_CDATA_START_RE = re.compile(r'<!--|<!\[CDATA\[')
+
+
+_SKIP_END_RES = {
+    '<!--': re.compile(r'-->'),
+    '<![cdata[': re.compile(r'\]\]>'),
+    'script': re.compile(r'</script\s*>', re.IGNORECASE),
+    'style': re.compile(r'</style\s*>', re.IGNORECASE),
+}
+
+
+_OPEN_TAG_RES = {
+    name: re.compile(rf'<{name}\b[^<>]*>', re.IGNORECASE) for name in ('title', 'h1', 'body')
+}
+
+
+_CLOSE_TAG_RES = {name: re.compile(rf'</{name}\s*>', re.IGNORECASE) for name in ('title', 'h1')}
+
+
+# Only the start of a chapter is searched for its title.
+TITLE_SCAN_CHARS = 256 * 1024
+
+
+IDPF_FONT_ALG = 'http://www.idpf.org/2008/embedding'
+
+
+ADOBE_FONT_ALG = 'http://ns.adobe.com/pdf/enc#RC'
+
+
+FONT_OBFUSCATION_WINDOWS = {IDPF_FONT_ALG: 1040, ADOBE_FONT_ALG: 1024}
+
+
+RTL_LANGUAGES = {'ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd', 'dv', 'ckb', 'syr'}
+
+
+# Resource handling. Chapters, stylesheets and the book's metadata files are read fully into
+# memory (and the cap below stops a hostile or corrupt entry from exhausting it); anything
+# bigger than STREAM_THRESHOLD that isn't text - and all audio/video - is streamed in chunks
+# instead, with Range support so media can seek.
+MAX_INMEMORY_BYTES = 32 * 1024 * 1024
+
+
+# A table of contents nested deeper than this is cut off there (real ones are 2-4 levels), so
+# a hostile one can't exhaust the interpreter's recursion limit while it is parsed and drawn.
+MAX_TOC_DEPTH = 32
+
+
+STREAM_THRESHOLD = 4 * 1024 * 1024
+
+
+STREAM_CHUNK = 64 * 1024
+
+
+CHAPTER_CACHE_BYTES = 32 * 1024 * 1024
+
+
+TEXT_DOC_EXTS = ('.xhtml', '.html', '.htm')
+
+
+# Bump when the way chapters are processed changes, so browsers drop their cached copies.
+ETAG_SALT = 'e2'
+
+
+# A request for a PDF the last scan did not find triggers a rescan (the file may have been added
+# since), but at most this often: walking a big folder for every bad URL would let anyone who can
+# reach the port keep the server busy. The library and viewer pages always rescan.
+PDF_RESCAN_MIN_INTERVAL = 1.0  # seconds
+
+
+def build_csp(allow_scripts=False, allow_remote=False):
+    """The Content-Security-Policy sent with every EPUB response.
+
+    A book is untrusted content served from your own machine, so by default it may not run
+    scripts and may only load things from the book itself (or inline `data:` URLs): no
+    tracking pixels, remote fonts or stylesheets, no forms, no framing by other sites.
+    --allow-scripts and --allow-remote relax that for a book you trust."""
+    remote = ' https:' if allow_remote else ''
+    scripts = ("'self' 'unsafe-inline' 'unsafe-eval'" + remote) if allow_scripts else "'none'"
+    return '; '.join(
+        [
+            f"default-src 'self' data:{remote}",
+            f"style-src 'self' 'unsafe-inline'{remote}",
+            f'script-src {scripts}',
+            "object-src 'self'",
+            "base-uri 'self'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ]
+    )
+
+
+LOOPBACK_NAMES = {'localhost', '127.0.0.1', '::1'}
+
+
+def allowed_host_names(bind_host):
+    """The Host header values to accept when listening on a loopback address, else None.
+
+    A web page can point its own domain name at 127.0.0.1 ("DNS rebinding") and then read
+    whatever is served here as if it were its own site. Browsers still send that page's
+    domain in the Host header, so refusing anything that isn't a loopback name stops it."""
+    if bind_host in LOOPBACK_NAMES or bind_host.startswith('127.'):
+        return LOOPBACK_NAMES | {bind_host}
+    return None
+
+
+def host_header_name(value):
+    """The host part of a Host header: no port, no brackets, lower case, no trailing dot."""
+    value = value.strip().lower()
+    if value.startswith('['):
+        return value[1 : value.find(']')] if ']' in value else value
+    return value.rsplit(':', 1)[0].rstrip('.') if value.count(':') == 1 else value.rstrip('.')
+
+
+for ext, ctype in [
+    ('.woff2', 'font/woff2'),
+    ('.woff', 'font/woff'),
+    ('.ttf', 'font/ttf'),
+    ('.otf', 'font/otf'),
+]:
+    mimetypes.add_type(ctype, ext)
+
+
+def serve_warn(message):
+    """Report something that went wrong but isn't fatal, instead of hiding it."""
+    print(f'warning: {message}', file=sys.stderr)
+
+
+class ResourceTooLargeError(Exception):
+    def __init__(self, name, size, limit):
+        super().__init__(f'{name} is {size} bytes, over the {limit}-byte in-memory limit')
+        self.name, self.size, self.limit = name, size, limit
+
+
+class UnsupportedContentError(Exception):
+    """An entry this tool can't read (a password-protected zip entry, an unsupported
+    compression method), as opposed to one that is missing or DRM-protected."""
+
+    def __init__(self, name, reason):
+        super().__init__(f'{name}: {reason}')
+        self.name, self.reason = name, reason
+
+
+def _check_size(name, size):
+    if size > MAX_INMEMORY_BYTES:
+        raise ResourceTooLargeError(name, size, MAX_INMEMORY_BYTES)
+
+
+class ZipSource:
+    """Reads epub content directly from the .epub zip - no extraction."""
+
+    def __init__(self, path):
+        self._zf = zipfile.ZipFile(path)
+        self._lock = threading.Lock()
+        # Indexes for _find_alt_name, built once so a request for a name that isn't there
+        # costs a dictionary lookup rather than a pass over every entry in the book.
+        self._by_nfc, self._by_cp437 = {}, {}
+        for n in self._zf.namelist():
+            self._by_nfc.setdefault(unicodedata.normalize('NFC', n), n)
+            try:
+                self._by_cp437.setdefault(n.encode('cp437'), n)
+            except UnicodeEncodeError:
+                pass
+
+    def _resolve(self, name):
+        """The ZipInfo for `name`, tolerating odd Unicode normalization / legacy encodings."""
+        try:
+            return self._zf.getinfo(name)
+        except KeyError:
+            alt = self._find_alt_name(name)
+            if alt is None:
+                raise
+            return self._zf.getinfo(alt)
+
+    def exists(self, name):
+        with self._lock:
+            try:
+                self._resolve(name)
+            except KeyError:
+                return False
+            return True
+
+    @staticmethod
+    def _unsupported(name, exc):
+        """The error for an entry the zip library can't open, in plain words."""
+        if isinstance(exc, NotImplementedError):
+            return UnsupportedContentError(name, f'unsupported zip compression ({exc})')
+        return UnsupportedContentError(name, 'password-protected zip entry')
+
+    def read(self, name):
+        """The whole entry as bytes (refuses entries bigger than MAX_INMEMORY_BYTES).
+
+        The size recorded in the zip's directory is only a first, cheap check: a hostile
+        file can understate it. ZipFile.read() would still inflate the entry's real size
+        in one go, so the entry is read through a bounded read instead, which can never
+        produce more than the cap (plus one byte, to notice an entry that is over it)."""
+        with self._lock:
+            info = self._resolve(name)
+            _check_size(name, info.file_size)
+            try:
+                with self._zf.open(info) as f:
+                    data = f.read(MAX_INMEMORY_BYTES + 1)
+            except (NotImplementedError, RuntimeError) as exc:  # RuntimeError: encrypted
+                raise self._unsupported(name, exc) from exc
+        _check_size(name, len(data))
+        return data
+
+    def open(self, name):
+        """Open an entry for streaming: (file object, size, validator).
+
+        Nothing is loaded up front, so this is safe for very large entries. The
+        validator changes whenever the entry's content does (used for ETags)."""
+        with self._lock:
+            info = self._resolve(name)
+            try:
+                f = self._zf.open(info)
+            except (NotImplementedError, RuntimeError) as exc:
+                raise self._unsupported(name, exc) from exc
+        return f, info.file_size, f'{info.CRC:08x}-{info.file_size:x}'
+
+    def canonical(self, name):
+        """The name `name` is really stored under (reads tolerate Unicode-normalization and
+        legacy-encoding spelling differences), or `name` itself if there is no such entry."""
+        with self._lock:
+            try:
+                return self._resolve(name).filename
+            except KeyError:
+                return name
+
+    def list_names(self):
+        """Every file entry (not folders)."""
+        with self._lock:
+            return [n for n in self._zf.namelist() if not n.endswith('/')]
+
+    def find_opf_names(self):
+        """Every .opf entry, shallowest first (the fallback when container.xml is no help)."""
+        with self._lock:
+            names = [n for n in self._zf.namelist() if n.lower().endswith('.opf')]
+        return sorted(names, key=lambda n: (n.count('/'), n.lower()))
+
+    def _find_alt_name(self, name):
+        alt = self._by_nfc.get(unicodedata.normalize('NFC', name))
+        if alt is not None:
+            return alt
+        try:
+            return self._by_cp437.get(name.encode('utf-8', 'surrogateescape'))
+        except UnicodeEncodeError:
+            return None
+
+
+class DirSource:
+    """Reads epub content from an already-extracted folder."""
+
+    def __init__(self, path):
+        self._root = Path(path).resolve()
+
+    def _locate(self, name):
+        """Find the regular file for `name` inside the root: (path, stat result)."""
+        last_exc = None
+        for candidate in self._candidates(name):
+            # Hidden files and folders (.git, .env, ...) are never part of a book, and
+            # '..' starts with a dot too: neither is ever served.
+            if any(part.startswith('.') for part in candidate.split('/')):
+                continue
+            try:
+                p = (self._root / candidate).resolve()
+                if self._root != p and self._root not in p.parents:
+                    continue  # path escaped the root - never follow it
+                # A symlink can lead into a hidden folder under a name that is not hidden
+                # ("visible" -> ".git"); judge the place the file really is, too.
+                if any(part.startswith('.') for part in p.relative_to(self._root).parts):
+                    continue
+                st = p.stat()
+                if stat.S_ISREG(st.st_mode):
+                    return p, st
+            except (OSError, ValueError) as exc:  # ValueError: e.g. NUL byte in a crafted URL
+                last_exc = exc
+        raise FileNotFoundError(name) from last_exc
+
+    def exists(self, name):
+        try:
+            self._locate(name)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def read(self, name):
+        """The whole file as bytes (refuses files bigger than MAX_INMEMORY_BYTES)."""
+        p, st = self._locate(name)
+        _check_size(name, st.st_size)
+        try:
+            return p.read_bytes()
+        except OSError as exc:
+            raise FileNotFoundError(name) from exc
+
+    def open(self, name):
+        """Open a file for streaming: (file object, size, validator)."""
+        p, st = self._locate(name)
+        try:
+            f = open(p, 'rb')
+        except OSError as exc:
+            raise FileNotFoundError(name) from exc
+        return f, st.st_size, f'{st.st_mtime_ns:x}-{st.st_size:x}'
+
+    def list_names(self, limit=50000):
+        """Every regular file inside the folder (hidden folders and files skipped)."""
+        names = []
+        for dirpath, dirnames, filenames in os.walk(self._root):
+            dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+            for f in filenames:
+                rel = Path(dirpath, f).relative_to(self._root).as_posix()
+                if not f.startswith('.') and self.exists(rel):
+                    names.append(rel)
+            if len(names) > limit:
+                break
+        return names
+
+    def find_opf_names(self, limit=20000):
+        """Every .opf file in the folder (hidden folders skipped), shallowest first."""
+        found, seen = [], 0
+        for dirpath, dirnames, filenames in os.walk(self._root):
+            dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+            for f in filenames:
+                seen += 1
+                if f.lower().endswith('.opf') and not f.startswith('.'):
+                    rel = Path(dirpath, f).relative_to(self._root).as_posix()
+                    if self.exists(rel):  # regular file inside the root, not a symlink escape
+                        found.append(rel)
+            if seen > limit:
+                break
+        return sorted(found, key=lambda n: (n.count('/'), n.lower()))
+
+    @staticmethod
+    def canonical(name):
+        return name
+
+    @staticmethod
+    def _candidates(name):
+        seen = set()
+        for form in (name, unicodedata.normalize('NFC', name), unicodedata.normalize('NFD', name)):
+            if form not in seen:
+                seen.add(form)
+                yield form
+
+
+def open_book_source(path):
+    path = Path(path)
+    source = DirSource(path) if path.is_dir() else ZipSource(path)
+    source.label = (
+        path.name if path.is_dir() else path.stem
+    )  # used as the title of a book with no OPF
+    return source
+
+
+def sniff_text(raw):
+    """Decode text while honoring declared encodings, with safe fallbacks."""
+    # The 'utf-16' codec reads the BOM to pick the byte order *and* consumes it; 'utf-16-le'/'-be'
+    # would leave a U+FEFF at the start of the text, which stops the leading <?xml ...?>
+    # declaration from being recognised and stripped (so the chapter fell back to HTML mode).
+    for bom, enc in (
+        (b'\xef\xbb\xbf', 'utf-8-sig'),
+        (b'\xff\xfe', 'utf-16'),
+        (b'\xfe\xff', 'utf-16'),
+    ):
+        if raw.startswith(bom):
+            return raw.decode(enc, errors='replace')
+    head = raw[:1024].decode('ascii', errors='ignore')
+    m = (
+        re.search(r'encoding=["\']([\w-]+)["\']', head, re.IGNORECASE)
+        or re.search(r'@charset\s+["\']([\w-]+)["\']', head, re.IGNORECASE)
+        or re.search(r'charset=["\']?([\w-]+)', head, re.IGNORECASE)
+    )
+    seen, encodings = set(), []
+    for enc in (m.group(1) if m else None, 'utf-8'):
+        if enc and enc.lower() not in seen:
+            seen.add(enc.lower())
+            encodings.append(enc)
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode('latin-1')
+
+
+def display_text(text):
+    """`text` made safe to put in a page: a file name whose bytes are not valid UTF-8 is read
+    by Python as lone surrogate characters, which cannot be encoded into a response; they are
+    shown as U+FFFD (the replacement character) instead."""
+    try:
+        return text.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+    except UnicodeEncodeError:  # a lone surrogate that did not come from an undecodable byte
+        return text.encode('utf-8', 'replace').decode('utf-8')
+
+
+def resolve_href(href, base_dir):
+    href = unquote(href).replace('\\', '/')
+    path_part, _, frag = href.partition('#')
+    if not path_part:
+        return '', frag
+    full = posixpath.join(base_dir, path_part) if base_dir else path_part
+    # EPUB paths are package-relative; a leading slash (seen in some encryption.xml
+    # URIs and OPF hrefs) is noise and would otherwise never match zip/folder entries.
+    return posixpath.normpath(full).lstrip('/'), frag
+
+
+def is_rtl_language(lang):
+    return bool(lang and lang.split('-')[0].strip().lower() in RTL_LANGUAGES)
+
+
+def skipped_spans(text, comments_only=False):
+    """(start, end) spans of the comments, CDATA sections and - unless `comments_only` -
+    <script>/<style> blocks in `text`, in order. Something never closed runs to the end of
+    the text, which is how a browser treats it. Time is linear in len(text)."""
+    start_re = _COMMENT_CDATA_START_RE if comments_only else _SKIP_START_RE
+    spans, pos = [], 0
+    while True:
+        m = start_re.search(text, pos)
+        if m is None:
+            return spans
+        token = m.group(0)
+        if token.startswith('<!--'):
+            end_re = _SKIP_END_RES['<!--']
+        elif token.startswith('<!['):  # CDATA
+            end_re = _SKIP_END_RES['<![cdata[']
+        elif token.endswith('/>'):  # <script src="x"/>: nothing between the tags to skip
+            spans.append(m.span())
+            pos = m.end()
+            continue
+        else:
+            end_re = _SKIP_END_RES[m.group(1).lower()]
+        end = end_re.search(text, m.end())
+        if end is None:
+            spans.append((m.start(), len(text)))
+            return spans
+        spans.append((m.start(), end.end()))
+        pos = end.end()
+
+
+def _inside(spans, pos):
+    i = bisect.bisect_right(spans, (pos, float('inf'))) - 1
+    return i >= 0 and pos < spans[i][1]
+
+
+def first_real_tag(text, name, spans=None):
+    """The match for the first opening <name ...> that isn't inside a comment, CDATA section
+    or <script>/<style> block - or None."""
+    spans = skipped_spans(text) if spans is None else spans
+    pos = 0
+    while True:
+        m = _OPEN_TAG_RES[name].search(text, pos)
+        if m is None:
+            return None
+        if not _inside(spans, m.start()):
+            return m
+        pos = m.end()
+
+
+def first_real_element_text(text, name):
+    """The markup between the first real <name> and its closing tag, or None."""
+    spans = skipped_spans(text)
+    m = first_real_tag(text, name, spans)
+    if m is None or m.group(0).endswith('/>'):
+        return None
+    end = _CLOSE_TAG_RES[name].search(text, m.end())
+    return text[m.end() : end.start()] if end else None
+
+
+_ENTITY_DECL_SIGNATURES = tuple(
+    '<!ENTITY'.encode(enc) for enc in ('ascii', 'utf-16-le', 'utf-16-be')
+)
+
+
+def _has_entity_declaration(data):
+    if isinstance(data, str):
+        return '<!ENTITY' in data
+    return any(sig in data for sig in _ENTITY_DECL_SIGNATURES)
+
+
+LOOSE_PAGE_EXTENSIONS = ('.html', '.htm', '.xhtml')
+
+
+def natural_sort_key(name):
+    """Sort by name with numbers in order: page2 before page10, case-insensitive."""
+    return [int(t) if t.isdecimal() else t for t in re.split(r'(\d+)', name.lower())] + [name]
+
+
+def parse_untrusted_xml(data):
+    """ET.fromstring for files that come out of an untrusted book.
+
+    Documents that declare their own entities are refused: that is the way to build a
+    "billion laughs" file (a few hundred bytes that expand to gigabytes). Current versions
+    of expat defend against it too, but this runs on whatever Python the user has. Real
+    books don't declare entities - a DOCTYPE that merely points at the XHTML DTD is fine."""
+    if _has_entity_declaration(data):
+        raise ET.ParseError('entity declarations (<!ENTITY ...>) are not allowed')
+    return ET.fromstring(data)
+
+
+def _find_child(el, name, ns_uri):
+    found = el.find(f'{{{ns_uri}}}{name}')
+    return found if found is not None else el.find(name)
+
+
+def _find_children(el, name, ns_uri):
+    found = el.findall(f'{{{ns_uri}}}{name}')
+    return found if found else el.findall(name)
+
+
+def _find_descendants(el, name, ns_uri):
+    found = el.findall(f'.//{{{ns_uri}}}{name}')
+    return found if found else el.findall(f'.//{name}')
+
+
+def _idpf_font_key(identifier):
+    cleaned = ''.join(c for c in identifier if c not in ' \t\r\n')
+    return hashlib.sha1(cleaned.encode('utf-8')).digest()
+
+
+def _adobe_font_key(identifier):
+    hex_digits = ''.join(c for c in identifier if c in '0123456789abcdefABCDEF')
+    try:
+        return bytes.fromhex(hex_digits[:32])
+    except ValueError:
+        return None
+
+
+def deobfuscate_font(data, algorithm, identifier):
+    window = FONT_OBFUSCATION_WINDOWS.get(algorithm)
+    if window is None or not identifier:
+        return data
+    key = _idpf_font_key(identifier) if algorithm == IDPF_FONT_ALG else _adobe_font_key(identifier)
+    if not key:
+        return data
+    out = bytearray(data)
+    for i in range(min(window, len(data))):
+        out[i] ^= key[i % len(key)]
+    return bytes(out)
+
+
+@dataclass
+class ManifestItem:
+    id: str
+    href: str
+    media_type: str
+    properties: frozenset
+
+
+@dataclass
+class TocEntry:
+    title: str
+    path: str
+    fragment: str
+    children: list = field(default_factory=list)
+
+
+class DrmProtectedError(Exception):
+    def __init__(self, path, algorithm):
+        super().__init__(f'{path} is DRM-protected (algorithm: {algorithm})')
+        self.path, self.algorithm = path, algorithm
+
+
+class ServedBook:
+    def __init__(self, source):
+        self.source = source
+        self.opf_dir, self.opf_path = self._find_opf()
+        if self.opf_path is not None:  # a loose folder of pages was never meant to be an EPUB
+            self._check_mimetype_entry()
+        if self.opf_path is None:
+            self._parse_loose_pages()
+        else:
+            self._parse_opf()
+        obfuscated, drm = self._parse_encryption()
+        # Keyed by canonical name, so asking for a protected file under a different (but
+        # equivalent) Unicode spelling can't slip past the DRM check or skip de-obfuscation.
+        self.obfuscated_fonts = {self._key(p): alg for p, alg in obfuscated.items()}
+        self.drm_paths = {self._key(p): alg for p, alg in drm.items()}
+        self.has_drm = bool(self.drm_paths)
+        self.cover = self._resolve_cover()
+        self._titles = {}  # chapter path -> title, filled in on demand by title_for()
+        # Precompute once: make_nav_bar used to re-canonicalize the whole spine on every chapter.
+        self._spine_keys = [self._key(p) for p in self.spine]
+        # What a served page depends on besides its own bytes: the nav bar shows where the
+        # chapter sits in this book's spine. Part of the ETag of every page, so a browser that
+        # kept a page of one book is never told it is still good for a different book.
+        spine_text = '\0'.join(self._spine_keys).encode('utf-8', 'replace')
+        self.page_token = hashlib.sha1(spine_text).hexdigest()[:10]
+        try:
+            self.toc = self._build_toc()
+        except Exception as exc:
+            serve_warn(
+                f'could not read the table of contents ({type(exc).__name__}: {exc}); '
+                'showing a plain chapter list instead'
+            )
+            self.toc = []
+
+    def _find_opf(self):
+        """Where the package (.opf) file is: (its folder, its path).
+
+        container.xml is the proper source. If it is missing, unreadable, or points at a
+        file that isn't there, look for an .opf file directly (and say so). If there is
+        none at all, this isn't a usable book."""
+        problem = None
+        try:
+            root = parse_untrusted_xml(self.source.read('META-INF/container.xml'))
+        except (KeyError, FileNotFoundError):
+            problem = 'META-INF/container.xml is missing'
+        except Exception as exc:  # unparseable, too large, entity declarations...
+            problem = f'META-INF/container.xml is unusable ({printable(str(exc))})'
+        else:
+            for rootfile in root.findall('.//c:rootfile', CONTAINER_NS):
+                href = rootfile.get('full-path')
+                if not href:
+                    continue
+                full_path, _ = resolve_href(href, '')
+                if self.source.exists(full_path):
+                    return posixpath.dirname(full_path), full_path
+            problem = 'META-INF/container.xml does not point to a package file that exists'
+        candidates = self.source.find_opf_names()
+        if not candidates:
+            self._opf_problem = f'{problem}, and no .opf package file was found'
+            return '', None
+        full_path = candidates[0]
+        serve_warn(f'{problem}; using {full_path} instead')
+        return posixpath.dirname(full_path), full_path
+
+    def _check_mimetype_entry(self):
+        """Some readers refuse an EPUB whose 'mimetype' entry is missing or wrong; this one
+        doesn't, but the book's author would want to know."""
+        try:
+            declared = self.source.read('mimetype').strip()
+        except (KeyError, FileNotFoundError, UnsupportedContentError, ResourceTooLargeError):
+            serve_warn("the book has no 'mimetype' file; strict EPUB readers may refuse it")
+            return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            serve_warn(f"the book's 'mimetype' file is damaged in the zip ({exc}); skipping that check")
+            return
+        if declared != b'application/epub+zip':
+            serve_warn(
+                "the book's 'mimetype' file does not say application/epub+zip; strict readers may refuse it"
+            )
+
+    def _check_package_compatibility(self, root, manifest, spine):
+        """Warn about things that are legal but won't look or work as the author intended here."""
+        version = (root.get('version') or '').strip()
+        if not version:
+            serve_warn('the package file declares no EPUB version; assuming it is EPUB 2 or 3')
+        elif version.split('.')[0] not in ('2', '3'):
+            serve_warn(
+                f'EPUB version {version} is not one this tool knows (2.x and 3.x); '
+                'some features may not display'
+            )
+        for meta in root.findall('.//opf:metadata/opf:meta', OPF_NS):
+            if (
+                meta.get('property') == 'rendition:layout'
+                and (meta.text or '').strip() == 'pre-paginated'
+            ):
+                serve_warn(
+                    'this is a fixed-layout book: pages are positioned exactly, so the reading '
+                    'bar may overlap content and text may not reflow'
+                )
+                break
+        by_path = {mi.href: mi for mi in manifest.values()}
+        odd = [
+            p
+            for p in spine
+            if by_path.get(p)
+            and not by_path[p].media_type.startswith(
+                ('application/xhtml', 'text/html', 'text/x-oeb1-document', 'application/x-dtbook')
+            )
+        ]
+        if odd:
+            serve_warn(
+                f'{len(odd)} reading-order item(s) are not HTML pages (images or SVG, for '
+                f'example, such as {odd[0]}); they are served as they are, without the reading bar'
+            )
+
+    def _parse_loose_pages(self):
+        """No package file at all: serve every .html/.htm/.xhtml file, sorted by name.
+
+        There is no metadata, manifest or table of contents, so the title is the file or
+        folder name, and the contents page is a flat list of the pages' own titles."""
+        pages = sorted(
+            (
+                n
+                for n in self.source.list_names()
+                if n.lower().endswith(LOOSE_PAGE_EXTENSIONS) and not n.startswith('META-INF/')
+            ),
+            key=natural_sort_key,
+        )
+        if not pages:
+            raise ValueError(
+                f'{self._opf_problem}, and no .html/.htm/.xhtml pages were found - '
+                'not a valid EPUB'
+            )
+        serve_warn(f'{self._opf_problem}; listing the {len(pages)} HTML page(s) by name instead')
+        self.title = display_text(getattr(self.source, 'label', '')) or 'Untitled'
+        self.authors, self.language, self.identifier = [], None, None
+        self.manifest, self.spine, self._toc_ref, self._cover_candidate = {}, pages, None, None
+
+    def _parse_opf(self):
+        root = parse_untrusted_xml(self.source.read(self.opf_path))
+
+        def texts(tag):
+            return [
+                el.text.strip()
+                for el in root.findall(f'.//dc:{tag}', DC_NS)
+                if el.text and el.text.strip()
+            ]
+
+        titles, languages = texts('title'), texts('language')
+        unique_ref, identifier = root.get('unique-identifier'), None
+        for el in root.findall('.//dc:identifier', DC_NS):
+            if el.text and el.text.strip():
+                if identifier is None or (unique_ref and el.get('id') == unique_ref):
+                    identifier = el.text.strip()
+        manifest = {}
+        for item in root.findall('.//opf:manifest/opf:item', OPF_NS):
+            href, item_id = item.get('href'), item.get('id')
+            if href and item_id:
+                path, _ = resolve_href(href, self.opf_dir)
+                manifest[item_id] = ManifestItem(
+                    item_id,
+                    path,
+                    item.get('media-type', ''),
+                    frozenset((item.get('properties') or '').split()),
+                )
+        spine_el, spine = root.find('.//opf:spine', OPF_NS), []
+        if spine_el is not None:
+            for itemref in spine_el.findall('opf:itemref', OPF_NS):
+                mi = manifest.get(itemref.get('idref'))
+                if mi and mi.href:
+                    spine.append(mi.href)
+        toc_ref = None
+        nav_item = next((mi for mi in manifest.values() if 'nav' in mi.properties), None)
+        if nav_item:
+            toc_ref = ('nav', nav_item.href)
+        if toc_ref is None and spine_el is not None:
+            ncx_item = manifest.get(spine_el.get('toc', ''))
+            if ncx_item:
+                toc_ref = ('ncx', ncx_item.href)
+        if toc_ref is None:
+            ncx_item = next(
+                (mi for mi in manifest.values() if mi.media_type == 'application/x-dtbncx+xml'),
+                None,
+            )
+            if ncx_item:
+                toc_ref = ('ncx', ncx_item.href)
+        cover_item = next((mi for mi in manifest.values() if 'cover-image' in mi.properties), None)
+        cover = cover_item.href if cover_item else None
+        if cover is None:
+            meta_cover = root.find(".//opf:metadata/opf:meta[@name='cover']", OPF_NS)
+            if meta_cover is not None:
+                mi = manifest.get(meta_cover.get('content', ''))
+                if mi:
+                    cover = mi.href
+        self._check_package_compatibility(root, manifest, spine)
+        self.title = titles[0] if titles else 'Untitled'
+        self.authors, self.language, self.identifier = (
+            texts('creator'),
+            (languages[0] if languages else None),
+            identifier,
+        )
+        self.manifest, self.spine, self._toc_ref, self._cover_candidate = (
+            manifest,
+            spine,
+            toc_ref,
+            cover,
+        )
+
+    def _resolve_cover(self):
+        if not self._cover_candidate:
+            return None
+        if not self.source.exists(self._cover_candidate):
+            serve_warn(f'the book declares a cover image that is missing: {self._cover_candidate}')
+            return None
+        return self._cover_candidate
+
+    def _parse_encryption(self):
+        try:
+            raw = self.source.read('META-INF/encryption.xml')
+        except (KeyError, FileNotFoundError):
+            return {}, {}
+        except (
+            UnsupportedContentError,
+            ResourceTooLargeError,
+            zipfile.BadZipFile,
+            zlib.error,
+        ) as exc:
+            # A password-protected or oversized encryption.xml shouldn't kill the whole book;
+            # treat it as missing and warn so the user knows DRM detection was skipped.
+            serve_warn(
+                f'META-INF/encryption.xml could not be read ({exc}); protected content, '
+                'if there is any, will not be detected and may show up as garbage'
+            )
+            return {}, {}
+        try:
+            root = parse_untrusted_xml(raw)
+        except ET.ParseError as exc:
+            serve_warn(
+                f'META-INF/encryption.xml is not valid XML ({exc}); protected content, '
+                'if there is any, will not be detected and may show up as garbage'
+            )
+            return {}, {}
+        obfuscated, drm = {}, {}
+        for ed in _find_descendants(root, 'EncryptedData', XML_ENC_NS_URI):
+            method = _find_child(ed, 'EncryptionMethod', XML_ENC_NS_URI)
+            alg = method.get('Algorithm', '') if method is not None else ''
+            cipher_data = _find_child(ed, 'CipherData', XML_ENC_NS_URI)
+            ref = (
+                _find_child(cipher_data, 'CipherReference', XML_ENC_NS_URI)
+                if cipher_data is not None
+                else None
+            )
+            if ref is None or not ref.get('URI'):
+                continue
+            path, _ = resolve_href(ref.get('URI'), '')
+            (obfuscated if alg in FONT_OBFUSCATION_WINDOWS else drm)[path] = alg or 'unknown'
+        return obfuscated, drm
+
+    def _key(self, path):
+        return unicodedata.normalize('NFC', self.source.canonical(path))
+
+    def is_drm(self, path):
+        return self._key(path) in self.drm_paths
+
+    def is_obfuscated(self, path):
+        return self._key(path) in self.obfuscated_fonts
+
+    def exists(self, path):
+        return self.source.exists(path)
+
+    def read_resource(self, path):
+        key = self._key(path)
+        if key in self.drm_paths:
+            raise DrmProtectedError(path, self.drm_paths[key])
+        raw = self.source.read(path)
+        alg = self.obfuscated_fonts.get(key)
+        return deobfuscate_font(raw, alg, self.identifier) if alg else raw
+
+    def open_resource(self, path):
+        """Open a resource for streaming: (file object, size, validator).
+
+        Not for obfuscated fonts, which have to be de-obfuscated in memory."""
+        key = self._key(path)
+        if key in self.drm_paths:
+            raise DrmProtectedError(path, self.drm_paths[key])
+        return self.source.open(path)
+
+    def _build_toc(self):
+        if not self._toc_ref:
+            return []
+        kind, path = self._toc_ref
+        return self._parse_nav_toc(path) if kind == 'nav' else self._parse_ncx_toc(path)
+
+    def _parse_nav_toc(self, nav_path):
+        root, base_dir = parse_untrusted_xml(self.source.read(nav_path)), posixpath.dirname(nav_path)
+        toc_nav = None
+        navs = _find_descendants(root, 'nav', XHTML_NS_URI)
+        for nav in navs:
+            t = nav.get(f'{{{EPUB_OPS_NS_URI}}}type', '') or nav.get('type', '')
+            if 'toc' in t.split():
+                toc_nav = nav
+                break
+        if toc_nav is None and navs:
+            toc_nav = navs[0]  # no epub:type="toc" found - best guess
+        ol = _find_child(toc_nav, 'ol', XHTML_NS_URI) if toc_nav is not None else None
+        return self._parse_nav_ol(ol, base_dir) if ol is not None else []
+
+    def _warn_toc_truncated(self):
+        if not getattr(self, '_toc_truncated_warned', False):
+            self._toc_truncated_warned = True
+            serve_warn(
+                f'table of contents nests deeper than {MAX_TOC_DEPTH} levels; deeper entries dropped'
+            )
+
+    def _parse_nav_ol(self, ol, base_dir, depth=0):
+        entries = []
+        for li in _find_children(ol, 'li', XHTML_NS_URI):
+            a = _find_child(li, 'a', XHTML_NS_URI)
+            # `a or ...` would be a bug: an Element with no child tags is falsy, so a
+            # plain <a>text</a> was skipped.
+            label = a if a is not None else _find_child(li, 'span', XHTML_NS_URI)
+            title = ' '.join(''.join(label.itertext()).split()) if label is not None else ''
+            path = frag = ''
+            if (
+                a is not None
+                and a.get('href')
+                and not a.get('href').startswith(('http://', 'https://', 'mailto:'))
+            ):
+                path, frag = resolve_href(a.get('href'), base_dir)
+            child = _find_child(li, 'ol', XHTML_NS_URI)
+            if child is not None and depth >= MAX_TOC_DEPTH:
+                self._warn_toc_truncated()
+            children = (
+                self._parse_nav_ol(child, base_dir, depth + 1)
+                if child is not None and depth < MAX_TOC_DEPTH
+                else []
+            )
+            if title or children:
+                entries.append(TocEntry(title or path or 'Untitled', path, frag, children))
+        return entries
+
+    def _parse_ncx_toc(self, ncx_path):
+        root, base_dir = parse_untrusted_xml(self.source.read(ncx_path)), posixpath.dirname(ncx_path)
+        navmap = _find_child(root, 'navMap', NCX_NS_URI)
+        return self._parse_navpoints(navmap, base_dir) if navmap is not None else []
+
+    def _parse_navpoints(self, parent, base_dir, depth=0):
+        entries = []
+        for np in _find_children(parent, 'navPoint', NCX_NS_URI):
+            label = _find_child(np, 'navLabel', NCX_NS_URI)
+            text_el = _find_child(label, 'text', NCX_NS_URI) if label is not None else None
+            title = ' '.join((text_el.text or '').split()) if text_el is not None else ''
+            content = _find_child(np, 'content', NCX_NS_URI)
+            path = frag = ''
+            if content is not None and content.get('src'):
+                path, frag = resolve_href(content.get('src'), base_dir)
+            if depth >= MAX_TOC_DEPTH and _find_children(np, 'navPoint', NCX_NS_URI):
+                self._warn_toc_truncated()
+            children = (
+                self._parse_navpoints(np, base_dir, depth + 1) if depth < MAX_TOC_DEPTH else []
+            )
+            if title or children:
+                entries.append(TocEntry(title or path or 'Untitled', path, frag, children))
+        return entries
+
+    def title_for(self, path, text=None):
+        """A chapter's title from its <title> or first <h1>, else its file name.
+
+        Looked up on first use and remembered, so starting the server never has to
+        read every chapter. Pass `text` if the chapter has already been decoded."""
+        cached = self._titles.get(path)
+        if cached is not None:
+            return cached
+        title = display_text(posixpath.splitext(posixpath.basename(path))[0])
+        if text is None:
+            try:
+                text = sniff_text(self.read_resource(path))
+            except (
+                KeyError,
+                FileNotFoundError,
+                DrmProtectedError,
+                ResourceTooLargeError,
+                UnsupportedContentError,
+                zipfile.BadZipFile,
+                zlib.error,
+            ):
+                text = None
+        if text is not None:
+            text = text[:TITLE_SCAN_CHARS]
+            for name in ('title', 'h1'):  # a blank <title> falls through to the <h1>
+                inner = first_real_element_text(text, name)
+                if inner is not None:
+                    # Collapse internal whitespace the same way TOC parsing does, so a
+                    # multi-line <title> doesn't put newlines into the nav bar attribute.
+                    clean = ' '.join(html.unescape(TAG_RE.sub('', inner)).split())
+                    if clean:
+                        title = clean
+                        break
+        self._titles[path] = title
+        return title
+
+    def resolve(self, url_path):
+        # surrogateescape: a file name that is not valid UTF-8 is linked as %E9 and so on;
+        # read back the same way it is the name the file system knows the file by.
+        return posixpath.normpath(unquote(url_path, errors='surrogateescape').lstrip('/'))
+
+
+NAV_CSS = (
+    '<style>'
+    '#__reader_nav{position:sticky;top:0;background:#222;color:#eee;font-family:sans-serif;'
+    'font-size:14px;padding:8px 14px;display:flex;flex-wrap:wrap;gap:8px 16px;'
+    'align-items:center;z-index:9999}'
+    '#__reader_nav a{color:#9cf;text-decoration:none;white-space:nowrap}'
+    '#__reader_nav a:hover{text-decoration:underline}'
+    '#__reader_nav .sp{flex:1 1 auto}'
+    '#__reader_nav .mid{display:flex;align-items:baseline;gap:8px;min-width:0}'
+    '#__reader_nav .ch{max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+    '#__reader_nav .pos{opacity:.7;white-space:nowrap}'
+    '</style>'
+)
+
+
+INDEX_CSS = (
+    'body{font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px}'
+    'li{margin:6px 0}'
+    'ol ol{margin-top:6px}'
+    '.toc-heading{font-weight:bold;color:#444}'
+    '.cover{display:block;max-width:220px;max-height:320px;margin:0 auto 20px;'
+    'box-shadow:0 2px 10px rgba(0,0,0,.25)}'
+    '.byline{color:#555;margin-top:-8px}'
+    '.drm-notice{background:#fff3e0;border:1px solid #ffcc80;padding:10px 14px;'
+    'border-radius:6px;font-size:14px}'
+    '.lock{opacity:.6;font-size:.85em}'
+)
+
+
+def make_link(path, fragment=''):
+    url = f'/book/{quote(path, errors="surrogateescape")}'
+    return url + ('#' + html.escape(fragment, quote=True) if fragment else '')
+
+
+def make_nav_bar(book, current_path, text=None):
+    keys = book._spine_keys  # precomputed in Book.__init__ (NFC / zip-name canonical form)
+    current_key = book._key(current_path)
+    idx = keys.index(current_key) if current_key in keys else -1
+    prev = f'<a href="{make_link(book.spine[idx-1])}">&#8592; Prev</a>' if idx > 0 else ''
+    nxt = (
+        f'<a href="{make_link(book.spine[idx+1])}">Next &#8594;</a>'
+        if 0 <= idx < len(book.spine) - 1
+        else ''
+    )
+    title = html.escape(book.title_for(current_path, text) if idx >= 0 else '')
+    pos = f'{idx+1} / {len(book.spine)}' if idx >= 0 else ''
+    middle = (
+        f'<span class="mid"><span class="ch" title="{title}">{title}</span>'
+        f'<span class="pos">{pos}</span></span>'
+        if title or pos
+        else ''
+    )
+    return (
+        f'{NAV_CSS}<div id="__reader_nav"><a href="/">&#8962; Contents</a>{prev}'
+        f'<span class="sp"></span>{middle}<span class="sp"></span>{nxt}</div>'
+    )
+
+
+def _lock_badge(book, path):
+    return ' <span class="lock" title="DRM-protected">🔒</span>' if book.is_drm(path) else ''
+
+
+def render_toc_entries(entries, book):
+    items = []
+    for e in entries:
+        content = (
+            f'<a href="{make_link(e.path, e.fragment)}">{html.escape(e.title)}</a>'
+            f'{_lock_badge(book, e.path)}'
+            if e.path
+            else f'<span class="toc-heading">{html.escape(e.title)}</span>'
+        )
+        if e.children:
+            content += render_toc_entries(e.children, book)
+        items.append(f'<li>{content}</li>')
+    return f'<ol>{"".join(items)}</ol>' if items else ''
+
+
+def render_flat_list(book):
+    return (
+        '<ol>'
+        + ''.join(
+            f'<li><a href="{make_link(p)}">{html.escape(book.title_for(p))}</a>'
+            f'{_lock_badge(book, p)}</li>'
+            for p in book.spine
+        )
+        + '</ol>'
+    )
+
+
+def make_index_html(book, notice=None):
+    toc = render_toc_entries(book.toc, book) if book.toc else render_flat_list(book)
+    author = (
+        f'<p class="byline">by {html.escape(", ".join(book.authors))}</p>' if book.authors else ''
+    )
+    cover = f'<img class="cover" src="{make_link(book.cover)}" alt="Cover">' if book.cover else ''
+    drm = (
+        '<p class="drm-notice">🔒 Part of this book is DRM-protected; '
+        'those pages can\'t be shown here.</p>'
+        if book.has_drm
+        else ''
+    )
+    direction = ' dir="rtl"' if is_rtl_language(book.language) else ''
+    title = html.escape(book.title)
+    return (
+        f'<!DOCTYPE html><html{direction}><head>{HTML_META}'
+        f'<title>{title}</title><style>{INDEX_CSS}{COMPAT_CSS}</style></head>'
+        f'<body>{compat_banner(notice)}{cover}<h1>{title}</h1>{author}{drm}{toc}</body></html>'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Browser compatibility
+# ---------------------------------------------------------------------------
+
+# The oldest browser versions the pages here are known to be fine in. The reading bar needs
+# flexbox `gap` and `position: sticky`; these are the first releases with both.
+MIN_BROWSER_VERSIONS = {
+    'Chrome': 84,
+    'Edge': 84,
+    'Firefox': 78,
+    'Safari': 14,
+    'Opera': 70,
+    'Samsung Internet': 14,
+}
+
+
+MIN_IOS_VERSION = 14
+
+
+# Programs that fetch pages without being a browser: never shown a browser warning.
+_TOOL_AGENT_RE = re.compile(
+    r'curl|wget|python|urllib|http[._-]?client|bot\b|spider|crawl|libwww|go-http|okhttp|java/|'
+    r'postman|insomnia|httpie',
+    re.IGNORECASE,
+)
+
+
+_IOS_RE = re.compile(r'\b(iPhone|iPad|iPod)\b.*?\bOS (\d+)[_.]', re.IGNORECASE)
+
+
+# (token in the User-Agent, name shown, regex capturing the version), most specific first.
+_BROWSER_TOKENS = (
+    ('Edg/', 'Edge', r'Edg/(\d+)'),
+    ('EdgA/', 'Edge', r'EdgA/(\d+)'),
+    ('EdgiOS/', 'Edge', r'EdgiOS/(\d+)'),
+    ('OPR/', 'Opera', r'OPR/(\d+)'),
+    ('SamsungBrowser/', 'Samsung Internet', r'SamsungBrowser/(\d+)'),
+    ('Firefox/', 'Firefox', r'Firefox/(\d+)'),
+    ('FxiOS/', 'Firefox', r'FxiOS/(\d+)'),
+    ('Chrome/', 'Chrome', r'Chrome/(\d+)'),
+    ('CriOS/', 'Chrome', r'CriOS/(\d+)'),
+    ('Safari/', 'Safari', r'Version/(\d+)'),
+)
+
+
+# Phones/tablets + smart-TV engines (VIDAA/Hisense "Odin", many other TV browsers)
+# that usually ship without a usable native PDF plugin.
+_PDF_INLINE_TROUBLE_RE = re.compile(
+    r'Android|iPhone|iPad|iPod|Mobile|Silk|Kindle|VIDAA|SmartTV|Hisense|Odin/|Web0S|Tizen|WebOS',
+    re.IGNORECASE,
+)
+
+
+def assess_browser(user_agent, for_pdf=False, pdfjs=True):
+    """A short heads-up for browsers this reader may not work well in, or None.
+
+    A User-Agent can be wrong or missing, so this only ever *advises*: the page is
+    served in full either way. Programs that are not browsers (curl, scripts, crawlers),
+    and requests with no User-Agent at all, get no message."""
+    ua = (user_agent or '').strip()[:500]
+    if not ua or _TOOL_AGENT_RE.search(ua):
+        return None
+    notes = []
+    ios = _IOS_RE.search(ua)
+    if 'MSIE ' in ua or 'Trident/' in ua:
+        notes.append(
+            'Internet Explorer is too old to show this page properly '
+            '(a current Edge, Chrome, Firefox or Safari is recommended)'
+        )
+    elif re.search(r'\bEdge/\d', ua):
+        notes.append(
+            'This is the old, pre-2020 Microsoft Edge, which is too old for this page '
+            '(update Edge, or use Chrome or Firefox)'
+        )
+    elif ios and int(ios.group(2)) < MIN_IOS_VERSION:
+        notes.append(
+            f'This iPhone/iPad runs iOS {ios.group(2)}, older than the iOS {MIN_IOS_VERSION} '
+            'this page is known to work in'
+        )
+    else:
+        for token, name, version_re in _BROWSER_TOKENS:
+            if token in ua:
+                found = re.search(version_re, ua)
+                version = int(found.group(1)) if found else None
+                minimum = MIN_BROWSER_VERSIONS[name]
+                if ios and name != 'Safari':
+                    break  # on iOS every browser is built on Safari; iOS version decides above
+                if version is not None and version < minimum:
+                    notes.append(
+                        f'Your browser ({name} {version}) is older than {name} {minimum}, '
+                        'the oldest this page is known to work in'
+                    )
+                break
+        else:
+            notes.append(
+                "This browser isn't one this page has been tested with"
+                if ua.startswith('Mozilla/')
+                else 'This looks like an unusual or text-mode browser'
+            )
+    if for_pdf and _PDF_INLINE_TROUBLE_RE.search(ua):
+        if pdfjs:
+            notes.append(
+                'phones, tablets and many smart-TV browsers (including VIDAA / Hisense) often '
+                'have no native PDF viewer - the page should switch to the PDF.js viewer '
+                'automatically; if not, use the "PDF.js viewer" button'
+            )
+        else:
+            notes.append(
+                'phones, tablets and smart TVs often cannot show a PDF inside a page - if it '
+                'looks wrong, use "Open in new tab" or "Download" (the PDF.js viewer is switched '
+                'off on this server)'
+            )
+    if for_pdf and ('MSIE ' in ua or 'Trident/' in ua):
+        notes.append(
+            'it has no built-in PDF viewer - try "PDF.js viewer" or "Download"'
+            if pdfjs
+            else 'it has no built-in PDF viewer, so use "Download"'
+        )
+    if not notes:
+        return None
+    text = '; '.join(notes)
+    return text[0].upper() + text[1:] + '. Some things may not work, but you can keep going.'
+
+
+COMPAT_CSS = (
+    '.compat{background:#fff4d6;color:#4a3800;border:1px solid #e0b84a;border-radius:6px;'
+    'padding:10px 14px;margin:12px 0;font:14px/1.4 sans-serif}'
+)
+
+
+def compat_banner(notice):
+    """The heads-up box for `notice` (plain text, or None for no box)."""
+    if not notice:
+        return ''
+    return f'<div class="compat" role="note"><strong>Heads-up:</strong> {html.escape(notice)}</div>'
+
+
+HTML_META = (
+    '<meta charset="utf-8">' '<meta name="viewport" content="width=device-width, initial-scale=1">'
+)
+
+
+DRM_MESSAGE = (
+    b'This part of the book is protected by DRM (rights-management encryption). '
+    b"This tool doesn't attempt to circumvent real content protection, "
+    b"so it can't display it."
+)
+
+
+_XML_ONLY_ENTITIES = {'lt', 'gt', 'amp', 'quot', 'apos'}
+
+
+_ENTITY_REF_RE = re.compile(r'&([A-Za-z][A-Za-z0-9]*);')
+
+
+def numeric_entities(text):
+    """Rewrite named HTML entities (&nbsp;, &eacute;, &mdash; ...) as numeric
+    character references (&#160; ...).
+
+    Named entities are only legal in XML when a DTD defines them, and XML
+    parsers (expat, and the browser's) only honour the XHTML set when the
+    document carries a matching DOCTYPE - plenty of books use &nbsp; under an
+    HTML5 doctype or none at all. Numeric references are valid everywhere.
+    Comments, CDATA sections, and <script>/<style> blocks are left alone: there,
+    "&nbsp;" is literal text (e.g. a code sample) and must stay exactly as written."""
+
+    def repl(m):
+        name = m.group(1)
+        if name in _XML_ONLY_ENTITIES:
+            return m.group(0)
+        codepoint = html_entities.name2codepoint.get(name)
+        return f'&#{codepoint};' if codepoint is not None else m.group(0)
+
+    out, pos = [], 0
+    for start, end in skipped_spans(text, comments_only=False):
+        out.append(_ENTITY_REF_RE.sub(repl, text[pos:start]))
+        out.append(text[start:end])
+        pos = end
+    out.append(_ENTITY_REF_RE.sub(repl, text[pos:]))
+    return ''.join(out)
+
+
+class _RootTagProbe:
+    """An XMLParser target that remembers only the first element's tag.
+
+    Checking a chapter for well-formedness needs no element tree. Building one anyway
+    costs roughly 100 bytes per element, so a hostile chapter made of millions of tiny
+    elements (which compresses to almost nothing in the zip) used to need hundreds of
+    megabytes just to be checked."""
+
+    def __init__(self):
+        self.root_tag = None
+
+    def start(self, tag, attrib):
+        if self.root_tag is None:
+            self.root_tag = tag
+
+    def end(self, tag):
+        pass
+
+    def data(self, data):
+        pass
+
+    def close(self):
+        return self.root_tag
+
+
+def is_wellformed_xhtml(text):
+    """True if `text` parses as XML *and* its root is an XHTML <html>.
+
+    EPUB content documents are XHTML, i.e. XML. Served as text/html a browser
+    uses its HTML parser instead, which mishandles perfectly valid XHTML:
+    self-closing non-void tags like <a id="page_12"/> or <span/> are treated
+    as *open* tags, so everything after them ends up nested inside (an empty
+    page-anchor <a/> turns the rest of the chapter into one giant link). Real
+    readers parse these as XML. Run numeric_entities() first so named HTML
+    entities don't cause a false "not well-formed"."""
+    if _has_entity_declaration(text):
+        return False
+    parser = ET.XMLParser(target=_RootTagProbe())
+    try:
+        parser.feed(text.encode('utf-8'))
+        root_tag = parser.close()
+    except (ET.ParseError, ValueError):
+        return False
+    return root_tag == f'{{{XHTML_NS_URI}}}html'
+
+
+def render_chapter(book, epub_path, raw):
+    """Prepare an HTML/XHTML chapter for serving: (body bytes, content type)."""
+    decoded = sniff_text(raw)
+    text, nav = XML_DECL_RE.sub('', decoded), make_nav_bar(book, epub_path, decoded)
+    body = first_real_tag(text, 'body')
+    text = f'{text[: body.end()]}{nav}{text[body.end() :]}' if body else nav + text
+    # Well-formed XHTML is served as XML so the browser parses it the way the author
+    # intended; anything sloppy falls back to the forgiving HTML parser rather than
+    # showing an XML error page.
+    xml_text = numeric_entities(text)
+    if is_wellformed_xhtml(xml_text):
+        return xml_text.encode(), 'application/xhtml+xml; charset=utf-8'
+    return text.encode(), 'text/html; charset=utf-8'
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Threading server that doesn't print a traceback each time a client hangs up."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return
+        print(f'warning: error while handling a request: {printable(repr(exc))}', file=sys.stderr)
+
+
+class ByteLRU:
+    """A small least-recently-used cache, bounded by the total size of what it holds."""
+
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self._items = OrderedDict()  # key -> (value, size)
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return None
+            self._items.move_to_end(key)
+            return entry[0]
+
+    def put(self, key, value, size):
+        if size > self.max_bytes // 4:  # one huge chapter shouldn't flush everything else
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._total -= old[1]
+            self._items[key] = (value, size)
+            self._total += size
+            while self._total > self.max_bytes:
+                _, (_, evicted_size) = self._items.popitem(last=False)
+                self._total -= evicted_size
+
+
+def etag_matches(header, etag):
+    """Whether an If-None-Match header means the client's copy is still current."""
+    if not header:
+        return False
+    if header.strip() == '*':
+        return True
+
+    def strip_weak(tag):
+        return tag[2:] if tag.startswith('W/') else tag
+
+    return any(strip_weak(tag.strip()) == strip_weak(etag) for tag in header.split(','))
+
+
+def printable(text, limit=200):
+    """`text` made safe to print: control characters (a terminal escape sequence in a
+    request path, say) are shown as \\xNN, and it is cut off at `limit` characters."""
+    text = '-' if text is None else str(text)  # e.g. no request method when the line was garbage
+    shown = ''.join(c if c.isprintable() else f'\\x{ord(c):02x}' for c in text[:limit])
+    return shown + ('...' if len(text) > limit else '')
+
+
+PDFJS_LATEST_VERSION = '6.5.438'
+
+
+PDFJS_LEGACY_VERSION = '3.11.174'
+
+
+PDFJS_MODES = ('auto', 'latest', 'legacy', 'off')
+
+
+_PDFJS_VERSION_RE = re.compile(r'\d{1,3}\.\d{1,3}\.\d{1,4}')
+
+
+class ReaderHandler(BaseHTTPRequestHandler):
+    book = None
+    verbose = False
+    csp = None  # Content-Security-Policy to send with every response, if set
+    chapter_cache = None  # ByteLRU of processed chapters, if set
+    for_pdf = False  # whether entry pages host PDFs (changes the browser heads-up)
+    pdfjs = True  # whether the PDF viewer may fall back to PDF.js (loaded from a CDN)
+    pdfjs_mode = 'auto'  # auto / latest / legacy (which PDF.js version(s) to try)
+    pdfjs_latest = PDFJS_LATEST_VERSION
+    allowed_hosts = None  # accepted Host header names (DNS-rebinding defence), if set
+    timeout = 60  # seconds a client may stall on the socket before its connection is dropped
+    security_headers = {
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'same-origin',  # lets failed requests name the page that asked
+        # Other sites can't embed this server's files (images, media, ...) into their pages.
+        'Cross-Origin-Resource-Policy': 'same-origin',
+    }
+    _head_only = False
+
+    def log_message(self, fmt, *args):
+        pass  # all request logging goes through log_request below
+
+    def log_request(self, code='-', size='-'):
+        # Always surface failures (a 404 for a stylesheet or font is the usual
+        # reason a book looks wrong); log every request with --verbose.
+        try:
+            failed = int(code) >= 400
+        except (TypeError, ValueError):
+            failed = False
+        if self.verbose or failed:
+            line = f'{code} {printable(self.command)} {printable(getattr(self, "path", None))}'
+            source = self._referring_page() if failed else None
+            if source:
+                line += f'  (requested by {source})'
+            print(line, file=sys.stderr)
+
+    def _referring_page(self):
+        """The page of ours that asked for this URL, from the Referer header, if any."""
+        headers = getattr(self, 'headers', None)  # absent if the request line itself was bad
+        referer = headers.get('Referer') if headers else None
+        if not referer:
+            return None
+        parts = urlsplit(referer)
+        if parts.netloc.lower() != (headers.get('Host') or '').strip().lower():
+            return None  # not one of our own pages: don't repeat what an outside site sent
+        return printable(unquote(parts.path), 120) or None
+
+    def end_headers(self):
+        # Every response gets these - including the ones the standard library generates for
+        # malformed requests - so no code path can forget them.
+        for name, value in self.security_headers.items():
+            self.send_header(name, value)
+        if self.csp:
+            self.send_header('Content-Security-Policy', self.csp)
+        super().end_headers()
+
+    def _host_allowed(self):
+        if self.allowed_hosts is None:
+            return True
+        value = self.headers.get('Host')
+        return value is None or host_header_name(value) in self.allowed_hosts
+
+    def do_GET(self):
+        try:
+            if not self._host_allowed():
+                self._send(403, b'Forbidden: unexpected Host header', 'text/plain; charset=utf-8')
+                return
+            self._route()
+        except (ConnectionError, TimeoutError, socket.timeout):
+            # The browser gave up (closed the tab, seeked in a video) or stopped reading.
+            self.close_connection = True
+        except Exception:
+            traceback.print_exc()  # the details stay in this terminal, not in the response
+            try:
+                self._send(500, b'Internal server error', 'text/plain; charset=utf-8')
+            except OSError:
+                self.close_connection = True
+
+    def do_HEAD(self):  # same status and headers as GET, no body
+        self._head_only = True
+        self.do_GET()
+
+    def _route(self):
+        path = self.path.split('?', 1)[0]
+        if path == '/':
+            self._send_entry_page(lambda notice: make_index_html(self.book, notice))
+        elif path.startswith('/book/'):
+            self._serve_epub_file(self.book.resolve(path[6:]))
+        else:
+            # Some books reference resources by a root-absolute URL such as href="/styles/main.css"
+            # or src="/OEBPS/images/a.png", meaning "from the root of the book". Serve those too,
+            # trying the epub root first, then the package folder.
+            rel = self.book.resolve(path)
+            candidates = [rel] + (
+                [posixpath.normpath(posixpath.join(self.book.opf_dir, rel))]
+                if self.book.opf_dir
+                else []
+            )
+            # (A DRM-protected file still counts as found: _serve_epub_file explains why it
+            # can't be shown.)
+            found = next((c for c in candidates if self.book.exists(c)), None)
+            if found is None:
+                self._send_not_found(path)
+            else:
+                self._serve_epub_file(found)
+
+    def _serve_epub_file(self, epub_path):
+        lower = epub_path.lower()
+        is_text = lower.endswith(TEXT_DOC_EXTS) or lower.endswith('.css')
+        # Text is processed (nav bar, entities, charset), and obfuscated fonts are decoded,
+        # so both need the whole file in memory. Everything else - images, audio, video,
+        # plain fonts - is opened and, when it's big, streamed.
+        buffered = is_text or self.book.is_obfuscated(epub_path)
+        try:
+            if buffered:
+                fetched = self.book.read_resource(epub_path)
+            else:
+                fetched = self.book.open_resource(epub_path)
+        except DrmProtectedError:
+            self._send(403, DRM_MESSAGE, 'text/plain; charset=utf-8')
+            return
+        except (KeyError, FileNotFoundError):
+            message = display_text(f'Not found in EPUB: {epub_path}')
+            self._send(404, message.encode(), 'text/plain; charset=utf-8')
+            return
+        except ResourceTooLargeError as exc:
+            self._send(
+                413, display_text(f'Too large to show: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
+            return
+        except UnsupportedContentError as exc:
+            self._send(
+                415, display_text(f'Cannot be shown: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
+            return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            message = display_text(f'This file is damaged inside the EPUB: {epub_path} ({exc})')
+            self._send(500, message.encode(), 'text/plain; charset=utf-8')
+            return
+        if buffered:
+            self._send_buffered(epub_path, lower, is_text, fetched)
+        else:
+            self._send_opened(lower, *fetched)
+
+    def _send_buffered(self, epub_path, lower, is_text, raw):
+        digest = hashlib.sha1(raw).hexdigest()[:20]
+        # A page carries this book's nav bar, so its ETag must tell books apart. A stylesheet
+        # or font is the same bytes whichever book it is in, and keeps the plain form.
+        is_page = lower.endswith(TEXT_DOC_EXTS)
+        token = f'{self.book.page_token}-' if is_page else ''
+        etag = f'"{ETAG_SALT}-{token}{digest}"'
+        if self._not_modified(etag):
+            self._send_not_modified(etag)
+            return
+        if is_text:
+            body, ctype = self._rendered(epub_path, lower, raw, digest)
+        else:  # an obfuscated font, already de-obfuscated by the book
+            body, ctype = raw, mimetypes.guess_type(lower)[0] or 'application/octet-stream'
+        self._send(200, body, ctype, etag=etag)
+
+    def _rendered(self, epub_path, lower, raw, digest):
+        """The processed form of a chapter or stylesheet, from the cache when possible."""
+        key = (
+            epub_path,
+            digest,
+        )  # keyed on content, so an edited extracted folder never goes stale
+        cache = self.chapter_cache
+        result = cache.get(key) if cache is not None else None
+        if result is None:
+            if lower.endswith('.css'):
+                result = sniff_text(raw).encode(), 'text/css; charset=utf-8'
+            else:
+                result = render_chapter(self.book, epub_path, raw)
+            if cache is not None:
+                cache.put(key, result, len(result[0]))
+        return result
+
+    def _send_opened(self, lower, f, size, validator):
+        ctype = mimetypes.guess_type(lower)[0] or 'application/octet-stream'
+        etag = f'"{validator}"'
+        if ctype.startswith(('audio/', 'video/')) or size > STREAM_THRESHOLD:
+            self._send_stream(f, size, ctype, etag)
+            return
+        try:
+            if self._not_modified(etag):
+                self._send_not_modified(etag)
+                return
+            body = f.read()
+        finally:
+            f.close()
+        self._send(200, body, ctype, etag=etag)
+
+    def _not_modified(self, etag):
+        return etag_matches(self.headers.get('If-None-Match'), etag)
+
+    def _send_common_headers(self, etag=None, extra_headers=None):
+        if etag:
+            self.send_header('ETag', etag)
+            # Browsers may keep a copy but must check back first; the ETag makes that check
+            # a cheap 304 instead of a re-download, and edits to a folder show up at once.
+            self.send_header('Cache-Control', 'no-cache')
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+
+    def _send_entry_page(self, make_html):
+        """Send an entry page (contents, PDF library or viewer). It may carry a browser
+        heads-up, so it varies with the User-Agent and caches are told so."""
+        notice = assess_browser(self.headers.get('User-Agent'), self.for_pdf, self.pdfjs)
+        self._send(
+            200,
+            make_html(notice).encode(),
+            'text/html; charset=utf-8',
+            extra_headers={'Vary': 'User-Agent', 'Cache-Control': 'no-cache'},
+        )
+
+    def _send_not_modified(self, etag):
+        self.send_response(304)
+        self._send_common_headers(etag)
+        self.end_headers()
+
+    def _send_not_found(self, path):
+        """404, except for /favicon.ico: browsers ask for it unprompted, and a logged 404
+        for something nobody wrote would bury the real failures. Answer 'no icon' quietly."""
+        if path == '/favicon.ico':
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            self._send(404, b'Not found', 'text/plain; charset=utf-8')
+
+    def _send(self, status, body, ctype, etag=None, extra_headers=None):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self._send_common_headers(etag, extra_headers)
+        self.end_headers()
+        if not self._head_only:
+            self.wfile.write(body)
+
+    def _send_stream(self, f, size, ctype, etag, extra_headers=None):
+        """Send an open file in chunks (closing it afterwards).
+
+        Supports Range, so browsers can seek in big PDFs, audio and video without
+        downloading the lot, plus If-Range and If-None-Match."""
+        with f:
+            if self._not_modified(etag):
+                self._send_not_modified(etag)
+                return
+            range_header, if_range = self.headers.get('Range'), self.headers.get('If-Range')
+            if range_header and if_range and if_range.strip() != etag:
+                range_header = None  # the file changed since the client's copy: send all of it
+            byte_range = parse_byte_range(range_header, size)
+            if byte_range is False:
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{size}')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            start, end = byte_range if byte_range else (0, size - 1)
+            length = max(end - start + 1, 0)
+            self.send_response(206 if byte_range else 200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Content-Length', str(length))
+            if byte_range:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            self._send_common_headers(etag, extra_headers)
+            self.end_headers()
+            if self._head_only:
+                return
+            f.seek(start)
+            remaining = length
+            try:
+                while remaining > 0:
+                    chunk = f.read(min(STREAM_CHUNK, remaining))
+                    if not chunk:  # file shrank mid-transfer: drop the connection rather than hang
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the browser closed the tab or seeked elsewhere
+            except Exception as exc:  # corrupt zip entry, disk error...
+                # The headers are already out, so a 500 can't follow: report and drop the connection.
+                serve_warn(f'stream failed part-way: {printable(repr(exc))}')
+                self.close_connection = True
+
+
+# ---------------------------------------------------------------------------
+# PDF hosting
+# ---------------------------------------------------------------------------
+
+PDF_MAGIC = b'%PDF-'
+
+
+PDF_URL_RE = re.compile(r'/(view|pdf|dl)/([0-9a-f]{12})')
+
+
+PDF_CSS = (
+    'body{font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px}'
+    'li{margin:8px 0}'
+    '.meta{color:#666;font-size:.85em;margin-left:6px}'
+    '.dl{font-size:.85em;margin-left:10px}'
+    'body.viewer{max-width:none;margin:0;padding:0;height:100vh;'
+    'display:flex;flex-direction:column}'
+    '#bar{background:#222;color:#eee;font-size:14px;padding:8px 14px;display:flex;'
+    'flex-wrap:wrap;gap:8px 16px;align-items:center}'
+    '#bar a,#bar button{color:#9cf;text-decoration:none;white-space:nowrap;'
+    'background:none;border:0;padding:0;font:inherit;cursor:pointer}'
+    '#bar a:hover,#bar button:hover{text-decoration:underline}'
+    '#bar .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}'
+    '#bar .sp{flex:1 1 auto}'
+    'body.viewer .compat{margin:0;border-radius:0;border-width:0 0 1px}'
+    'object,#native-wrap{flex:1 1 auto;width:100%;border:0;min-height:0}'
+    'object p{padding:16px}'
+)
+
+
+# Only sent with the PDF.js fallback viewer, so a server run with --no-pdfjs has none of it.
+PDFJS_CSS = (
+    '#pdfjs-wrap{display:none;flex:1 1 auto;flex-direction:column;min-height:0;'
+    'background:#525659}'
+    '#pdfjs-wrap.active{display:flex}'
+    '#pdfjs-toolbar{background:#323639;color:#eee;font-size:13px;padding:6px 12px;'
+    'display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}'
+    '#pdfjs-toolbar button{background:#4a4d50;color:#eee;border:0;border-radius:3px;'
+    'padding:4px 10px;cursor:pointer;font:inherit}'
+    '#pdfjs-toolbar button:hover{background:#5c5f63}'
+    '#pdfjs-toolbar button:disabled{opacity:.4;cursor:default}'
+    '#pdfjs-toolbar .pg{min-width:4.5em;text-align:center}'
+    '#pdfjs-scroll{flex:1 1 auto;overflow:auto;text-align:center;padding:12px}'
+    '#pdfjs-scroll canvas{display:block;margin:0 auto 12px;box-shadow:0 2px 8px rgba(0,0,0,.4)}'
+    '#pdfjs-status{color:#ccc;padding:24px;font:14px sans-serif}'
+    '#pdfjs-status.error{color:#f88}'
+)
+
+
+# Mozilla PDF.js, loaded from a CDN, only when the browser has no PDF viewer of its own (or
+# the "PDF.js viewer" button is pressed). The PDF itself is still fetched from this server.
+# Two pinned versions: the newest, which is the one that gets security fixes, and an old
+# classic-script release (3.11.x) that still runs on very old engines such as smart TVs and
+# so serves as the backup if the newest does not load, open or draw the file.
+
+PDFJS_VIEWER_SCRIPT = r'''
+(function () {
+  var body = document.body;
+  var pdfUrl = body.getAttribute('data-pdf-url');
+  var mode = body.getAttribute('data-pdfjs-mode') || 'auto';
+  var versions = {
+    latest: body.getAttribute('data-pdfjs-latest'),
+    legacy: body.getAttribute('data-pdfjs-legacy')
+  };
+  var CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/';
+  var SKIP_KEY = 'epub_server_pdfjs_skip_latest';
+  var nativeWrap = document.getElementById('native-wrap');
+  var pdfjsWrap = document.getElementById('pdfjs-wrap');
+  var statusEl = document.getElementById('pdfjs-status');
+  var scrollEl = document.getElementById('pdfjs-scroll');
+  var pageLabel = document.getElementById('pdfjs-page');
+  var verLabel = document.getElementById('pdfjs-ver');
+  var btnPrev = document.getElementById('pdfjs-prev');
+  var btnNext = document.getElementById('pdfjs-next');
+  var btnZoomIn = document.getElementById('pdfjs-zoomin');
+  var btnZoomOut = document.getElementById('pdfjs-zoomout');
+  var btnNative = document.getElementById('btn-native');
+  var btnPdfjs = document.getElementById('btn-pdfjs');
+  var pdfDoc = null;
+  var started = false;
+  var pageNum = 1;
+  var scale = 1.1;
+  var rendering = false;
+  var pending = null;
+
+  function setStatus(msg, isError) {
+    statusEl.textContent = msg || '';
+    statusEl.className = isError ? 'error' : '';
+    statusEl.style.display = msg ? 'block' : 'none';
+  }
+
+  function message(err) {
+    return err && err.message ? err.message : String(err);
+  }
+
+  function updateControls() {
+    if (!pdfDoc) return;
+    pageLabel.textContent = pageNum + ' / ' + pdfDoc.numPages;
+    btnPrev.disabled = pageNum <= 1;
+    btnNext.disabled = pageNum >= pdfDoc.numPages;
+  }
+
+  function withTimeout(promise, ms, what) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () { reject(new Error(what + ' took too long')); }, ms);
+      promise.then(
+        function (value) { clearTimeout(timer); resolve(value); },
+        function (err) { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = function () { reject(new Error('could not load ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  // The newest PDF.js is an ES module; the old 3.x release is a classic script that works
+  // on much older engines (smart TVs). import() is called through Function so that a browser
+  // too old to parse it fails here, where it is caught, instead of breaking this whole script.
+  function loadEngine(name) {
+    var v = versions[name];
+    if (name === 'latest') {
+      var load;
+      try { load = new Function('u', 'return import(u)'); } catch (e) {
+        return Promise.reject(new Error('this browser cannot load modern scripts'));
+      }
+      return withTimeout(load(CDN + v + '/pdf.min.mjs'), 20000, 'loading PDF.js ' + v)
+        .then(function (lib) {
+          lib.GlobalWorkerOptions.workerSrc = CDN + v + '/pdf.worker.min.mjs';
+          return lib;
+        });
+    }
+    return withTimeout(loadScript(CDN + v + '/pdf.min.js'), 20000, 'loading PDF.js ' + v)
+      .then(function () {
+        if (!window.pdfjsLib) throw new Error('PDF.js loaded but pdfjsLib is missing');
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = CDN + v + '/pdf.worker.min.js';
+        return window.pdfjsLib;
+      });
+  }
+
+  function openDocument(lib) {
+    // isEvalSupported:false is Mozilla's mitigation for CVE-2024-4367 (a crafted PDF font
+    // could run script in this page); keep it for every version.
+    var task = lib.getDocument({
+      url: pdfUrl,
+      withCredentials: false,
+      isEvalSupported: false,
+      enableXfa: false
+    });
+    return withTimeout(task.promise, 45000, 'opening the PDF');
+  }
+
+  // Draws one page into a fresh canvas and swaps it in when it is done.
+  function drawPage(pdf, num) {
+    return pdf.getPage(num).then(function (page) {
+      var viewport = page.getViewport({ scale: scale });
+      var canvas = document.createElement('canvas');
+      var ctx = canvas.getContext('2d');
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+      var task = page.render({ canvasContext: ctx, canvas: canvas, viewport: viewport });
+      return task.promise.then(function () {
+        scrollEl.innerHTML = '';
+        scrollEl.appendChild(canvas);
+      });
+    });
+  }
+
+  function run(num) {
+    rendering = true;
+    drawPage(pdfDoc, num).then(function () {
+      rendering = false;
+      if (pending !== null) {
+        var p = pending;
+        pending = null;
+        run(p);
+      }
+    }).catch(function (err) {
+      rendering = false;
+      setStatus('Could not render page: ' + message(err), true);
+    });
+  }
+
+  function queue(num) {
+    if (!pdfDoc || num < 1 || num > pdfDoc.numPages) return;
+    pageNum = num;
+    updateControls();
+    if (rendering) {
+      pending = num;
+    } else {
+      run(num);
+    }
+  }
+
+  // An engine only counts as working once it has loaded, opened the file AND drawn page 1.
+  function tryEngine(name) {
+    setStatus('Loading PDF.js ' + versions[name] + '…');
+    return loadEngine(name).then(function (lib) {
+      setStatus('Opening PDF…');
+      return openDocument(lib).then(function (pdf) {
+        return drawPage(pdf, 1).then(function () {
+          pdfDoc = pdf;
+          pageNum = 1;
+          verLabel.textContent = 'PDF.js ' + versions[name];
+          updateControls();
+          setStatus('');
+        });
+      });
+    });
+  }
+
+  function skipLatest() {
+    try { return window.localStorage.getItem(SKIP_KEY) === versions.latest; } catch (e) { return false; }
+  }
+
+  function rememberSkip() {
+    try { window.localStorage.setItem(SKIP_KEY, versions.latest); } catch (e) {}
+  }
+
+  // Problems with the file itself: another PDF.js version would fail the same way.
+  function isFileProblem(err) {
+    var n = err && err.name;
+    return n === 'PasswordException' || n === 'InvalidPDFException' || n === 'MissingPDFException';
+  }
+
+  function engineOrder() {
+    if (mode === 'latest') return ['latest'];
+    if (mode === 'legacy') return ['legacy'];
+    return skipLatest() ? ['legacy'] : ['latest', 'legacy'];
+  }
+
+  function startViewer() {
+    var order = engineOrder();
+    (function next(i) {
+      tryEngine(order[i]).catch(function (err) {
+        var name = order[i];
+        if (!isFileProblem(err) && i + 1 < order.length) {
+          if (name === 'latest') rememberSkip();
+          setStatus('PDF.js ' + versions[name] + ' did not work here (' + message(err) +
+                    '); trying PDF.js ' + versions[order[i + 1]] + '…');
+          next(i + 1);
+          return;
+        }
+        setStatus(
+          'Could not show this PDF with PDF.js ' + versions[name] + ': ' + message(err) +
+          (isFileProblem(err)
+            ? '. The file may be corrupt or password-protected.'
+            : '. If this device has no internet access to cdnjs.cloudflare.com, PDF.js cannot load.'),
+          true
+        );
+      });
+    })(0);
+  }
+
+  function showPdfJs() {
+    nativeWrap.style.display = 'none';
+    pdfjsWrap.classList.add('active');
+    btnPdfjs.style.display = 'none';
+    if (btnNative) btnNative.style.display = '';
+    if (!started) { started = true; startViewer(); }
+  }
+
+  function showNative() {
+    pdfjsWrap.classList.remove('active');
+    nativeWrap.style.display = '';
+    if (btnNative) btnNative.style.display = 'none';
+    btnPdfjs.style.display = '';
+  }
+
+  if (btnPdfjs) btnPdfjs.addEventListener('click', showPdfJs);
+  if (btnNative) btnNative.addEventListener('click', showNative);
+  btnPrev.addEventListener('click', function () { queue(pageNum - 1); });
+  btnNext.addEventListener('click', function () { queue(pageNum + 1); });
+  btnZoomIn.addEventListener('click', function () {
+    scale = Math.min(scale + 0.2, 3);
+    queue(pageNum);
+  });
+  btnZoomOut.addEventListener('click', function () {
+    scale = Math.max(scale - 0.2, 0.4);
+    queue(pageNum);
+  });
+  document.addEventListener('keydown', function (e) {
+    if (!pdfjsWrap.classList.contains('active')) return;
+    if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); queue(pageNum - 1); }
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); queue(pageNum + 1); }
+  });
+
+  // Switch automatically on engines with no native PDF viewer (VIDAA / many smart-TV
+  // Chromium builds, locked-down WebViews). navigator.pdfViewerEnabled is the modern
+  // signal; older engines fall back to the plugin list.
+  function nativePdfSupported() {
+    if (typeof navigator.pdfViewerEnabled === 'boolean') {
+      return navigator.pdfViewerEnabled;
+    }
+    try {
+      var plugs = navigator.plugins;
+      if (!plugs || !plugs.length) return false;
+      for (var i = 0; i < plugs.length; i++) {
+        var name = (plugs[i].name || '') + ' ' + (plugs[i].filename || '');
+        if (/pdf/i.test(name)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  if (!nativePdfSupported()) {
+    showPdfJs();
+  }
+})();
+'''
+
+
+def is_pdf_file(path):
+    """True for a file that is a PDF by extension or by its magic bytes."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    if path.suffix.lower() == '.pdf':
+        return True
+    try:
+        with open(path, 'rb') as f:
+            return f.read(len(PDF_MAGIC)) == PDF_MAGIC
+    except OSError:
+        return False
+
+
+@dataclass
+class PdfEntry:
+    id: str
+    path: Path
+    name: str  # path relative to the library root, '/'-separated, shown in the list
+    title: str
+    size: int
+
+
+class PdfLibrary:
+    """A single PDF, or every PDF found (recursively) under a folder.
+
+    The folder is rescanned whenever the list or a viewer page is loaded, so PDFs
+    dropped in while the server is running show up on a page reload (the many
+    Range requests a PDF viewer makes are answered from the last scan instead).
+    Files are addressed by an id derived from their relative path - never by a
+    path taken from the URL - so a request can only ever reach a file the scan
+    found. A folder's PDFs must really be inside it: a symlink pointing at some
+    other part of the disk is skipped, as is anything that isn't a regular file."""
+
+    def __init__(self, path):
+        self.root = Path(path).resolve()
+        self.single = self.root.is_file()
+        self._by_id = {}
+        self._scan_lock = threading.Lock()
+        self._last_scan = None  # time.monotonic() when the last scan finished
+
+    def is_inside(self, path):
+        """Whether `path`, with symlinks followed, still lies within the served folder."""
+        if self.single:
+            return Path(path).resolve() == self.root
+        try:
+            real = Path(path).resolve()
+        except (OSError, RuntimeError):  # RuntimeError: a symlink loop on older Pythons
+            return False
+        return real == self.root or self.root in real.parents
+
+    def find(self, entry_id):
+        """The entry with this id: from the last scan, else (a PDF added since) a fresh one.
+
+        A miss rescans only if the last scan is older than PDF_RESCAN_MIN_INTERVAL, and the
+        check is made under the lock, so a burst of requests for ids that do not exist
+        costs one scan, not one each."""
+        entry = self._by_id.get(entry_id)
+        if entry is not None:
+            return entry
+        with self._scan_lock:
+            entry = self._by_id.get(entry_id)  # another request may have just rescanned
+            if entry is not None:
+                return entry
+            recent = (
+                self._last_scan is not None
+                and time.monotonic() - self._last_scan < PDF_RESCAN_MIN_INTERVAL
+            )
+            if not recent:
+                self._scan_locked()
+            return self._by_id.get(entry_id)
+
+    def scan(self):
+        with self._scan_lock:
+            return self._scan_locked()
+
+    def _scan_locked(self):
+        """Scan the folder; the caller holds _scan_lock."""
+        if self.single:
+            found, base = [self.root], self.root.parent
+        else:
+            found, base = [], self.root
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+                found.extend(
+                    Path(dirpath, f)
+                    for f in sorted(filenames)
+                    if f.lower().endswith('.pdf') and not f.startswith('.')
+                )
+            found.sort(key=lambda p: str(p.relative_to(base)).lower())
+        entries = []
+        for p in found:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
+                continue
+            rel = p.relative_to(base).as_posix()
+            entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+            # `rel` stays as is for the id; what is shown is made safe for a page.
+            entries.append(
+                PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
+            )
+        self._by_id = {e.id: e for e in entries}
+        self._last_scan = time.monotonic()
+        return entries
+
+
+def human_size(n):
+    size = float(n)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if size < 1024 or unit == 'GB':
+            return f'{int(size)} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
+
+
+def parse_byte_range(header, size):
+    """Interpret a Range header for a file of `size` bytes.
+
+    Returns (start, end) inclusive for a satisfiable single range, None when the
+    header should be ignored (absent, malformed, multi-range - the whole file is
+    sent instead, which the HTTP spec allows), or False when it can't be satisfied."""
+    # At most 18 digits per number (fits any file size that exists); anything longer is
+    # treated as malformed. Converting a header's worth of digits would otherwise raise.
+    m = re.fullmatch(r'\s*bytes\s*=\s*(\d{0,18})\s*-\s*(\d{0,18})\s*', header or '')
+    if not m:
+        return None
+    first, last = m.groups()
+    if not first and not last:
+        return None
+    if not first:  # suffix range: the last N bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            return False
+        return max(size - n, 0), size - 1
+    start = int(first)
+    if start >= size:
+        return False
+    end = size - 1 if not last else min(int(last), size - 1)
+    return None if end < start else (start, end)
+
+
+def content_disposition(kind, filename):
+    ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', '_', filename)
+    encoded = quote(filename, safe='', errors='replace')
+    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
+
+
+def make_pdf_library_html(entries, notice=None):
+    if entries:
+        items = ''.join(
+            f'<li><a href="/view/{e.id}">{html.escape(e.name)}</a>'
+            f'<span class="meta">{human_size(e.size)}</span>'
+            f'<a class="dl" href="/dl/{e.id}">download</a></li>'
+            for e in entries
+        )
+        body = f'<ol>{items}</ol>'
+    else:
+        body = '<p>No PDF files found.</p>'
+    return (
+        f'<!DOCTYPE html><html><head>{HTML_META}'
+        f'<title>PDF library</title><style>{PDF_CSS}{COMPAT_CSS}</style></head>'
+        f'<body>{compat_banner(notice)}<h1>PDF library</h1>{body}</body></html>'
+    )
+
+
+def make_pdf_viewer_html(entry, show_back, notice=None, pdfjs='auto', latest=PDFJS_LATEST_VERSION):
+    """The viewer page: the browser's own PDF viewer, with Mozilla's PDF.js as the fallback
+    for browsers that have none (many smart TVs and locked-down WebViews).
+
+    `pdfjs` is the mode: 'auto' (newest PDF.js, the old one as backup), 'latest', 'legacy', or
+    'off' / False, where nothing is loaded from any other site and no script is included."""
+    mode = 'off' if pdfjs is False else ('auto' if pdfjs is True else pdfjs)
+    pdfjs = mode != 'off'
+    title = html.escape(entry.title)
+    back = '<a href="/">&#8962; Library</a>' if show_back else ''
+    src, dl = f'/pdf/{entry.id}', f'/dl/{entry.id}'
+    pdfjs_buttons = (
+        '<button type="button" id="btn-pdfjs">PDF.js viewer</button>'
+        '<button type="button" id="btn-native" style="display:none">Native viewer</button>'
+        if pdfjs
+        else ''
+    )
+    hint = (
+        'or use the <strong>PDF.js viewer</strong> button above '
+        '(works even when the native plugin and download UI are disabled).'
+        if pdfjs
+        else ''
+    )
+    pdfjs_panel = (
+        '<div id="pdfjs-wrap">'
+        '<div id="pdfjs-toolbar">'
+        '<button type="button" id="pdfjs-prev">&larr; Prev</button>'
+        '<span class="pg" id="pdfjs-page">&ndash;</span>'
+        '<button type="button" id="pdfjs-next">Next &rarr;</button>'
+        '<button type="button" id="pdfjs-zoomout">&minus;</button>'
+        '<button type="button" id="pdfjs-zoomin">+</button>'
+        '<span class="pg" id="pdfjs-ver"></span>'
+        '</div>'
+        '<div id="pdfjs-status"></div>'
+        '<div id="pdfjs-scroll"></div>'
+        '</div>'
+        f'<script>{PDFJS_VIEWER_SCRIPT}</script>'
+        if pdfjs
+        else ''
+    )
+    data_attr = (
+        f' data-pdf-url="{html.escape(src, quote=True)}" data-pdfjs-mode="{html.escape(mode)}"'
+        f' data-pdfjs-latest="{html.escape(latest)}" data-pdfjs-legacy="{PDFJS_LEGACY_VERSION}"'
+        if pdfjs
+        else ''
+    )
+    return (
+        f'<!DOCTYPE html><html><head>{HTML_META}'
+        f'<title>{title}</title><style>{PDF_CSS}{PDFJS_CSS if pdfjs else ""}{COMPAT_CSS}</style></head>'
+        f'<body class="viewer"{data_attr}>'
+        f'{compat_banner(notice)}'
+        f'<div id="bar">{back}<span class="t" title="{title}">{title}</span>'
+        f'<span class="sp"></span>{pdfjs_buttons}'
+        f'<a href="{src}" target="_blank">Open in new tab</a>'
+        f'<a href="{dl}">Download</a></div>'
+        f'<div id="native-wrap">'
+        f'<object data="{src}" type="application/pdf">'
+        f"<p>Your browser can't show PDFs inline. "
+        f'<a href="{src}">Open it</a> or <a href="{dl}">download it</a>'
+        f'{", " + hint if hint else "."}</p>'
+        f'</object></div>'
+        f'{pdfjs_panel}'
+        f'</body></html>'
+    )
+
+
+class PdfHandler(ReaderHandler):
+    library = None
+    for_pdf = True
+    csp = None  # PDFs are shown by the browser's own viewer; a script policy would get in its way
+    # No Cross-Origin-Resource-Policy here: some browsers fetch a PDF for their built-in
+    # viewer in a way that header can break.
+    security_headers = {'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer'}
+
+    def _route(self):
+        path = unquote(self.path.split('?', 1)[0])
+        if path == '/':
+            entries = self.library.scan()
+            if self.library.single and entries:
+                self._send_entry_page(
+                    lambda n: make_pdf_viewer_html(entries[0], False, n, *self._pdfjs())
+                )
+            else:
+                self._send_entry_page(lambda n: make_pdf_library_html(entries, n))
+            return
+        m = PDF_URL_RE.fullmatch(path)
+        entry = self.library.find(m.group(2)) if m else None
+        if entry is None:
+            self._send_not_found(path)
+        elif m.group(1) == 'view':
+            show_back = not self.library.single
+            self._send_entry_page(
+                lambda n: make_pdf_viewer_html(entry, show_back, n, *self._pdfjs())
+            )
+        else:
+            self._send_pdf(entry, 'attachment' if m.group(1) == 'dl' else 'inline')
+
+    def _pdfjs(self):
+        """(mode, newest version) for the viewer page."""
+        return (self.pdfjs_mode if self.pdfjs else 'off'), self.pdfjs_latest
+
+    def _send_pdf(self, entry, disposition):
+        gone = (b'That PDF is no longer available', 'text/plain; charset=utf-8')
+        # Checked again here: the file may have been swapped for a symlink since the scan.
+        if not self.library.is_inside(entry.path):
+            self._send(404, *gone)
+            return
+        try:
+            f = open(entry.path, 'rb')
+        except OSError:
+            self._send(404, *gone)
+            return
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            f.close()
+            self._send(404, *gone)
+            return
+        self._send_stream(
+            f,
+            st.st_size,
+            'application/pdf',
+            f'"{st.st_mtime_ns:x}-{st.st_size:x}"',
+            {'Content-Disposition': content_disposition(disposition, entry.path.name)},
+        )
+
+
+def foreign_format(path):
+    """The name of a well-known non-EPUB format this file is in, judged by its first bytes."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(70)
+    except OSError:
+        return None
+    if head[60:68] in (b'BOOKMOBI', b'TEXtREAd'):
+        return 'a Kindle/Mobipocket (MOBI/AZW) book'
+    if head.startswith(b'ITSF'):
+        return 'a CHM help file'
+    if head.startswith(b'AT&TFORM'):
+        return 'a DjVu document'
+    if head.startswith((b'Rar!', b'7z\xbc\xaf', b'\x1f\x8b')):
+        return 'a compressed archive (extract it first, then point this at the folder)'
+    if head.lstrip().startswith(b'<?xml') and b'FictionBook' in head:
+        return 'an FB2 book'
+    return None
+
+
+def _folder_has_pages(path):
+    """Whether the folder holds a .html/.htm/.xhtml page (outside hidden folders)."""
+    for _dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        if any(f.lower().endswith(TEXT_DOC_EXTS) and not f.startswith('.') for f in filenames):
+            return True
+    return False
+
+
+def detect_mode(path):
+    """'pdf' for a PDF file or a folder of PDFs, otherwise 'epub'.
+
+    A folder with META-INF/container.xml is an extracted book. Without one, a folder that
+    holds PDFs is a PDF library - unless it also has an .opf package file *and* web pages,
+    which looks like a book whose container.xml has gone missing. An .opf alone does not
+    decide it: Calibre keeps a metadata.opf beside every book in its library, PDFs included."""
+    if path.is_file():
+        return 'pdf' if is_pdf_file(path) else 'epub'
+    if (
+        path.is_dir()
+        and not (path / 'META-INF' / 'container.xml').is_file()
+        and PdfLibrary(path).scan()
+        and not (DirSource(path).find_opf_names() and _folder_has_pages(path))
+    ):
+        return 'pdf'
+    return 'epub'
+
+
+def run_server(handler, host, port, no_browser):
+    handler.allowed_hosts = allowed_host_names(host)
+    if handler.allowed_hosts is None:
+        serve_warn(
+            f'listening on {host}: anyone who can reach this machine on port {port} '
+            'can read everything being served'
+        )
+    try:
+        server_class = QuietThreadingHTTPServer
+        if ':' in host:  # an IPv6 address such as ::1
+            server_class = type(
+                'QuietThreadingHTTPServerV6',
+                (QuietThreadingHTTPServer,),
+                {'address_family': socket.AF_INET6},
+            )
+        server = server_class((host, port), handler)
+    except socket.gaierror as exc:
+        sys.exit(f'error: {host!r} is not an address this machine can listen on ({exc.strerror})')
+    except OSError as exc:
+        if exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            sys.exit(
+                f'error: this machine cannot listen on {host} ({exc.strerror or exc}). '
+                'Is it an address this machine has (IPv6 may be switched off)? '
+                'Try 127.0.0.1, or 0.0.0.0 for every IPv4 interface.'
+            )
+        sys.exit(
+            f'error: could not listen on {host}:{port} ({exc.strerror or exc}). '
+            'Is another copy already running? Try a different --port.'
+        )
+    if host in WILDCARD_HOSTS:
+        # 0.0.0.0 / :: only means "every network connection"; it is not an address to visit.
+        url = f'http://localhost:{port}/'
+        print(f'serving at {url} on this device  (Ctrl+C to stop)', flush=True)
+        addresses = lan_addresses()
+        for address in addresses:
+            shown = f'[{address}]' if ':' in address else address
+            print(f'on your network, open  http://{shown}:{port}/', flush=True)
+        if not addresses:
+            print(
+                'on your network, open  http://<this device\'s IP address>:' + str(port) + '/  '
+                "(couldn't work out the address; see your Wi-Fi settings or run `ip a`)",
+                flush=True,
+            )
+    else:
+        url = f'http://[{host}]:{port}/' if ':' in host else f'http://{host}:{port}/'
+        print(f'serving at {url}  (Ctrl+C to stop)', flush=True)
+    if not no_browser:
+        try:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print('\nstopped')
+
+
+WILDCARD_HOSTS = ('0.0.0.0', '::', '')
+
+
+def lan_addresses():
+    """This machine's local-network IPv4 addresses (best effort; the router-facing one first).
+
+    Nothing is sent: connecting a UDP socket only asks the OS which interface it would use."""
+    found = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('10.255.255.255', 1))
+            found.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        found.extend(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    result = []
+    for address in found:
+        if address not in result and not address.startswith(('127.', '0.', '169.254.')):
+            result.append(address)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Config file: settings that would otherwise be typed on every run
+# ---------------------------------------------------------------------------
+
+CONFIG_FILE_NAME = 'epub_server.ini'
+
+
+# >>> Where the settings file is looked for when you don't pass --config. Edit this list. <<<
+# The first file that exists is used, and --init-config writes to the FIRST entry. A relative
+# path means "relative to the folder you run the script from". These are understood:
+#   ~               your home folder
+#   {script_dir}    the folder this script is in
+#   {user_config}   your per-user config folder (~/.config, or %APPDATA% on Windows)
+DEFAULT_CONFIG_LOCATIONS = [
+    'epub_server.ini',
+    '{script_dir}/epub_server.ini',
+    '{user_config}/epub_server/config.ini',
+]
+
+
+MAX_CONFIG_BYTES = 64 * 1024
+
+
+CONFIG_TEMPLATE = """\
+# epub_server settings.  Anything you type on the command line wins over this file,
+# and anything left out here uses the built-in default.
+# Lines starting with # or ; are comments.  Yes/no values: yes, no, true, false, on, off.
+
+[server]
+
+# Apply this file automatically whenever you run the script without --config, e.g. just
+#   python3 booktools.py serve    (or: uv run booktools.py serve)
+# With "no" (or this line missing) the file is only used when you pass --config FILE.
+auto_apply_custom_settings = yes
+
+# Who can open it:
+#   only-me  - only this device (the default)
+#   share    - any device on the same Wi-Fi/network (there is no password: trusted networks only)
+# access = only-me
+
+# Advanced alternative to "access": the exact network address to listen on
+# (127.0.0.1 = this device only, 0.0.0.0 = every network connection).
+# Use either "access" or "host", not both.
+# host = 127.0.0.1
+
+# Port number, 1-65535.
+# port = 8000
+
+# Open a browser tab automatically when the server starts.
+# open_browser = yes
+
+# Print every request in the terminal (failed requests are always printed).
+# verbose = no
+
+# Let books run their own JavaScript / load things from https:// sites.
+# Both are off by default for safety; turn on only for books you trust.
+# allow_scripts = no
+# allow_remote = no
+
+# PDF pages: browsers that have no PDF viewer of their own (many smart TVs, e.g. VIDAA) use
+# PDF.js, loaded from cdnjs.cloudflare.com only when needed.
+#   auto   - try the newest PDF.js first and fall back to the old 3.11.174 if it doesn't work
+#            on that device (the default)
+#   latest - the newest only         legacy - the old 3.11.174 only
+#   off    - never load anything from another site (same as "no")
+# pdfjs = auto
+# Which version "latest" means (default: the one this script was released with).
+# pdfjs_latest_version = 6.5.438
+
+# A book, PDF or folder to serve when none is given on the command line, so that
+# running the script with no arguments opens the book you want.
+# A relative path is relative to this file's folder.  ~ means your home folder.
+# path = ~/Books/my-book.epub
+"""
+
+
+CONFIG_KEYS = (
+    'auto_apply_custom_settings',
+    'access',
+    'host',
+    'port',
+    'open_browser',
+    'verbose',
+    'allow_scripts',
+    'allow_remote',
+    'pdfjs',
+    'pdfjs_latest_version',
+    'path',
+)
+
+
+# Other spellings accepted for a setting name (after lower-casing and '-' -> '_').
+CONFIG_ALIASES = {
+    'auto_apply_settings': 'auto_apply_custom_settings',
+    'auto_apply': 'auto_apply_custom_settings',
+}
+
+
+class ConfigError(ValueError):
+    """The config file can't be used; the message says why, in plain words."""
+
+
+def user_config_dir():
+    """Your per-user config folder (it need not exist)."""
+    if os.name == 'nt':
+        return Path(os.environ.get('APPDATA') or Path.home() / 'AppData' / 'Roaming')
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+
+
+def config_candidates(locations=None):
+    """The places an unnamed settings file is looked for, in order (see DEFAULT_CONFIG_LOCATIONS)."""
+    found, seen = [], set()
+    for text in DEFAULT_CONFIG_LOCATIONS if locations is None else locations:
+        text = str(text).replace('{script_dir}', str(Path(__file__).resolve().parent))
+        text = text.replace('{user_config}', str(user_config_dir()))
+        try:
+            place = Path(text).expanduser()
+            key = place.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            found.append(place)
+    return found
+
+
+def find_config_file():
+    """The config file to use when none was named: the first of `config_candidates` that exists."""
+    for candidate in config_candidates():
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def read_config(path):
+    """Read and check a config file; returns only the settings it actually sets."""
+    path = Path(path)
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read(MAX_CONFIG_BYTES + 1)
+    except OSError as exc:
+        raise ConfigError(f'cannot be read ({exc.strerror or exc})') from None
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigError(f'is too big to be a settings file (over {MAX_CONFIG_BYTES // 1024} KB)')
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise ConfigError('is not UTF-8 text') from None
+    # Both # and ; are accepted as inline comment markers (INI convention). Values that
+    # themselves contain # or ; should put the comment on its own line instead.
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=('#', ';'))
+    parser.optionxform = lambda key: CONFIG_ALIASES.get(
+        key.strip().lower().replace('-', '_'), key.strip().lower().replace('-', '_')
+    )
+    try:
+        parser.read_string(text, source=path.name)
+    except configparser.MissingSectionHeaderError:
+        raise ConfigError('must start with a [server] line before the settings') from None
+    except configparser.Error as exc:
+        raise ConfigError(f'is not valid settings text ({" ".join(str(exc).split())})') from None
+    unknown_sections = [name for name in parser.sections() if name.lower() != 'server']
+    if unknown_sections:
+        raise ConfigError(f'has an unknown section [{unknown_sections[0]}]; only [server] is used')
+    names = [name for name in parser.sections() if name.lower() == 'server']
+    if not names:
+        return {}
+    section = parser[names[0]]
+    for key in section:
+        if key not in CONFIG_KEYS:
+            raise ConfigError(f'has an unknown setting "{key}" (valid: {", ".join(CONFIG_KEYS)})')
+    settings = {}
+    for key in (
+        'auto_apply_custom_settings',
+        'open_browser',
+        'verbose',
+        'allow_scripts',
+        'allow_remote',
+    ):
+        if key in section:
+            try:
+                settings[key] = section.getboolean(key)
+            except ValueError:
+                raise ConfigError(f'"{key}" must be yes or no, not "{section[key]}"') from None
+    if 'pdfjs' in section:
+        settings['pdfjs'] = parse_pdfjs_mode(section['pdfjs'], ConfigError)
+    if 'pdfjs_latest_version' in section:
+        try:
+            settings['pdfjs_latest_version'] = pdfjs_version_text(section['pdfjs_latest_version'])
+        except argparse.ArgumentTypeError as exc:
+            raise ConfigError(f'"pdfjs_latest_version": {exc}') from None
+    if 'port' in section:
+        try:
+            settings['port'] = port_number(section['port'].strip())
+        except argparse.ArgumentTypeError as exc:
+            raise ConfigError(f'"port": {exc}') from None
+    if 'access' in section:
+        access = section['access'].strip().lower().replace('_', '-')
+        if access not in ('only-me', 'share'):
+            raise ConfigError(f'"access" must be only-me or share, not "{section["access"]}"')
+        settings['access'] = access
+    if 'host' in section:
+        settings['host'] = section['host'].strip()
+        if not settings['host']:
+            raise ConfigError('"host" is empty')
+    if 'access' in settings and 'host' in settings:
+        raise ConfigError('sets both "access" and "host"; use one of them')
+    if 'path' in section:
+        value = section['path'].strip()
+        if not value:
+            raise ConfigError('"path" is empty')
+        settings['path'] = str((path.resolve().parent / Path(value).expanduser()))
+    return settings
+
+
+def write_new_file_atomically(target, text):
+    """Create `target` with `text` so that it either exists completely or not at all.
+
+    The text goes to a temporary file in the same folder first, is flushed to disk, and is
+    then put in place without overwriting anything. A crash or a full disk part-way can leave
+    a stray temporary file, never a half-written settings file. Raises FileExistsError if
+    `target` is already there."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix='.epub_server_', suffix='.tmp')
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(str(temp), str(target))  # fails, atomically, if target exists
+        except FileExistsError:
+            raise
+        except OSError:  # a file system without hard links: check, then rename
+            if target.exists():
+                raise FileExistsError(str(target)) from None
+            os.rename(str(temp), str(target))
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def parse_pdfjs_mode(text, error=ValueError):
+    """auto / latest / legacy / off; yes means auto and no means off."""
+    word = text.strip().lower()
+    word = {'yes': 'auto', 'true': 'auto', 'on': 'auto', '1': 'auto'}.get(word, word)
+    word = {'no': 'off', 'false': 'off', '0': 'off'}.get(word, word)
+    if word not in PDFJS_MODES:
+        raise error(
+            f'"pdfjs" must be auto, latest, legacy or off (yes and no also work), not "{text.strip()}"'
+        )
+    return word
+
+
+def pdfjs_version_text(text):
+    """argparse type: a PDF.js version number such as 6.5.438 (it ends up in a URL)."""
+    value = text.strip()
+    if not _PDFJS_VERSION_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f'{value!r} is not a version number like 6.5.438')
+    return value
+
+
+def init_config(target):
+    """Write the commented template to `target`. Returns 0, or an error message to exit with."""
+    try:
+        write_new_file_atomically(target, CONFIG_TEMPLATE)
+    except FileExistsError:
+        return f'error: {target} already exists; edit it, or remove it first to start over'
+    except OSError as exc:
+        return f'error: could not write {target}: {exc.strerror or exc}'
+    print(f'wrote {target}\nEdit it to change the defaults; command-line options still win.')
+    return 0
+
+
+def describe_config(path):
+    """(is it fine, one line saying what the file is) for `check_config`."""
+    if not path.is_file():
+        return True, 'not found (that is fine: built-in defaults are used)'
+    try:
+        found = read_config(path)
+    except ConfigError as exc:
+        return False, f'CORRUPTED or invalid: it {exc}. It will be skipped.'
+    if found.get('auto_apply_custom_settings'):
+        return True, f'valid, and applied automatically ({len(found) - 1} setting(s) changed)'
+    return (
+        True,
+        'valid, but auto_apply_custom_settings is not "yes", so it is only used with --config',
+    )
+
+
+def check_config(explicit):
+    """Report on the settings file(s) without starting a server; returns the exit status."""
+    if explicit is not None:
+        ok, message = describe_config(explicit)
+        if not explicit.is_file():
+            ok, message = False, 'not found'
+        print(f'{explicit}: {message}')
+        return 0 if ok else 1
+    status = 0
+    for candidate in config_candidates():
+        ok, message = describe_config(candidate)
+        print(f'{candidate}: {message}')
+        status = status or (0 if ok else 1)
+    return status
+
+
+def port_number(text):
+    """argparse type: a TCP port, 1-65535."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a number') from None
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f'{value} is not a valid port (use 1-65535)')
+    return value
+
+
+def serve_main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog=f'{PROG} serve', description=SERVE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        'epub',
+        metavar='path',
+        nargs='?',
+        help='.epub or .pdf file, or a folder: either extracted epub contents or PDFs to host '
+        '(may be left out if a config file sets "path")',
+    )
+    who = parser.add_mutually_exclusive_group()
+    who.add_argument(
+        '--only-me',
+        action='store_true',
+        help='only this device can open it (this is the default)',
+    )
+    who.add_argument(
+        '--share',
+        action='store_true',
+        help='any device on the same Wi-Fi/network can open it (no password: use trusted networks)',
+    )
+    parser.add_argument(
+        '--port',
+        type=port_number,
+        default=None,
+        help='port number to serve on, 1-65535 (default 8000)',
+    )
+    parser.add_argument(
+        '--host',
+        default=None,
+        metavar='ADDRESS',
+        help='advanced: the exact network address to listen on, instead of --only-me/--share '
+        '(127.0.0.1 = this device only, 0.0.0.0 = every network connection)',
+    )
+    parser.add_argument(
+        '--no-browser', action='store_true', help="don't try to auto-open a browser tab"
+    )
+    parser.add_argument(
+        '--verbose',
+        action='store_true',
+        help='log every request (failed requests are always logged)',
+    )
+    parser.add_argument(
+        '--allow-scripts',
+        action='store_true',
+        help='let EPUBs run their own JavaScript (blocked by default; only for books you trust)',
+    )
+    parser.add_argument(
+        '--pdfjs',
+        metavar='MODE',
+        type=lambda text: parse_pdfjs_mode(text, argparse.ArgumentTypeError),
+        default=None,
+        help='PDF.js fallback viewer for browsers with no PDF viewer of their own (many smart TVs; '
+        'loaded from cdnjs.cloudflare.com): auto = newest, with the old 3.11.174 as backup '
+        '(default); latest = newest only; legacy = old only; off = never load it',
+    )
+    parser.add_argument(
+        '--no-pdfjs',
+        action='store_true',
+        help='same as --pdfjs off',
+    )
+    parser.add_argument(
+        '--pdfjs-latest-version',
+        metavar='X.Y.Z',
+        type=pdfjs_version_text,
+        default=None,
+        help=f'which PDF.js release "latest" means (default {PDFJS_LATEST_VERSION})',
+    )
+    parser.add_argument(
+        '--allow-remote',
+        action='store_true',
+        help='let EPUBs load images, fonts and styles from https:// sites '
+        '(blocked by default, so a book cannot phone home while you read it)',
+    )
+    configuration = parser.add_argument_group('settings file')
+    configuration.add_argument(
+        '--config',
+        metavar='FILE',
+        help='read default settings from this file (otherwise the first file that exists in '
+        'DEFAULT_CONFIG_LOCATIONS, a list near the top of this script, is used)',
+    )
+    configuration.add_argument(
+        '--no-config', action='store_true', help='ignore any settings file this time'
+    )
+    configuration.add_argument(
+        '--init-config',
+        action='store_true',
+        help='write a commented settings file (to --config FILE, or the first entry of '
+        'DEFAULT_CONFIG_LOCATIONS) and exit',
+    )
+    configuration.add_argument(
+        '--check-config',
+        action='store_true',
+        help='report whether the settings file is valid, without starting a server',
+    )
+    args = parser.parse_args(argv)
+    if args.host is not None and (args.share or args.only_me):
+        parser.error('--host cannot be combined with --share or --only-me (pick one way to choose)')
+    if args.config and args.no_config:
+        parser.error('--config cannot be combined with --no-config')
+    if args.check_config:
+        sys.exit(check_config(Path(args.config) if args.config else None))
+    if args.init_config:
+        places = config_candidates()
+        if not args.config and not places:
+            sys.exit(
+                'error: DEFAULT_CONFIG_LOCATIONS in this script is empty; name a file with --config'
+            )
+        sys.exit(init_config(Path(args.config) if args.config else places[0]))
+    settings, config_file = {}, None
+    if args.config and not args.no_config:
+        # A file you named yourself is always applied, and a problem with it is an error.
+        config_file = Path(args.config)
+        try:
+            settings = read_config(config_file)
+        except ConfigError as exc:
+            sys.exit(f'error: settings file {config_file} {exc}')
+        print(f'using settings from {config_file}')
+    elif not args.no_config:
+        # A file found automatically is applied only if it is valid AND says to apply itself;
+        # a missing, unreadable or broken one is simply skipped.
+        candidate = find_config_file()
+        if candidate is not None:
+            try:
+                found = read_config(candidate)
+            except ConfigError as exc:
+                serve_warn(f'ignoring settings file {candidate}: it {exc}')
+            else:
+                if found.get('auto_apply_custom_settings'):
+                    settings, config_file = found, candidate
+                    print(f'using settings from {candidate} (auto-applied)')
+    if args.share or args.only_me or args.host is not None:
+        chosen_host = '0.0.0.0' if args.share else args.host or '127.0.0.1'  # the command line wins
+    elif settings.get('access') == 'share':
+        chosen_host = '0.0.0.0'
+    else:
+        chosen_host = settings.get('host') or '127.0.0.1'
+    args.host = chosen_host
+    args.port = args.port if args.port is not None else settings.get('port', 8000)
+    args.no_browser = args.no_browser or not settings.get('open_browser', True)
+    for flag in ('verbose', 'allow_scripts', 'allow_remote'):
+        setattr(args, flag, getattr(args, flag) or settings.get(flag, False))
+    if args.no_pdfjs and args.pdfjs not in (None, 'off'):
+        parser.error('--no-pdfjs cannot be combined with --pdfjs ' + args.pdfjs)
+    args.pdfjs = 'off' if args.no_pdfjs else args.pdfjs or settings.get('pdfjs', 'auto')
+    args.pdfjs_latest_version = (
+        args.pdfjs_latest_version or settings.get('pdfjs_latest_version') or PDFJS_LATEST_VERSION
+    )
+    args.epub = args.epub or settings.get('path')
+    if not args.epub:
+        parser.error(
+            'the following arguments are required: path (or set "path" in a settings file)'
+        )
+    for stream in (sys.stdout, sys.stderr):
+        # A Windows console in a legacy code page would crash on a title with, say, CJK
+        # characters; show a replacement mark instead.
+        try:
+            stream.reconfigure(errors='replace')
+        except (AttributeError, ValueError):
+            pass
+    src_path = Path(args.epub)
+    if not src_path.exists():
+        sys.exit(f'error: {src_path} not found')
+    if detect_mode(src_path) == 'pdf':
+        library = PdfLibrary(src_path)
+        count = len(library.scan())
+        print(f'hosting {count} PDF file{"" if count == 1 else "s"} from {library.root}')
+        PdfHandler.library = library
+        PdfHandler.verbose = args.verbose
+        PdfHandler.pdfjs = args.pdfjs != 'off'
+        PdfHandler.pdfjs_mode = args.pdfjs if PdfHandler.pdfjs else 'auto'
+        PdfHandler.pdfjs_latest = args.pdfjs_latest_version
+        if PdfHandler.pdfjs:
+            newest, old = args.pdfjs_latest_version, PDFJS_LEGACY_VERSION
+            plan = {
+                'auto': f'PDF.js {newest}, with {old} as backup',
+                'latest': f'PDF.js {newest} only',
+                'legacy': f'PDF.js {old} only',
+            }[args.pdfjs]
+            print(
+                f'PDF.js fallback is on ({plan}): browsers with no PDF viewer of their own '
+                '(many smart TVs) load it from cdnjs.cloudflare.com; --pdfjs off turns it off'
+            )
+        run_server(PdfHandler, args.host, args.port, args.no_browser)
+        return
+    try:
+        book = ServedBook(open_book_source(src_path))
+    except zipfile.BadZipFile as exc:
+        other = foreign_format(src_path) if src_path.is_file() else None
+        sys.exit(
+            f'error: {src_path} is not an EPUB'
+            + (
+                f': it looks like {other}. Convert it to EPUB first.'
+                if other
+                else f' - it is not a readable zip file ({exc}). Is the download incomplete?'
+            )
+        )
+    except PermissionError:
+        sys.exit(f'error: no permission to read {src_path}')
+    except (NotImplementedError, UnsupportedContentError) as exc:
+        sys.exit(f'error: this EPUB uses a zip feature that is not supported: {exc}')
+    except ResourceTooLargeError as exc:
+        sys.exit(f'error: a required file in this EPUB is too large to open: {exc}')
+    except OSError as exc:
+        sys.exit(f'error: could not read {src_path}: {exc.strerror or exc}')
+    except Exception as exc:
+        sys.exit(f'error: could not parse EPUB structure: {exc}')
+    print(f'"{book.title}"' + (f' by {", ".join(book.authors)}' if book.authors else ''))
+    print(
+        f'{len(book.spine)} chapters, ' + (f'OPF at {book.opf_path}' if book.opf_path else 'no OPF')
+    )
+    if book.toc:
+        print(f'table of contents: {len(book.toc)} top-level entries')
+    if book.obfuscated_fonts:
+        print(f'{len(book.obfuscated_fonts)} obfuscated font(s) will be de-obfuscated on the fly')
+    if book.has_drm:
+        serve_warn(f'{len(book.drm_paths)} resource(s) are DRM-protected and will not be viewable')
+    ReaderHandler.book = book
+    ReaderHandler.verbose = args.verbose
+    ReaderHandler.chapter_cache = ByteLRU(CHAPTER_CACHE_BYTES)
+    if args.allow_scripts:
+        serve_warn('scripts inside the book are allowed to run - only do this for books you trust')
+    if args.allow_remote:
+        serve_warn('the book may load content from https:// sites - only for books you trust')
+    ReaderHandler.csp = build_csp(args.allow_scripts, args.allow_remote)
+    run_server(ReaderHandler, args.host, args.port, args.no_browser)
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+COMMANDS = {
+    "merge-epubs": (merge_epubs_main, "merge two or more EPUB files into one"),
+    "merge-pdfs": (merge_pdfs_main, "merge two or more PDF files into one (page selection, bookmarks)"),
+    "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
+    "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
+    "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
+}
+
+
+def usage():
+    width = max(map(len, COMMANDS))
+    lines = [f"usage: {PROG} COMMAND [options]", "", "commands:"]
+    lines += [f"  {name:<{width}}  {text}" for name, (_, text) in COMMANDS.items()]
+    lines += ["", f"Run '{PROG} COMMAND --help' for the options of one command."]
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    make_console_safe()
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(usage())
+        return 0
+    name, rest = argv[0], argv[1:]
+    if name not in COMMANDS:
+        close = difflib.get_close_matches(name, COMMANDS, n=1)
+        hint = f" Did you mean '{close[0]}'?" if close else ""
+        print(f"error: unknown command '{name}'.{hint}\n\n{usage()}", file=sys.stderr)
+        return 2
+    return COMMANDS[name][0](rest)
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+        sys.stdout.flush()
+        # Double-clicked / run with no arguments on Windows: keep the window open.
+        if len(sys.argv) == 1 and os.name == "nt" and sys.stdin and sys.stdin.isatty():
+            input("\nPress Enter to close...")
+    except KeyboardInterrupt:
+        code = 130
+    except BrokenPipeError:
+        # Output was piped into something that closed early (e.g. `| head`).
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except Exception:
+            pass
+        code = 141
+    sys.exit(code)

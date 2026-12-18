@@ -1,2 +1,61 @@
-# BookTools
-Five small tools for ebooks and PDFs in one Python script.
+# booktools
+
+Five small tools for ebooks and PDFs, all in one file (`booktools.py`).
+
+| Command | What it does |
+|---|---|
+| `merge-epubs` | Joins several EPUB books into one, with a table of contents that has one entry per book (plus cover, description and details pages when the book has them). |
+| `merge-pdfs` | Joins several PDFs into one, with a bookmark per file. You can take only some pages of a file. |
+| `unlock-pdfs` | Makes unlocked copies of PDFs (removes printing/copying restrictions, or the open password if you give it). Your originals are never changed. |
+| `rename-epubs` | Renames EPUB files to their real title (and author). |
+| `serve` | Opens an EPUB, or a folder of PDFs, as a small website you read in your browser. |
+
+## What you need
+
+Python 3.8 or newer. Each command needs only what it uses:
+
+| Command | Install first |
+|---|---|
+| `merge-epubs`, `rename-epubs`, `serve` | nothing |
+| `merge-pdfs` | `pip install pypdf` |
+| `unlock-pdfs` | `pip install pikepdf` |
+
+(`pip install pillow` is optional: it lets `merge-epubs` turn a WebP cover into PNG.)
+
+## How to use it
+
+Type these in a terminal, in the folder that holds `booktools.py`:
+
+```
+python booktools.py merge-epubs "ebook 1.epub" "ebook 2.epub"
+python booktools.py merge-pdfs "part 1.pdf" "part 2.pdf" -o book.pdf
+python booktools.py unlock-pdfs "locked.pdf" -p yourpassword
+python booktools.py rename-epubs --author
+python booktools.py serve book.epub
+```
+
+### Merging a whole folder
+
+Name a folder instead of single files, or name nothing to use the folder you are in:
+
+```
+python booktools.py merge-pdfs "C:\path\to\folder"
+python booktools.py merge-epubs
+```
+
+- The files are put in order by name, with numbers counted as numbers: `Chapter 1`, `Chapter 2`, `Chapter 10`.
+- `--sort name` gives plain alphabetical order instead (`Chapter 1`, `Chapter 10`, `Chapter 2`).
+- `--reverse` turns the order around, `--dry-run` only shows the order, `-y` skips the "Continue?" question.
+
+Every command explains all its options: `python booktools.py merge-pdfs --help`.
+
+## Good to know
+
+- Your original files are never modified (`rename-epubs` only changes file names).
+- `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
+- Tests: `python -m unittest test_booktools test_serve` (needs `pypdf` and `pikepdf`).
+
+## License
+
+MIT, see `LICENSE`. The `serve` command is the code of
+[epub-server](https://github.com/official-kandoamoa/epub-server).
