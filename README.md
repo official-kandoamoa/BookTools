@@ -78,4 +78,17 @@ Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge-epu
 - It asks once: `Convert it to PNG? [Y/n, or type png / jpg]`. Press Enter for yes, `n` for no, or type `jpg` to get a JPG instead.
 - `-y` always answers yes (no question). `-n` always answers no (the cover stays as it is). Where nobody can answer (no terminal, for example in a script) the answer is no.
 - `--cover-format jpg` picks JPG instead of PNG for `-y` and for the Enter answer. JPG files are smaller but cannot be transparent (it becomes white); `--jpg-quality 1-95` sets the quality (default 90).
-- `-y` also skips the "Continue?" question before a whole folder is merged. `-n` only concerns the cover question.
+- `-y` and `-n` answer the other questions too: see "Answering questions automatically" below.
+
+### Answering questions automatically (`-y` and `-n`)
+Every command accepts `-y` ("yes") and `-n` ("no"). They answer every yes/no question for you, so nothing waits for a key press, and the answer that was given is printed so you can see what happened. You cannot use both at once.
+
+| Question | `-y` | `-n` |
+|---|---|---|
+| "Continue?" before a whole folder is merged | continues | stops, nothing is merged |
+| "Overwrite?" when the output file already exists | overwrites it | stops, the file is left alone |
+| "Convert it to PNG?" for a WebP/AVIF cover | converts | leaves the cover as it is |
+
+- Without `-y` or `-n`, and with no terminal to answer (a script, for example), nothing is asked: a folder is merged, an existing output file is an error (use `--force`), and covers are left alone.
+- `unlock-pdfs` asks only for passwords, which `-y` cannot supply. `-n` there means "never ask for a password" (the same as `--no-prompt`).
+- The other commands ask no questions; they accept `-y` and `-n` anyway so your habits never cause an error.

@@ -197,6 +197,52 @@ def gather_inputs(arguments, extension, sort="natural", reverse=False, skip=None
     return files, expanded
 
 
+def add_answer_options(parser, asks=True):
+    """-y / -n: the answer to every yes/no question the command would ask, so nothing waits for you."""
+    group = parser.add_mutually_exclusive_group()
+    if asks:
+        group.add_argument("-y", "--yes", action="store_true",
+                           help="answer 'yes' to every yes/no question, so none is asked (continue with a whole "
+                                "folder, overwrite an existing output file, convert images ...)")
+        group.add_argument("-n", "--no", action="store_true",
+                           help="answer 'no' to every yes/no question, so none is asked (a 'no' to 'Continue?' or "
+                                "to 'Overwrite?' stops the command before it changes anything)")
+    else:
+        group.add_argument("-y", "--yes", action="store_true",
+                           help="accepted for convenience: this command asks no yes/no questions")
+        group.add_argument("-n", "--no", action="store_true",
+                           help="accepted for convenience: this command asks no yes/no questions")
+
+
+def answer_mode(args):
+    """'yes' (-y), 'no' (-n) or None (ask the person)."""
+    return "yes" if getattr(args, "yes", False) else "no" if getattr(args, "no", False) else None
+
+
+def ask_yes_no(question, default, mode=None):
+    """The answer to a yes/no question: True or False. With -y or -n (`mode`) nobody is asked; the automatic
+    answer is shown so it is clear what happened. None when nobody can answer (no terminal).
+    `default` is what an empty answer (or the end of the input) means."""
+    if mode in ("yes", "no"):
+        print(f"{question} {'yes' if mode == 'yes' else 'no'} (-{mode[0]})", file=sys.stderr)
+        return mode == "yes"
+    if not sys.stdin or not sys.stdin.isatty():
+        return None
+    hint = "[Y/n]" if default else "[y/N]"
+    while True:
+        try:
+            answer = input(f"{question} {hint} ").strip().lower()
+        except EOFError:
+            return default
+        if answer == "":
+            return default
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("Please answer y or n.", file=sys.stderr)
+
+
 def announce_files(files, expanded, args):
     """Show the order the files will be merged in (when they came from a folder, or with --dry-run).
 
@@ -214,13 +260,9 @@ def announce_files(files, expanded, args):
     if args.dry_run:
         print("(preview only - nothing was merged)")
         return 0
-    if expanded and not args.yes and sys.stdin.isatty():
-        try:
-            answer = input("Continue? [Y/n] ")
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() in ("n", "no"):
-            return 1
+    if expanded and ask_yes_no("Continue?", True, answer_mode(args)) is False:
+        print("Stopped: nothing was merged.", file=sys.stderr)
+        return 1
     return None
 
 
@@ -232,9 +274,7 @@ def add_folder_options(parser):
                              "comes before part 2")
     parser.add_argument("--reverse", action="store_true", help="put the files found in a folder in the opposite order")
     parser.add_argument("--dry-run", action="store_true", help="only show the order the files would be merged in")
-    parser.add_argument("-y", "--yes", action="store_true",
-                        help="answer 'yes' to every question: merge the files of a folder without asking and (merge-epubs) "
-                             "convert WebP/AVIF covers without asking")
+    add_answer_options(parser)
 
 
 # Words that cannot end the shared start of some titles: "Saga, Vol." gives "Saga", "Harry Potter and the" gives
@@ -1697,19 +1737,15 @@ def merge_epubs_main(argv=None):
                         help="list all chapters on one level instead of one entry per book "
                              "(and leave out the generated cover and description pages)")
     parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
-    parser.add_argument("-n", "--no", action="store_true",
-                        help="answer 'no' to the question about converting WebP/AVIF covers: they stay as they are")
     parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
                         help="what WebP/AVIF covers are converted to (default: png; jpg is smaller but loses a "
                              "little quality and transparency)")
     parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
                         help="quality when converting to jpg (default: 90)")
     args = parser.parse_args(argv)
-    if args.yes and args.no:
-        parser.error("-y and -n cannot be used together")
     if not 1 <= args.jpg_quality <= 95:
         parser.error("--jpg-quality must be between 1 and 95")
-    convert_images = "yes" if args.yes else "no" if args.no else "ask"
+    convert_images = answer_mode(args) or "ask"
 
     output = args.output if args.output.lower().endswith(".epub") else args.output + ".epub"
     try:
@@ -1727,15 +1763,12 @@ def merge_epubs_main(argv=None):
     if any(same_file(output, f) for f in inputs):
         parser.error("the output file would overwrite one of the input books - choose another name with -o")
     if os.path.exists(output) and not args.force:
-        if sys.stdin.isatty():
-            try:
-                answer = input(f"{output} already exists. Overwrite? [y/N] ")
-            except EOFError:
-                answer = ""
-            if answer.strip().lower() not in ("y", "yes"):
-                return 1
-        else:
+        overwrite = ask_yes_no(f"{output} already exists. Overwrite?", False, answer_mode(args))
+        if overwrite is None:
             parser.error(f"{output} already exists - choose another name with -o or use --force")
+        if not overwrite:
+            print("Stopped: the existing file was left as it is.", file=sys.stderr)
+            return 1
 
     books = []
     try:
@@ -1997,15 +2030,12 @@ def merge_pdfs_main(argv=None):
     if any(same_file(output, split_selection(f)[0]) for f in inputs):
         parser.error("the output file would overwrite one of the input files - choose another name with -o")
     if os.path.exists(output) and not args.force:
-        if sys.stdin.isatty():
-            try:
-                answer = input(f"{output} already exists. Overwrite? [y/N] ")
-            except EOFError:
-                answer = ""
-            if answer.strip().lower() not in ("y", "yes"):
-                return 1
-        else:
+        overwrite = ask_yes_no(f"{output} already exists. Overwrite?", False, answer_mode(args))
+        if overwrite is None:
             parser.error(f"{output} already exists - choose another name with -o or use --force")
+        if not overwrite:
+            print("Stopped: the existing file was left as it is.", file=sys.stderr)
+            return 1
 
     bookmarks = "none" if args.no_bookmarks else "own" if args.keep_bookmarks_only else "files"
     try:
@@ -2404,6 +2434,7 @@ def unlock_build_parser():
         prog=f"{PROG} unlock-pdfs", description=UNLOCK_PDFS_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    add_answer_options(ap, asks=False)
     ap.add_argument("inputs", nargs="*",
                     help="PDF files, folders, and/or wildcards "
                          "(default: every PDF in the current folder)")
@@ -2431,7 +2462,7 @@ def unlock_build_parser():
     ap.add_argument("--no-sidecar", action="store_true",
                     help="Don't look for per-file <name>.<sidecar-ext> password files")
     ap.add_argument("--no-prompt", action="store_true",
-                    help="Never ask for a password interactively")
+                    help="Never ask for a password interactively (-n does the same)")
     ap.add_argument("--suffix", default="_unlocked",
                     help="Suffix added to output names (default: _unlocked)")
     ap.add_argument("--on-exists", choices=["rename", "skip", "overwrite"],
@@ -2495,7 +2526,7 @@ def unlock_pdfs_main(argv=None) -> int:
             return 2
 
     passwords = load_passwords(args)
-    interactive = (not args.no_prompt) and sys.stdin is not None and sys.stdin.isatty()
+    interactive = (not args.no_prompt) and not args.no and sys.stdin is not None and sys.stdin.isatty()
 
     print(f"Found {len(jobs)} PDF(s). Output folder: {out_dir}"
           f"{'  [DRY RUN]' if args.dry_run else ''}\n")
@@ -2682,6 +2713,7 @@ def unique_path(folder, stem, taken):
 def rename_epubs_main(argv=None):
     parser = argparse.ArgumentParser(prog=f"{PROG} rename-epubs", description=RENAME_EPUBS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser, asks=False)
     parser.add_argument("folder", nargs="?", default=".",
                         help="folder with the .epub files (default: the current folder)")
     group = parser.add_mutually_exclusive_group()
@@ -5571,6 +5603,7 @@ def serve_main(argv=None):
         prog=f'{PROG} serve', description=SERVE_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    add_answer_options(parser, asks=False)
     parser.add_argument(
         'epub',
         metavar='path',
@@ -6311,6 +6344,7 @@ def _collect_link_targets(arguments, subfolders):
 def check_links_main(argv=None):
     parser = argparse.ArgumentParser(prog=f"{PROG} check-links", description=CHECK_LINKS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser, asks=False)
     parser.add_argument("paths", nargs="*", metavar="PATH",
                         help="EPUB files, web pages, style sheets or folders (default: the current folder)")
     parser.add_argument("--no-subfolders", action="store_true",
@@ -6715,6 +6749,7 @@ def _compress_targets(arguments):
 def compress_main(argv=None):
     parser = argparse.ArgumentParser(prog=f"{PROG} compress", description=COMPRESS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser, asks=False)
     parser.add_argument("paths", nargs="*", metavar="PATH",
                         help="EPUB or PDF files, or folders (default: the current folder)")
     parser.add_argument("-o", "--output", metavar="FOLDER",
@@ -7513,6 +7548,7 @@ def validate_print_version() -> None:
 def validate_main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog=f"{PROG} validate", description=VALIDATE_HELP,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(ap, asks=False)
     ap.add_argument("paths", nargs="*", help="files or folders to check (default: the current folder)")
     ap.add_argument("-r", "--recursive", action="store_true", help="include sub-folders")
     ap.add_argument("--json", metavar="FILE", help="also write full results to a JSON file")
