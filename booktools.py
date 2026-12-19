@@ -17,7 +17,7 @@ Every command has its own help, with all options and examples:
     python booktools.py merge-epubs --help
 
 Needs Python 3.8+. A command needs only what it uses:
-    merge-epubs    nothing (standard library); Pillow is optional, to convert WebP covers
+    merge-epubs    nothing (standard library); Pillow is optional, to convert WebP/AVIF covers (asks first)
     merge-pdfs     pip install pypdf
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
@@ -233,7 +233,8 @@ def add_folder_options(parser):
     parser.add_argument("--reverse", action="store_true", help="put the files found in a folder in the opposite order")
     parser.add_argument("--dry-run", action="store_true", help="only show the order the files would be merged in")
     parser.add_argument("-y", "--yes", action="store_true",
-                        help="do not ask for confirmation before merging the files of a folder")
+                        help="answer 'yes' to every question: merge the files of a folder without asking and (merge-epubs) "
+                             "convert WebP/AVIF covers without asking")
 
 
 # Words that cannot end the shared start of some titles: "Saga, Vol." gives "Saga", "Harry Potter and the" gives
@@ -310,7 +311,8 @@ MERGE_EPUBS_HELP = r"""
 merge-epubs: merge two or more EPUB files into a single EPUB.
 
 Needs Python 3.8+ and nothing else (standard library only). Pillow (pip install pillow) or the 'dwebp' tool
-is optional: with one of them a cover image stored as WebP is converted to PNG, see the note near the end of this text.
+is optional: with one of them a cover image stored as WebP can be converted to PNG or JPG (after asking you), see the
+note near the end of this text.
 
 Examples
     python booktools.py merge-epubs "ebook 1.epub" "ebook 2.epub"
@@ -360,9 +362,12 @@ confirmation (or with --force). Set SOURCE_DATE_EPOCH for byte-identical rebuild
 What is changed inside a book's files (everything else is copied byte for byte):
   * Cover repair: some books keep WebP data in a file called cover.png (or declare the wrong image type).
     Several readers (MuPDF-based ones, for example) cannot show WebP/AVIF and print "[image]" instead. The
-    script checks the real bytes of each cover: WebP/AVIF is converted to PNG when Pillow is installed (the
-    file gets a .png extension and the book's own references to it are updated), otherwise a warning is
-    printed; a wrong declared image type is corrected.
+    script checks the real bytes of each cover. A wrong declared image type is corrected. A WebP/AVIF cover
+    is only converted after you agree: you are asked once ("Convert them to PNG? [Y/n, or type png / jpg]").
+    -y answers yes (no question), -n answers no (the covers stay as they are), and where nobody can answer
+    (no terminal) the answer is no. --cover-format png|jpg picks the new format (default png; jpg is smaller
+    but flattens transparency to white; --jpg-quality sets its quality). The converted file gets the new
+    extension and the book's own references to it are updated. Needs Pillow (or dwebp for WebP -> PNG).
   * Root-absolute links: a link such as src="/OEBPS/images/a.png" points into the original archive. It is
     rewritten to the file's new location (links inside XHTML, CSS and SVG files only).
 """
@@ -599,6 +604,30 @@ def image_to_png(data):
     out = io.BytesIO()
     img.convert("RGBA" if has_alpha else "RGB").save(out, "PNG", optimize=True)
     return out.getvalue()
+
+
+def image_to_jpeg(data, quality=90):
+    """Convert image bytes to JPEG with Pillow (an optional dependency; raises ImportError without it).
+    Transparent parts become white, because JPEG cannot be transparent."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+        img = img.convert("RGBA")
+        flat = Image.new("RGB", img.size, (255, 255, 255))
+        flat.paste(img, mask=img.getchannel("A"))
+        img = flat
+    out = io.BytesIO()
+    img.convert("RGB").save(out, "JPEG", quality=quality, optimize=True)
+    return out.getvalue()
+
+
+def convert_image(data, kind, target="png", quality=90):
+    """(bytes, media type) of an image converted to 'png' or 'jpg'."""
+    if target == "jpg":
+        return image_to_jpeg(data, quality), "image/jpeg"
+    return convert_to_png(data, kind), "image/png"
 
 
 def convert_to_png(data, kind):
@@ -1196,8 +1225,11 @@ class Merger:
     """Builds the merged book step by step; `run()` goes through all of them."""
 
     def __init__(self, books, title=None, author=None, cover_book=1, flat_toc=False, description=None,
-                 folder_name=None):
+                 folder_name=None, convert_images="ask", cover_format="png", jpg_quality=90):
         self.books = books
+        self.convert_images = convert_images    # "ask" (the default), "yes" or "no": WebP/AVIF covers
+        self.cover_format = cover_format        # what they are converted to: "png" or "jpg"
+        self.jpg_quality = jpg_quality
         self.folder_name = folder_name      # used for the title when the books share no series name
         self.title = title
         self.author = author
@@ -1237,9 +1269,19 @@ class Merger:
                 inner = posixpath.relpath(item.path, root) if root else item.path
                 self.path_map[(b.index, item.path)] = f"{b.prefix}/{inner}"
 
-    # 2) Cover repair: look at the real bytes of every cover image. WebP/AVIF is converted to PNG (needs
-    #    Pillow, or dwebp for WebP) and the file gets a .png name; a wrongly declared type is corrected.
+    # 2) Cover repair: look at the real bytes of every cover image. A wrongly declared type is corrected. WebP/AVIF
+    #    covers are converted to PNG or JPG (needs Pillow, or dwebp for WebP -> PNG) and the file gets the new
+    #    extension - but only after the person agreed (or -y was given); with -n they stay as they are.
     def repair_covers(self):
+        found = []
+        for b in self.books:
+            cid = b.cover_id()
+            if cid:
+                item = b.items[cid]
+                kind = sniff_image(b.data(item))
+                if kind in NEEDS_CONVERSION:
+                    found.append((b, item, kind))
+        target = self.decide_conversion(found) if found else None
         pillow_missing = False
         for b in self.books:
             cid = b.cover_id()
@@ -1252,19 +1294,21 @@ class Merger:
                 continue
             media = IMAGE_TYPES[kind]
             if kind in NEEDS_CONVERSION:
+                if target is None:
+                    continue                    # not allowed: the cover stays as it is
                 try:
-                    data, media = convert_to_png(data, kind), "image/png"
+                    data, media = convert_image(data, kind, target, self.jpg_quality)
                 except ImportError:
                     if not pillow_missing:
                         pillow_missing = True
                         print(f"warning: the cover of book {b.index} is {kind.upper()} data, which some readers "
                               f"(e.g. MuPDF) show as '[image]'. Install Pillow (pip install pillow; on Termux: "
-                              f"pkg install python-pillow) and run again to convert it to PNG automatically.",
-                              file=sys.stderr)
+                              f"pkg install python-pillow) and run again to convert it to {target.upper()} "
+                              f"automatically.", file=sys.stderr)
                     continue
                 except Exception as exc:        # unreadable image, or Pillow built without that codec
-                    print(f"warning: could not convert the {kind.upper()} cover of book {b.index} to PNG ({exc})",
-                          file=sys.stderr)
+                    print(f"warning: could not convert the {kind.upper()} cover of book {b.index} to "
+                          f"{target.upper()} ({exc})", file=sys.stderr)
                     if not pillow_missing:
                         pillow_missing = True
                         print("         Pillow may lack WebP support. Either install a Pillow with it (Termux: "
@@ -1272,9 +1316,9 @@ class Merger:
                               "tool (Termux: pkg install libwebp; Debian/Ubuntu: apt install webp) and run again.",
                               file=sys.stderr)
                     continue
-                renamed = self._rename_to_png(b, item)
+                renamed = self._rename_cover(b, item, ".png" if target == "png" else ".jpg")
                 print(f"note: the cover of book {b.index} ({item.path}) was {kind.upper()} data; converted to "
-                      f"PNG{' and renamed to ' + renamed if renamed else ''}", file=sys.stderr)
+                      f"{target.upper()}{' and renamed to ' + renamed if renamed else ''}", file=sys.stderr)
             elif media != item.media_type:
                 print(f"note: the cover of book {b.index} ({item.path}) is declared as {item.media_type} but is "
                       f"really {media}; corrected", file=sys.stderr)
@@ -1282,13 +1326,49 @@ class Merger:
                 continue
             self.fixed_images[(b.index, item.id)] = (data, media)
 
-    def _rename_to_png(self, b, item):
-        """Give a converted cover a .png extension (readers that go by the extension need it). Returns the new
-        file name, or None when nothing had to change or the name is already taken."""
+    def decide_conversion(self, found):
+        """Which format (png/jpg) the WebP/AVIF covers in `found` are converted to - or None for 'leave them'.
+
+        With convert_images "yes" the answer is the chosen format, with "no" it is None. With "ask" the person is
+        asked once for all covers; where nobody can answer (no terminal) the answer is no."""
+        names = ", ".join(f"book {b.index} ({posixpath.basename(item.path)}, {kind.upper()})"
+                          for b, item, kind in found[:5]) + (f", and {len(found) - 5} more" if len(found) > 5 else "")
+        why = ("Some readers (MuPDF-based ones, for example) cannot show WebP/AVIF and print '[image]' instead.")
+        if self.convert_images == "yes":
+            return self.cover_format
+        if self.convert_images == "no":
+            print(f"note: {len(found)} cover(s) are WebP/AVIF ({names}) and were left as they are (-n).",
+                  file=sys.stderr)
+            return None
+        if not sys.stdin.isatty():
+            print(f"note: {len(found)} cover(s) are WebP/AVIF ({names}) and were left as they are, because "
+                  f"there is nobody to ask. {why} Use -y to convert them to {self.cover_format.upper()} "
+                  f"(or --cover-format jpg), or -n to stop this note.", file=sys.stderr)
+            return None
+        print(f"{len(found)} cover image(s) are WebP/AVIF: {names}.\n{why}", file=sys.stderr)
+        for _ in range(3):
+            try:
+                answer = input(f"Convert {'it' if len(found) == 1 else 'them'} to {self.cover_format.upper()}? "
+                               f"[Y/n, or type png / jpg] ").strip().lower()
+            except EOFError:
+                answer = "n"
+            if answer in ("", "y", "yes"):
+                return self.cover_format
+            if answer in ("png", "jpg", "jpeg"):
+                return "png" if answer == "png" else "jpg"
+            if answer in ("n", "no"):
+                print("Left as they are.", file=sys.stderr)
+                return None
+            print("Please answer y, n, png or jpg.", file=sys.stderr)
+        return None
+
+    def _rename_cover(self, b, item, new_ext):
+        """Give a converted cover the extension of its new format (readers that go by the extension need it).
+        Returns the new file name, or None when nothing had to change or the name is already taken."""
         old = self.path_map[(b.index, item.path)]
         stem, ext = posixpath.splitext(old)
-        new = stem + ".png"
-        if ext.lower() == ".png" or new in set(self.path_map.values()):
+        new = stem + new_ext
+        if ext.lower() in (new_ext, ".jpeg" if new_ext == ".jpg" else new_ext) or new in set(self.path_map.values()):
             return None
         self.path_map[(b.index, item.path)] = new
         self.renames.setdefault(b.index, []).append((posixpath.basename(old), posixpath.basename(new)))
@@ -1582,8 +1662,9 @@ class Merger:
 
 
 def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=False, description=None,
-                folder_name=None):
-    Merger(books, title, author, cover_book, flat_toc, description, folder_name).run(output)
+                folder_name=None, convert_images="ask", cover_format="png", jpg_quality=90):
+    Merger(books, title, author, cover_book, flat_toc, description, folder_name,
+           convert_images, cover_format, jpg_quality).run(output)
 
 
 # --------------------------------------------------------------------------- command line
@@ -1616,7 +1697,19 @@ def merge_epubs_main(argv=None):
                         help="list all chapters on one level instead of one entry per book "
                              "(and leave out the generated cover and description pages)")
     parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
+    parser.add_argument("-n", "--no", action="store_true",
+                        help="answer 'no' to the question about converting WebP/AVIF covers: they stay as they are")
+    parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
+                        help="what WebP/AVIF covers are converted to (default: png; jpg is smaller but loses a "
+                             "little quality and transparency)")
+    parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
+                        help="quality when converting to jpg (default: 90)")
     args = parser.parse_args(argv)
+    if args.yes and args.no:
+        parser.error("-y and -n cannot be used together")
+    if not 1 <= args.jpg_quality <= 95:
+        parser.error("--jpg-quality must be between 1 and 95")
+    convert_images = "yes" if args.yes else "no" if args.no else "ask"
 
     output = args.output if args.output.lower().endswith(".epub") else args.output + ".epub"
     try:
@@ -1655,7 +1748,7 @@ def merge_epubs_main(argv=None):
             for warning in b.warnings:
                 print(f"     warning: {warning}", file=sys.stderr, flush=True)
         merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description,
-                    folder_name_of(inputs, expanded))
+                    folder_name_of(inputs, expanded), convert_images, args.cover_format, args.jpg_quality)
     except (EpubError, zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

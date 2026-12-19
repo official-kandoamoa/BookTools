@@ -5,6 +5,7 @@ import io
 import os
 import tempfile
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -234,16 +235,19 @@ class MergeTest(unittest.TestCase):
         text, _ = self.opf(out)
         self.assertIn('media-type="image/png"', text)
 
-    def test_webp_cover_becomes_png_with_png_name_and_updated_references(self):
+    def webp_specs(self):
         try:
             from PIL import Image
             buf = io.BytesIO()
             Image.new("RGB", (4, 4), "red").save(buf, "WEBP")
         except Exception:
             self.skipTest("Pillow with WebP support is not available")
-        out = self.merge([dict(title="A", cover="generated", cover_name="cover.webp", cover_media="image/webp",
-                               cover_bytes=buf.getvalue(), chapter_body='<img src="../images/cover.webp"/>'),
-                          dict(title="B")])
+        return [dict(title="A", cover="generated", cover_name="cover.webp", cover_media="image/webp",
+                     cover_bytes=buf.getvalue(), chapter_body='<img src="../images/cover.webp"/>'),
+                dict(title="B")]
+
+    def test_webp_cover_becomes_png_with_png_name_and_updated_references(self):
+        out = self.merge(self.webp_specs(), convert_images="yes")
         with zipfile.ZipFile(out) as zf:
             names = zf.namelist()
             self.assertIn("OEBPS/book1/images/cover.png", names)
@@ -251,6 +255,69 @@ class MergeTest(unittest.TestCase):
             self.assertEqual(zf.read("OEBPS/book1/images/cover.png")[:4], b"\x89PNG")
             self.assertIn("../images/cover.png", zf.read("OEBPS/book1/text/ch1.xhtml").decode("utf-8"))
             self.assertIn("images/cover.png", zf.read("OEBPS/book1/__merge_cover.xhtml").decode("utf-8"))
+
+    def test_webp_cover_can_become_jpg(self):
+        out = self.merge(self.webp_specs(), convert_images="yes", cover_format="jpg")
+        with zipfile.ZipFile(out) as zf:
+            names = zf.namelist()
+            self.assertIn("OEBPS/book1/images/cover.jpg", names)
+            self.assertNotIn("OEBPS/book1/images/cover.webp", names)
+            self.assertEqual(zf.read("OEBPS/book1/images/cover.jpg")[:3], b"\xff\xd8\xff")
+            self.assertIn("../images/cover.jpg", zf.read("OEBPS/book1/text/ch1.xhtml").decode("utf-8"))
+        text, _ = self.opf(out)
+        self.assertIn('media-type="image/jpeg"', text)
+
+    def test_webp_cover_is_left_alone_when_the_answer_is_no_or_nobody_can_answer(self):
+        for mode in ("no", "ask"):                      # "ask" without a terminal counts as no
+            out = self.merge(self.webp_specs(), convert_images=mode)
+            with zipfile.ZipFile(out) as zf:
+                names = zf.namelist()
+                self.assertIn("OEBPS/book1/images/cover.webp", names, mode)
+                self.assertNotIn("OEBPS/book1/images/cover.png", names, mode)
+                self.assertEqual(zf.read("OEBPS/book1/images/cover.webp")[:4], b"RIFF", mode)
+
+    def test_webp_question_is_asked_once_and_the_answer_decides(self):
+        answers = {"": "png", "y": "png", "n": None, "jpg": "jpg", "PNG": "png"}
+        for typed, expected in answers.items():
+            asked = []
+            def fake_input(prompt, typed=typed):
+                asked.append(prompt)
+                return typed
+            class Tty(io.StringIO):
+                def isatty(self):
+                    return True
+            with unittest.mock.patch("builtins.input", fake_input), unittest.mock.patch("sys.stdin", Tty()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                out = self.merge(self.webp_specs())
+            self.assertEqual(len(asked), 1, typed)
+            with zipfile.ZipFile(out) as zf:
+                names = zf.namelist()
+            ext = {"png": "cover.png", "jpg": "cover.jpg", None: "cover.webp"}[expected]
+            self.assertIn("OEBPS/book1/images/" + ext, names, typed)
+
+    def test_command_line_y_n_and_format_options(self):
+        specs = self.webp_specs()
+        paths = []
+        for n, spec in enumerate(specs, 1):
+            p = self.path(f"c{n}.epub")
+            make_epub(p, **spec)
+            paths.append(p)
+        def cli(*extra):
+            out = self.path("cli.epub")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = me.merge_epubs_main([*paths, "-o", out, "--force", *extra])
+            with zipfile.ZipFile(out) as zf:
+                return code, zf.namelist()
+        code, names = cli("-y")
+        self.assertIn("OEBPS/book1/images/cover.png", names)
+        code, names = cli("-y", "--cover-format", "jpg")
+        self.assertIn("OEBPS/book1/images/cover.jpg", names)
+        code, names = cli("-n")
+        self.assertIn("OEBPS/book1/images/cover.webp", names)
+        with self.assertRaises(SystemExit):
+            cli("-y", "-n")
+        with self.assertRaises(SystemExit):
+            cli("--jpg-quality", "0")
 
     # -- details page ----------------------------------------------------------------------------
     def test_details_page_lists_metadata_after_cover_and_description(self):

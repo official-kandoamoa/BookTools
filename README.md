@@ -25,7 +25,7 @@ Python 3.8 or newer. Each command needs only what it uses:
 | `merge-pdfs` | `pip install pypdf` |
 | `unlock-pdfs` | `pip install pikepdf` |
 
-(`pip install pillow` is optional: it lets `merge-epubs` turn a WebP cover into PNG.)
+(`pip install pillow` is optional: it lets `merge-epubs` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
 
 ## How to use it
 
@@ -71,3 +71,11 @@ Every command explains all its options: `python booktools.py merge-pdfs --help`.
 
 MIT, see `LICENSE`. The `serve` command is the code of
 [epub-server](https://github.com/official-kandoamoa/epub-server).
+
+### WebP and AVIF covers
+Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge-epubs` can convert such a cover, but only with your say-so:
+
+- It asks once: `Convert it to PNG? [Y/n, or type png / jpg]`. Press Enter for yes, `n` for no, or type `jpg` to get a JPG instead.
+- `-y` always answers yes (no question). `-n` always answers no (the cover stays as it is). Where nobody can answer (no terminal, for example in a script) the answer is no.
+- `--cover-format jpg` picks JPG instead of PNG for `-y` and for the Enter answer. JPG files are smaller but cannot be transparent (it becomes white); `--jpg-quality 1-95` sets the quality (default 90).
+- `-y` also skips the "Continue?" question before a whole folder is merged. `-n` only concerns the cover question.
