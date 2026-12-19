@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-booktools.py - seven small tools for ebooks and PDFs in one file.
+booktools.py - eight small tools for ebooks and PDFs in one file.
 
     python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
     python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
@@ -8,6 +8,7 @@ booktools.py - seven small tools for ebooks and PDFs in one file.
     python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
+    python booktools.py validate     [book.epub | file.pdf | folder] [-r] [--json report.json]
     python booktools.py compress     [book.epub | file.pdf | folder] [--level safe|balanced|strong]
     python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
     python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
@@ -20,6 +21,7 @@ Needs Python 3.8+. A command needs only what it uses:
     merge-pdfs     pip install pypdf
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
+    validate       nothing for a basic EPUB check; pip install epubcheck (+ Java) for the full one; pikepdf / pypdf for PDF
     compress       nothing for EPUB without pictures; pip install pillow (pictures), pikepdf (PDF)
     serve          nothing (standard library)
 
@@ -48,6 +50,8 @@ import glob
 import hashlib
 import html
 import io
+import json
+import logging
 import html.entities as html_entities
 import html.parser
 import mimetypes
@@ -73,7 +77,7 @@ from dataclasses import dataclass, field
 from html import unescape as html_unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
@@ -6723,6 +6727,821 @@ def compress_main(argv=None):
 
 
 # ---------------------------------------------------------------------------
+# validate
+# ---------------------------------------------------------------------------
+
+VALIDATE_HELP = r"""
+Check EPUB and PDF files for problems (broken structure, damaged pages, bad packaging).
+
+Usage:
+    python booktools.py validate book.epub
+    python booktools.py validate book.pdf other.epub
+    python booktools.py validate                    (every .epub/.pdf in the current folder)
+    python booktools.py validate "C:\my books"          (every .epub/.pdf in the folder)
+    python booktools.py validate "C:\my books" -r        (also sub-folders)
+
+Useful options:
+    --json report.json    also save the full results to a JSON file
+    --strict              treat warnings (and unchecked files) as failures
+    --quick               PDF: skip the slow page-by-page checks
+    --quiet               only print files that did not pass
+    --verbose             also show EPUBCheck "usage" notes and error details
+    -p, --password SECRET password for encrypted PDFs
+    --timeout 300         seconds allowed per EPUB check
+    --epubcheck-jar FILE  use a newer EPUBCheck .jar instead of the bundled one
+    --version             show which tools were found (Java, EPUBCheck, pikepdf, pypdf), then exit
+
+Install once:
+    pip install epubcheck pikepdf pypdf
+    (EPUBCheck also needs Java 8 or newer on your PATH.)
+
+How it checks
+    EPUB  EPUBCheck, the official validator. If Java or EPUBCheck cannot run, a
+          simpler built-in check runs instead and the result is labelled
+          "basic checks only" so you know it is less thorough.
+    PDF   pikepdf (qpdf engine): strict structure check, cross-reference table,
+          content streams of every page.  pypdf: reads every page and collects
+          its warnings.  Plus header / end-of-file checks.
+
+Result per file
+    PASS       nothing wrong found
+    FAIL       at least one error
+    UNCHECKED  could not be examined (e.g. password-protected PDF, no library)
+
+Exit code: 0 = no failures, 1 = at least one failure, 2 = no usable files given.
+Nothing is changed in your files. Without Java/EPUBCheck, EPUBs get the built-in basic check
+(needs nothing); PDFs need pikepdf and/or pypdf.
+"""
+
+VALIDATE_PASS, VALIDATE_FAIL, VALIDATE_UNCHECKED = "PASS", "FAIL", "UNCHECKED"
+VALIDATE_MAX_LOCATIONS = 3
+VALIDATE_MAX_LINES = 25
+VALIDATE_TAIL_READ = 4096
+VALIDATE_HEAD_READ = 1100
+
+
+class ValidateReport:
+    def __init__(self, path: Path | str, kind: str) -> None:
+        self.path = Path(path)
+        self.kind = kind  # "epub" or "pdf"
+        self.errors: List[str] = []
+        self.warnings: List[str] = []
+        self.notes: List[str] = []  # always shown
+        self.details: List[str] = []  # only with --verbose (also in JSON)
+        self.unchecked: Optional[str] = None  # reason if the file could not be examined
+        self.basic_only: bool = False  # EPUB: EPUBCheck could not run
+
+    def status(self, strict: bool = False) -> str:
+        if self.errors or (strict and self.warnings):
+            return VALIDATE_FAIL
+        if self.unchecked:
+            return VALIDATE_FAIL if strict else VALIDATE_UNCHECKED
+        return VALIDATE_PASS
+
+    def as_dict(self, strict: bool = False) -> Dict[str, Any]:
+        return {
+            "file": str(self.path),
+            "type": self.kind,
+            "status": self.status(strict),
+            "basic_checks_only": self.basic_only,
+            "unchecked_reason": self.unchecked,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "notes": self.notes,
+            "details": self.details,
+        }
+
+
+def validate_short(text: Any, limit: int = 300) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def validate_sniff(path: Path | str) -> str:
+    """Look at the first bytes to see what the file really is."""
+    with open(path, "rb") as f:
+        head = f.read(VALIDATE_HEAD_READ)
+    if b"%PDF-" in head[:1024]:
+        return "pdf"
+    if head[:2] == b"PK":
+        return "zip"
+    return "unknown"
+
+
+# --------------------------------------------------------------------------
+# EPUB: EPUBCheck
+# --------------------------------------------------------------------------
+
+def validate_find_java() -> Optional[str]:
+    candidates: List[str] = []
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        candidates.append(os.path.join(java_home, "bin", "java"))
+    found = shutil.which("java")
+    if found:
+        candidates.append(found)
+    for c in candidates:
+        if os.path.isfile(c) or os.path.isfile(c + ".exe"):
+            return c
+    return None
+
+
+def validate_find_epubcheck_jar(override: Optional[str] = None) -> Optional[str]:
+    if override:
+        return override if os.path.isfile(override) else None
+    try:
+        from epubcheck import const  # type: ignore[import-untyped]
+        if os.path.isfile(const.EPUBCHECK):
+            return const.EPUBCHECK
+    except Exception:
+        pass
+    return None
+
+
+def _validate_location_text(loc: Dict[str, Any]) -> str:
+    path = loc.get("path") or ""
+    line, col = loc.get("line", -1), loc.get("column", -1)
+    text = path
+    if isinstance(line, int) and line > 0:
+        text += f":{line}"
+        if isinstance(col, int) and col > 0:
+            text += f":{col}"
+    return text
+
+
+def validate_run_epubcheck(path: Path, rep: ValidateReport, ctx: Dict[str, Any]) -> bool:
+    """Run EPUBCheck. Returns True if it produced a trustworthy result."""
+    java = ctx["java"]
+    jar = ctx["jar"]
+    if not java:
+        rep.notes.append(
+            "EPUBCheck needs Java (version 8 or newer), which was not found on PATH or JAVA_HOME."
+        )
+        return False
+    if not jar:
+        rep.notes.append(
+            "EPUBCheck was not found: run 'pip install epubcheck' (or pass --epubcheck-jar)."
+        )
+        return False
+
+    cmd = [
+        java,
+        "-Duser.language=en",
+        "-jar",
+        jar,
+        str(path.resolve()),
+        "-q",
+        "--profile",
+        ctx["profile"],
+        "--json",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=ctx["timeout"])
+    except subprocess.TimeoutExpired:
+        rep.notes.append(
+            f"EPUBCheck did not finish within {ctx['timeout']} s (use --timeout to allow more)."
+        )
+        return False
+    except OSError as exc:
+        rep.notes.append(f"EPUBCheck could not be started: {exc}")
+        return False
+
+    out = proc.stdout.decode("utf-8", "replace")
+    err_lines = [
+        l
+        for l in proc.stderr.decode("utf-8", "replace").splitlines()
+        if l.strip() and not l.startswith("Picked up")
+    ]
+    start = out.find("{")
+    data: Optional[Dict[str, Any]] = None
+    if start >= 0:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(out[start:])
+        except ValueError:
+            data = None
+    if data is None or proc.returncode not in (0, 1):
+        reason_parts: List[str] = []
+        if err_lines:
+            reason_parts.append(validate_short(" | ".join(err_lines[:3])))
+        reason_parts.append(f"exit code {proc.returncode}")
+        if not data:
+            reason_parts.append("no readable JSON result")
+        rep.notes.append(f"EPUBCheck failed to run properly: {'; '.join(reason_parts)}")
+        if err_lines and len(err_lines) > 3:
+            rep.details.append(f"EPUBCheck stderr: {validate_short(' | '.join(err_lines[3:8]), 400)}")
+        return False
+
+    # Group identical messages so a book with 500 of the same problem stays readable.
+    groups: OrderedDict[Tuple[str, str, str], Dict[str, Any]] = OrderedDict()
+    for m in data.get("messages") or []:
+        sev = (m.get("severity") or "").upper()
+        key = (sev, m.get("ID") or "", m.get("message") or "")
+        g = groups.setdefault(key, {"count": 0, "locs": []})
+        g["count"] += 1
+        g["locs"].extend(_validate_location_text(l) for l in (m.get("locations") or []))
+
+    for (sev, mid, text), g in groups.items():
+        locs = [l for l in dict.fromkeys(g["locs"]) if l]
+        shown = "; ".join(locs[:VALIDATE_MAX_LOCATIONS])
+        if len(locs) > VALIDATE_MAX_LOCATIONS:
+            shown += f"; +{len(locs) - VALIDATE_MAX_LOCATIONS} more"
+        line = f"[{mid}] {validate_short(text)}"
+        if g["count"] > 1:
+            line += f" (x{g['count']})"
+        if shown:
+            line += f"  @ {shown}"
+        if sev in ("FATAL", "ERROR"):
+            rep.errors.append(line)
+        elif sev == "WARNING":
+            rep.warnings.append(line)
+        else:
+            # USAGE, INFO, etc. — only shown with --verbose
+            rep.details.append(f"{sev.lower() or 'info'} {line}")
+
+    counts = data.get("checker") or {}
+    if not rep.errors and (
+        (counts.get("nFatal") or 0) + (counts.get("nError") or 0) > 0 or proc.returncode == 1
+    ):
+        rep.errors.append("EPUBCheck reported errors but gave no details.")
+
+    pub = data.get("publication") or {}
+    bits: List[str] = []
+    if pub.get("ePubVersion"):
+        bits.append(f"EPUB {pub['ePubVersion']}")
+    if pub.get("title"):
+        bits.append(f"title: {validate_short(pub['title'], 80)}")
+    if counts.get("checkerVersion"):
+        bits.append(f"EPUBCheck {counts['checkerVersion']}")
+    if bits:
+        rep.notes.append(", ".join(bits))
+    return True
+
+
+# --------------------------------------------------------------------------
+# EPUB: built-in fallback checks (used only when EPUBCheck cannot run)
+# --------------------------------------------------------------------------
+
+def validate_basic_epub_checks(path: Path, rep: ValidateReport) -> None:
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        rep.errors.append(f"Not a readable ZIP archive: {validate_short(exc)}")
+        return
+
+    with zf:
+        try:
+            bad = zf.testzip()
+        except Exception as exc:
+            bad = f"(archive unreadable: {validate_short(exc)})"
+        if bad:
+            rep.errors.append(f"Corrupt data inside the archive: {bad}")
+
+        names = zf.namelist()
+        if len(set(names)) != len(names):
+            rep.errors.append("The archive contains duplicate file names.")
+        for n in names:
+            # Reject absolute paths, parent traversal, and Windows-style separators.
+            if n.startswith("/") or n.startswith("\\") or ".." in n.split("/") or "\\" in n:
+                rep.errors.append(f"Unsafe file name in archive: {n}")
+
+        if "mimetype" not in names:
+            rep.errors.append("Missing 'mimetype' file.")
+        else:
+            if names[0] != "mimetype":
+                rep.errors.append("'mimetype' must be the first file in the archive.")
+            if zf.getinfo("mimetype").compress_type != zipfile.ZIP_STORED:
+                rep.errors.append("'mimetype' must be stored without compression.")
+            if zf.read("mimetype") != b"application/epub+zip":
+                rep.errors.append("'mimetype' must contain exactly 'application/epub+zip'.")
+
+        def parse(name: str) -> Any:
+            try:
+                return parse_untrusted_xml(zf.read(name))     # refuses entity tricks: the book is untrusted
+            except ET.ParseError as exc:
+                rep.errors.append(f"{name} is not well-formed XML: {validate_short(exc, 150)}")
+            except Exception as exc:
+                rep.errors.append(f"{name} could not be read: {validate_short(exc, 150)}")
+            return None
+
+        if "META-INF/container.xml" not in names:
+            rep.errors.append("Missing META-INF/container.xml.")
+            return
+        container = parse("META-INF/container.xml")
+        if container is None:
+            return
+        rootfile = container.find(
+            ".//{urn:oasis:names:tc:opendocument:xmlns:container}rootfile"
+        )
+        opf_path = rootfile.get("full-path") if rootfile is not None else None
+        if not opf_path:
+            rep.errors.append("container.xml does not point to a package (OPF) file.")
+            return
+        if opf_path not in names:
+            rep.errors.append(f"Package file named in container.xml is missing: {opf_path}")
+            return
+        opf = parse(opf_path)
+        if opf is None:
+            return
+
+        ns = {
+            "o": "http://www.idpf.org/2007/opf",
+            "dc": "http://purl.org/dc/elements/1.1/",
+        }
+        base = posixpath.dirname(opf_path)
+        version = opf.get("version") or ""
+
+        for tag in ("title", "language", "identifier"):
+            el = opf.find(f".//dc:{tag}", ns)
+            if el is None or not (el.text or "").strip():
+                rep.errors.append(f"Metadata is missing a value for dc:{tag}.")
+        if version.startswith("3") and opf.find(
+            ".//o:meta[@property='dcterms:modified']", ns
+        ) is None:
+            rep.errors.append("EPUB 3 metadata is missing dcterms:modified.")
+
+        manifest: Dict[str, Tuple[Optional[str], str, Any]] = {}
+        seen_ids: Set[str] = set()
+        for item in opf.findall(".//o:manifest/o:item", ns):
+            item_id, href = item.get("id"), item.get("href")
+            if not item_id or not href:
+                rep.errors.append("A manifest item has no id or href.")
+                continue
+            if item_id in seen_ids:
+                rep.errors.append(f"Duplicate manifest id: {item_id}")
+            seen_ids.add(item_id)
+            if href.startswith(("http://", "https://")):
+                manifest[item_id] = (None, item.get("media-type", ""), item)
+                continue
+            full = posixpath.normpath(posixpath.join(base, unquote(href.split("#")[0])))
+            manifest[item_id] = (full, item.get("media-type", ""), item)
+            if full not in names:
+                rep.errors.append(f"Manifest file not found in archive: {full}")
+
+        spine = opf.findall(".//o:spine/o:itemref", ns)
+        if not spine:
+            rep.errors.append("The spine is empty (the book has no reading order).")
+        for ref in spine:
+            if ref.get("idref") not in manifest:
+                rep.errors.append(f"Spine refers to an unknown item id: {ref.get('idref')}")
+
+        has_nav = any(
+            "nav" in (m[2].get("properties") or "").split() for m in manifest.values()
+        )
+        has_ncx = any(m[1] == "application/x-dtbncx+xml" for m in manifest.values())
+        if version.startswith("3") and not has_nav:
+            rep.errors.append(
+                'EPUB 3 needs a navigation document (manifest item with properties="nav").'
+            )
+        elif not version.startswith("3") and not has_ncx:
+            rep.errors.append("EPUB 2 needs an NCX table of contents.")
+
+        for full, media, _ in manifest.values():
+            if full in names and media in (
+                "application/xhtml+xml",
+                "application/x-dtbncx+xml",
+                "image/svg+xml",
+            ):
+                parse(full)
+
+        listed = {m[0] for m in manifest.values() if m[0]}
+        for n in names:
+            if (
+                n in (opf_path, "mimetype")
+                or n.endswith("/")
+                or n.startswith("META-INF/")
+                or n in listed
+            ):
+                continue
+            rep.warnings.append(f"File is in the archive but not listed in the manifest: {n}")
+
+
+def validate_epub_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
+    rep = ValidateReport(path, "epub")
+    kind = validate_sniff(path)
+    if kind == "pdf":
+        rep.errors.append("The extension says EPUB but the content is a PDF.")
+        return rep
+    if validate_run_epubcheck(path, rep, ctx):
+        return rep
+    rep.basic_only = True
+    rep.notes.append(
+        "Basic built-in checks were used instead; they are less thorough than EPUBCheck."
+    )
+    validate_basic_epub_checks(path, rep)
+    return rep
+
+
+# --------------------------------------------------------------------------
+# PDF
+# --------------------------------------------------------------------------
+
+def _validate_page_list(numbers: Sequence[int], limit: int = 15) -> str:
+    numbers = sorted(numbers)
+    text = ", ".join(map(str, numbers[:limit]))
+    return text + (f", … (+{len(numbers) - limit} more)" if len(numbers) > limit else "")
+
+
+def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
+    rep = ValidateReport(path, "pdf")
+    password: str = ctx["password"]
+
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(1024)
+            f.seek(max(0, size - VALIDATE_TAIL_READ))
+            tail = f.read()
+    except OSError as exc:
+        rep.errors.append(f"Cannot read file: {exc}")
+        return rep
+    if size == 0:
+        rep.errors.append("File is empty.")
+        return rep
+    kind = validate_sniff(path)
+    if kind == "zip":
+        rep.errors.append(
+            "The extension says PDF but the content is a ZIP-type file (EPUB or similar)."
+        )
+        return rep
+    if b"%PDF-" not in head:
+        rep.errors.append("Missing '%PDF-' header: this is not a PDF.")
+        return rep
+    if b"%%EOF" not in tail:
+        rep.errors.append("Missing '%%EOF' end marker: the file is probably truncated.")
+
+    try:
+        import pikepdf
+    except ImportError:
+        pikepdf = None  # type: ignore[assignment]
+    try:
+        import pypdf
+    except ImportError:
+        pypdf = None  # type: ignore[assignment]
+
+    if not pikepdf and not pypdf:
+        rep.unchecked = (
+            "Neither pikepdf nor pypdf is installed ('pip install pikepdf pypdf')."
+        )
+        return rep
+    if not pikepdf:
+        rep.notes.append(
+            "pikepdf is not installed, so the strict structure check was skipped."
+        )
+    if not pypdf:
+        rep.notes.append(
+            "pypdf is not installed, so the page-reading check was skipped."
+        )
+
+    page_count: Optional[int] = None
+
+    # ---- pikepdf / qpdf: strict structure ----
+    if pikepdf:
+        pdf = None
+        try:
+            try:
+                pdf = pikepdf.open(path, password=password, attempt_recovery=False)
+            except pikepdf.PasswordError:
+                rep.unchecked = (
+                    "The PDF is password-protected; run again with --password."
+                )
+                return rep
+            except pikepdf.PdfError as exc:
+                rep.errors.append(
+                    f"Damaged structure (cross-reference table or objects): {validate_short(exc, 200)}"
+                )
+                try:
+                    pdf = pikepdf.open(path, password=password, attempt_recovery=True)
+                    rep.notes.append(
+                        "The file opens only after automatic repair; many viewers do this silently."
+                    )
+                except pikepdf.PasswordError:
+                    rep.unchecked = (
+                        "The PDF is password-protected; run again with --password."
+                    )
+                    return rep
+                except pikepdf.PdfError as exc2:
+                    rep.errors.append(f"Cannot be repaired: {validate_short(exc2, 200)}")
+                    pdf = None
+            except Exception as exc:
+                rep.errors.append(f"Could not be opened: {validate_short(exc, 200)}")
+
+            if pdf is not None:
+                page_count = len(pdf.pages)
+                rep.notes.append(
+                    f"PDF {pdf.pdf_version}, {page_count} page(s)"
+                    + (", encrypted" if pdf.is_encrypted else "")
+                )
+                if page_count == 0:
+                    rep.errors.append("The PDF has no pages.")
+
+                problems: List[Any] = []
+                try:
+                    if hasattr(pdf, "check"):
+                        problems = list(pdf.check())
+                    else:
+                        problems = list(pdf.check_pdf_syntax())
+                        if getattr(pdf, "is_linearized", False):
+                            problems += list(pdf.check_linearization())
+                except Exception as exc:
+                    rep.errors.append(
+                        f"Structure check could not complete: {validate_short(exc, 200)}"
+                    )
+                for line in dict.fromkeys(validate_short(p, 300) for p in problems if str(p).strip()):
+                    (
+                        rep.warnings if line.upper().startswith("WARNING") else rep.errors
+                    ).append(f"[qpdf] {line}")
+
+                if not ctx["quick"]:
+                    bad_pages: List[int] = []
+                    for i, page in enumerate(pdf.pages, start=1):
+                        try:
+                            pikepdf.parse_content_stream(page)
+                        except Exception:
+                            bad_pages.append(i)
+                    if bad_pages:
+                        rep.errors.append(
+                            f"Page content is damaged on {len(bad_pages)} page(s): "
+                            f"{_validate_page_list(bad_pages)}"
+                        )
+        finally:
+            if pdf is not None:
+                pdf.close()
+
+    # ---- pypdf: read every page ----
+    if pypdf:
+        log_stream = io.StringIO()
+        handler = logging.StreamHandler(log_stream)
+        plog = logging.getLogger("pypdf")
+        old_propagate = plog.propagate
+        plog.addHandler(handler)
+        plog.propagate = False
+        try:
+            reader = pypdf.PdfReader(str(path), strict=False)
+            if reader.is_encrypted:
+                if not reader.decrypt(password or ""):
+                    # Prefer an existing unchecked reason; only set if nothing else failed hard.
+                    if rep.unchecked is None and not rep.errors:
+                        rep.unchecked = (
+                            "The PDF is password-protected; run again with --password."
+                        )
+                    return rep
+            total = len(reader.pages)
+            if page_count is not None and page_count != total:
+                rep.warnings.append(
+                    f"Page count differs between readers (qpdf: {page_count}, pypdf: {total})."
+                )
+            if not ctx["quick"]:
+                unreadable: List[int] = []
+                no_text = 0
+                for i, page in enumerate(reader.pages, start=1):
+                    try:
+                        if not (page.extract_text() or "").strip():
+                            no_text += 1
+                    except Exception:
+                        unreadable.append(i)
+                if unreadable:
+                    rep.errors.append(
+                        f"{len(unreadable)} page(s) could not be read: {_validate_page_list(unreadable)}"
+                    )
+                if total and no_text == total:
+                    rep.warnings.append(
+                        "No extractable text on any page (scanned images, or missing text layer)."
+                    )
+                elif no_text:
+                    rep.notes.append(
+                        f"{no_text} of {total} page(s) have no extractable text (probably images)."
+                    )
+        except Exception as exc:
+            name = type(exc).__name__
+            if name == "DependencyError":
+                rep.notes.append(
+                    "pypdf needs the 'cryptography' package for this encryption "
+                    "('pip install cryptography')."
+                )
+            elif not rep.errors:
+                rep.errors.append(f"[pypdf] Cannot read PDF: {validate_short(exc, 200)}")
+            else:
+                rep.details.append(f"pypdf also failed: {validate_short(exc, 200)}")
+        finally:
+            plog.removeHandler(handler)
+            plog.propagate = old_propagate
+        lines = list(
+            dict.fromkeys(l.strip() for l in log_stream.getvalue().splitlines() if l.strip())
+        )
+        for l in lines[:10]:
+            rep.warnings.append(f"[pypdf] {validate_short(l, 250)}")
+        if len(lines) > 10:
+            rep.warnings.append(f"[pypdf] … and {len(lines) - 10} more warnings")
+
+    return rep
+
+
+def validate_collect(paths: Sequence[str], recursive: bool) -> List[Path]:
+    files: List[Path] = []
+    seen: Set[Path] = set()
+
+    def add(p: Path) -> None:
+        try:
+            key = p.resolve()
+        except OSError:
+            key = p
+        if key not in seen:
+            seen.add(key)
+            files.append(p)
+
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            it = p.rglob("*") if recursive else p.glob("*")
+            try:
+                found = sorted(
+                    f
+                    for f in it
+                    if f.is_file()
+                    and not f.name.startswith(".")
+                    and f.suffix.lower() in (".epub", ".pdf")
+                )
+            except OSError as exc:
+                print(f"Could not read folder {p}: {exc}", file=sys.stderr)
+                continue
+            for f in found:
+                add(f)
+        elif p.is_file():
+            add(p)
+        else:
+            print(f"Not found: {p}", file=sys.stderr)
+    return files
+
+
+def validate_print_report(rep: ValidateReport, args: argparse.Namespace) -> None:
+    status = rep.status(args.strict)
+    if args.quiet and status == VALIDATE_PASS:
+        return
+    label = status + (
+        " - basic checks only" if rep.basic_only and status == VALIDATE_PASS else ""
+    )
+    print(f"\n[{label}] {rep.path}")
+    if rep.unchecked:
+        print(f"   UNCHECKED {rep.unchecked}")
+    for kind, items in (("ERROR  ", rep.errors), ("WARNING", rep.warnings)):
+        for line in items[:VALIDATE_MAX_LINES]:
+            print(f"   {kind} {line}")
+        if len(items) > VALIDATE_MAX_LINES:
+            print(
+                f"   {kind} … and {len(items) - VALIDATE_MAX_LINES} more "
+                f"(use --json for the full list)"
+            )
+    for line in rep.notes:
+        print(f"   info    {line}")
+    if args.verbose:
+        for line in rep.details:
+            print(f"   detail  {line}")
+
+
+def validate_print_version() -> None:
+    print(f"{PROG} validate")
+    java = validate_find_java()
+    jar = validate_find_epubcheck_jar()
+    print(f"  Java:       {java or 'not found'}")
+    print(f"  EPUBCheck:  {jar or 'not found (pip install epubcheck)'}")
+    try:
+        import pikepdf
+        print(f"  pikepdf:    {getattr(pikepdf, '__version__', 'installed')}")
+    except ImportError:
+        print("  pikepdf:    not installed")
+    try:
+        import pypdf
+        print(f"  pypdf:      {getattr(pypdf, '__version__', 'installed')}")
+    except ImportError:
+        print("  pypdf:      not installed")
+
+
+def validate_main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog=f"{PROG} validate", description=VALIDATE_HELP,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="*", help="files or folders to check (default: the current folder)")
+    ap.add_argument("-r", "--recursive", action="store_true", help="include sub-folders")
+    ap.add_argument("--json", metavar="FILE", help="also write full results to a JSON file")
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="warnings and unchecked files count as failures",
+    )
+    ap.add_argument(
+        "--quick", action="store_true", help="PDF: skip slow page-by-page checks"
+    )
+    ap.add_argument(
+        "--quiet", action="store_true", help="only print files that did not pass"
+    )
+    ap.add_argument("--verbose", action="store_true", help="show extra details")
+    ap.add_argument("-p", "--password", default="", help="password for encrypted PDFs")
+    ap.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="seconds allowed per EPUB check (default 300)",
+    )
+    ap.add_argument(
+        "--profile",
+        default="default",
+        choices=["default", "dict", "edupub", "idx", "preview"],
+        help="EPUBCheck profile",
+    )
+    ap.add_argument(
+        "--epubcheck-jar",
+        metavar="FILE",
+        help="use this EPUBCheck .jar instead of the bundled one",
+    )
+    ap.add_argument(
+        "--version", action="store_true", help="print version and tool status, then exit"
+    )
+    args = ap.parse_args(argv)
+
+    if args.version:
+        validate_print_version()
+        return 0
+
+    files = validate_collect(args.paths or ["."], args.recursive)
+    if not files:
+        print("No .epub or .pdf files found.")
+        return 2
+
+    ctx: Dict[str, Any] = {
+        "java": validate_find_java(),
+        "jar": validate_find_epubcheck_jar(args.epubcheck_jar),
+        "timeout": args.timeout,
+        "profile": args.profile,
+        "password": args.password,
+        "quick": args.quick,
+    }
+
+    reports: List[ValidateReport] = []
+    skipped = 0
+    total = len(files)
+    try:
+        for idx, f in enumerate(files, start=1):
+            ext = f.suffix.lower()
+            if ext not in (".epub", ".pdf"):
+                print(f"\n[SKIP] {f} (not .epub or .pdf)")
+                skipped += 1
+                continue
+            if not args.quiet and total > 1:
+                # Simple progress so long batches do not look hung.
+                print(f"Checking {idx}/{total} …", end="\r", flush=True)
+            try:
+                rep = (
+                    validate_epub_file(f, ctx) if ext == ".epub" else validate_pdf_file(f, ctx)
+                )
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # one bad file must never stop the batch
+                rep = ValidateReport(f, ext[1:])
+                rep.errors.append(
+                    f"Internal error while checking this file: "
+                    f"{type(exc).__name__}: {validate_short(exc, 200)}"
+                )
+            reports.append(rep)
+            if not args.quiet and total > 1:
+                # Clear the progress line before the report.
+                print(" " * 40, end="\r")
+            validate_print_report(rep, args)
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        print("\nInterrupted; summary of what was checked so far:")
+
+    counts = {VALIDATE_PASS: 0, VALIDATE_FAIL: 0, VALIDATE_UNCHECKED: 0}
+    for r in reports:
+        counts[r.status(args.strict)] += 1
+    basic = sum(1 for r in reports if r.basic_only)
+    print(
+        f"\nChecked {len(reports)} file(s): {counts[VALIDATE_PASS]} passed, "
+        f"{counts[VALIDATE_FAIL]} failed, {counts[VALIDATE_UNCHECKED]} unchecked."
+    )
+    if basic:
+        print(
+            f"Note: {basic} EPUB(s) got basic checks only because EPUBCheck could not run."
+        )
+    if skipped:
+        print(f"Skipped {skipped} non-.epub/.pdf file(s).")
+
+    if args.json:
+        try:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(
+                    [r.as_dict(args.strict) for r in reports],
+                    fh,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            print(f"Full results saved to {args.json}")
+        except OSError as exc:
+            print(f"Could not write {args.json}: {exc}", file=sys.stderr)
+
+    return 1 if counts[VALIDATE_FAIL] else 0
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -6731,6 +7550,7 @@ COMMANDS = {
     "merge-pdfs": (merge_pdfs_main, "merge two or more PDF files into one (page selection, bookmarks)"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
+    "validate": (validate_main, "check EPUBs and PDFs for problems (EPUBCheck, qpdf, page by page)"),
     "compress": (compress_main, "make EPUBs and PDFs smaller (lossless, or lighter pictures)"),
     "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
     "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
