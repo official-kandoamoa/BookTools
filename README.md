@@ -47,6 +47,8 @@ python booktools.py merge-epubs
 - `--sort name` gives plain alphabetical order instead (`Chapter 1`, `Chapter 10`, `Chapter 2`).
 - `--reverse` turns the order around, `--dry-run` only shows the order, `-y` skips the "Continue?" question.
 
+- The merged file gets a short title, however many files there are: the name they all start with (`Saga, Vol. 1` ... `Saga, Vol. 100` becomes `Saga`), otherwise the folder's name. `-t "My title"` sets your own.
+
 Every command explains all its options: `python booktools.py merge-pdfs --help`.
 
 ## Good to know

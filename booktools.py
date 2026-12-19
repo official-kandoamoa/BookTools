@@ -227,6 +227,56 @@ def add_folder_options(parser):
                         help="do not ask for confirmation before merging the files of a folder")
 
 
+# Words that cannot end the shared start of some titles: "Saga, Vol." gives "Saga", "Harry Potter and the" gives
+# "Harry Potter".
+TITLE_FILLER = {"vol", "vols", "volume", "volumen", "book", "bk", "part", "pt", "tome", "no", "number", "issue",
+                "chapter", "band", "teil", "livre", "libro", "livro",
+                "the", "a", "an", "and", "of", "in", "to", "on", "for", "&", "de", "la", "le", "les", "el", "der",
+                "die", "das", "und", "et"}
+MAX_JOINED_TITLES = 2           # this many different titles are still joined with " + "
+MAX_COMBINED_DESCRIPTIONS = 3   # more different descriptions than this are not stuck together
+MAX_NAMED_AUTHORS = 3           # more different authors than this become "First Author et al."
+
+
+def common_title_start(titles):
+    """What all the titles begin with, when that names a series: 'Saga' for 'Saga, Vol. 1' ... 'Saga, Vol. 100'.
+    None when they share nothing that is worth using (for example only 'The', or only 'Volume')."""
+    shared = []
+    for group in zip(*(t.split() for t in titles)):
+        if len({w.casefold() for w in group}) != 1:
+            break
+        shared.append(group[0])
+    while shared and (not re.search(r"\w", shared[-1])
+                      or re.sub(r"[^\w&]", "", shared[-1]).casefold() in TITLE_FILLER):
+        shared.pop()
+    text = " ".join(shared).rstrip(" ,;:.-\u2013\u2014")
+    return text if len(re.findall(r"[^\W\d_]", text)) >= 2 else None
+
+
+def merged_title(titles, folder_name=None):
+    """A short title for a merged book, however many books go into it.
+
+    One title: that title. A name all the titles start with: that name. Two different titles: both, joined
+    with ' + '. Otherwise the name of the folder they came from, and failing that 'First title and N more'."""
+    distinct = unique(titles)
+    if len(distinct) <= 1:
+        return distinct[0] if distinct else (folder_name or "Merged book")
+    series = common_title_start(distinct)
+    if series:
+        return series
+    if len(distinct) <= MAX_JOINED_TITLES:
+        return " + ".join(distinct)
+    return folder_name or f"{distinct[0]} and {len(distinct) - 1} more"
+
+
+def folder_name_of(files, expanded):
+    """The name of the folder the files came from, if they all came from the same one (else None)."""
+    if not expanded or not files:
+        return None
+    folders = {os.path.dirname(os.path.abspath(f)) for f in files}
+    return (os.path.basename(folders.pop()) or None) if len(folders) == 1 else None
+
+
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
@@ -283,10 +333,13 @@ What the merged book looks like
     --flat-toc puts all chapters on a single level instead, without book entries and without the generated
     cover and description pages (neither in the contents nor in the reading order).
   * Metadata is combined: authors and contributors (with their roles and sort names), languages, publishers,
-    subjects, rights, the first publication date and any ISBNs. The title is "Title 1 + Title 2" unless
-    you give one with -t; each book's own title also stays in the contents list. Descriptions are kept too: one
-    the books share (or the only one there is) is used as it is, different ones are all kept and labelled with
-    their book's title; -d sets your own (-d "" leaves the description out). The cover comes from the first
+    subjects, rights, the first publication date and any ISBNs. The title stays short, however many
+    books there are: the name they all start with ("Saga" for "Saga, Vol. 1" ... "Saga, Vol. 100"); for two
+    books with nothing in common both titles joined with "+"; otherwise the name of the folder, or "First title
+    and N more". -t sets your own. Each book's own title also stays in the contents list. Descriptions are
+    kept too: one the books share (or the only one there is) is used as it is, up to three different ones
+    are all kept and labelled with their book's title (with more, the merged book gets no description of its
+    own, because every book keeps its description on its own page); -d sets your own (-d "" leaves the description out). The cover comes from the first
     book that has one; --cover N prefers the N-th book. Series information is not carried over (a warning
     says so).
   * The result is EPUB 3 if any input is EPUB 3, otherwise EPUB 2. A legacy NCX contents file is always
@@ -936,13 +989,16 @@ def description_paragraphs(book):
 def combine_descriptions(books, labels):
     """One description for the merged book.
 
-    A description the books share (or the only one there is) is used as it is; when they differ, every
-    description is kept and labelled with the title of the book it belongs to."""
+    A description the books share (or the only one there is) is used as it is; when up to three differ, each is
+    kept and labelled with the title of the book it belongs to. With more than that, the merged book gets no
+    description of its own (every book keeps its description on its own page, and -d sets one)."""
     found = [(label, "\n\n".join(description_paragraphs(b)))
              for b, label in zip(books, labels) if description_paragraphs(b)]
     distinct = unique(text for _, text in found)
     if len(distinct) <= 1:
         return distinct[0] if distinct else ""
+    if len(distinct) > MAX_COMBINED_DESCRIPTIONS:
+        return ""
     return "\n\n".join(f"{label}: {text}" for label, text in found)
 
 
@@ -1130,8 +1186,10 @@ def render_people(tag, people, epub3):
 class Merger:
     """Builds the merged book step by step; `run()` goes through all of them."""
 
-    def __init__(self, books, title=None, author=None, cover_book=1, flat_toc=False, description=None):
+    def __init__(self, books, title=None, author=None, cover_book=1, flat_toc=False, description=None,
+                 folder_name=None):
         self.books = books
+        self.folder_name = folder_name      # used for the title when the books share no series name
         self.title = title
         self.author = author
         self.cover_book = cover_book
@@ -1359,7 +1417,7 @@ class Merger:
 
     def build_metadata(self):
         books = self.books
-        meta = {"title": self.title or " + ".join(unique(self.titles))}
+        meta = {"title": self.title or merged_title(self.titles, self.folder_name)}
         meta["description"] = (self.description if self.description is not None   # -d "" means: none at all
                                else combine_descriptions(books, self.names))
         meta["creators"] = self.collect_people("creator")
@@ -1513,8 +1571,9 @@ class Merger:
                   f"they were left as they are", file=sys.stderr)
 
 
-def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=False, description=None):
-    Merger(books, title, author, cover_book, flat_toc, description).run(output)
+def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=False, description=None,
+                folder_name=None):
+    Merger(books, title, author, cover_book, flat_toc, description, folder_name).run(output)
 
 
 # --------------------------------------------------------------------------- command line
@@ -1535,7 +1594,9 @@ def merge_epubs_main(argv=None):
                              "(with nothing named, the current folder is used)")
     add_folder_options(parser)
     parser.add_argument("-o", "--output", default="merged.epub", help="output file (default: merged.epub)")
-    parser.add_argument("-t", "--title", help="title of the merged book (default: 'Title 1 + Title 2 + ...')")
+    parser.add_argument("-t", "--title",
+                        help="title of the merged book (default: the name all the titles start with, such as "
+                             "'Saga' for 'Saga, Vol. 1' ... 'Saga, Vol. 100'; else the folder's name)")
     parser.add_argument("-a", "--author", help="author of the merged book (default: the authors of the inputs)")
     parser.add_argument("-d", "--description",
                         help="description of the merged book (default: the descriptions of the inputs)")
@@ -1583,7 +1644,8 @@ def merge_epubs_main(argv=None):
                   f"{count_nodes(b.toc())} contents entries)", flush=True)
             for warning in b.warnings:
                 print(f"     warning: {warning}", file=sys.stderr, flush=True)
-        merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description)
+        merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description,
+                    folder_name_of(inputs, expanded))
     except (EpubError, zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -1630,8 +1692,10 @@ What the merged PDF looks like
   * Page selection: "file.pdf:1-3,7,9-" takes pages 1 to 3, page 7 and page 9 to the end (1-based). A file
     name that really contains a colon after its last dot-extension still works: only a trailing
     ":<digits, commas, dashes>" is read as a page selection.
-  * Document information: the title is "Title 1 + Title 2" unless you give one with -t; authors are combined
-    unless you give one with -a; subject and keywords are kept when all files that have them agree.
+  * Document information: the title stays short, however many files there are: the name all the titles (or
+    file names) start with ("Saga" for "Saga 001" ... "Saga 100"); for two files with nothing in common both
+    joined with "+"; otherwise the name of the folder, or "First title and N more". -t sets your own. Authors
+    are combined (more than three different ones become "First Author et al.") unless you give one with -a; subject and keywords are kept when all files that have them agree.
     Other details (creator program, dates) are not carried over.
 
   * Encrypted files: a PDF that opens without a password (only printing/copying is restricted) is merged
@@ -1736,10 +1800,12 @@ def open_source(argument, index, password=None):
 
 # --------------------------------------------------------------------------- the merge itself
 
-def combined_info(sources, title, author):
+def combined_info(sources, title, author, folder_name=None):
     """Title, author and the other document information fields of the merged PDF."""
-    info = {"/Title": title or " + ".join(unique(s.title for s in sources))}
+    info = {"/Title": title or merged_title([s.title for s in sources], folder_name)}
     authors = [author] if author else unique(str(s.info.get("/Author") or "").strip() for s in sources)
+    if len(authors) > MAX_NAMED_AUTHORS:
+        authors = [f"{authors[0]} et al."]
     if authors:
         info["/Author"] = ", ".join(authors)
     for key in ("/Subject", "/Keywords"):
@@ -1749,7 +1815,7 @@ def combined_info(sources, title, author):
     return info
 
 
-def merge_pdfs(sources, output, title=None, author=None, bookmarks="files"):
+def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", folder_name=None):
     """bookmarks: 'files' (one entry per file, its own bookmarks nested), 'own' (only the files' own
     bookmarks) or 'none'."""
     require_pypdf()
@@ -1764,7 +1830,7 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files"):
                           import_outline=bookmarks != "none")
         except Exception as exc:
             raise PdfMergeError(f"{s.path}: could not be added ({exc})")
-    writer.add_metadata(combined_info(sources, title, author))
+    writer.add_metadata(combined_info(sources, title, author, folder_name))
     total = len(writer.pages)
     tmp = output + ".part"
     try:
@@ -1796,7 +1862,9 @@ def merge_pdfs_main(argv=None):
                              "all the .pdf files in it (with nothing named, the current folder is used)")
     add_folder_options(parser)
     parser.add_argument("-o", "--output", default="merged.pdf", help="output file (default: merged.pdf)")
-    parser.add_argument("-t", "--title", help="title of the merged PDF (default: 'Title 1 + Title 2 + ...')")
+    parser.add_argument("-t", "--title",
+                        help="title of the merged PDF (default: the name all the titles start with, such as "
+                             "'Saga' for 'Saga 1' ... 'Saga 100'; else the folder's name)")
     parser.add_argument("-a", "--author", help="author of the merged PDF (default: the authors of the inputs)")
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="password for encrypted input files; repeat it to try several in order")
@@ -1843,7 +1911,7 @@ def merge_pdfs_main(argv=None):
         for s in sources:
             part = f", pages {s.selection}" if s.selection else ""
             print(f"  {s.index}. {s.title}  ({len(s.pages)} of {len(s.reader.pages)} pages{part})", flush=True)
-        total = merge_pdfs(sources, output, args.title, args.author, bookmarks)
+        total = merge_pdfs(sources, output, args.title, args.author, bookmarks, folder_name_of(inputs, expanded))
     except (PdfMergeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -732,12 +732,19 @@ class FolderMergeTest(unittest.TestCase):
         out = self.p("m.epub")
         code, _ = quiet(me.merge_epubs_main, [folder, "-o", out, "--yes"])
         self.assertEqual(code, 0)
-        self.assertIn("<dc:title>One + Two + Ten</dc:title>", zipfile.ZipFile(out).read("OEBPS/content.opf").decode())
+        self.assertEqual(self.book_order(out), ["One", "Two", "Ten"])
         code, _ = quiet(me.merge_epubs_main, [folder, "-o", out, "--sort", "name", "--force"])
         self.assertEqual(code, 0)
-        self.assertIn("<dc:title>One + Ten + Two</dc:title>", zipfile.ZipFile(out).read("OEBPS/content.opf").decode())
+        self.assertEqual(self.book_order(out), ["One", "Ten", "Two"])
         code, _ = quiet(me.merge_epubs_main, [folder, "-o", out, "--reverse", "--force"])
-        self.assertIn("<dc:title>Ten + Two + One</dc:title>", zipfile.ZipFile(out).read("OEBPS/content.opf").decode())
+        self.assertEqual(self.book_order(out), ["Ten", "Two", "One"])
+
+    @staticmethod
+    def book_order(path):
+        """The books of a merged EPUB, in the order of its table of contents."""
+        ncx = ET.fromstring(zipfile.ZipFile(path).read("OEBPS/toc.ncx"))
+        navmap = ncx.find(f".//{NCX_NS}navMap")
+        return [p.find(f"{NCX_NS}navLabel/{NCX_NS}text").text for p in navmap.findall(f"{NCX_NS}navPoint")]
 
     def test_merge_epubs_in_the_current_folder_never_eats_its_own_output(self):
         folder = self.make_epub_folder()
@@ -746,7 +753,7 @@ class FolderMergeTest(unittest.TestCase):
         code, out = quiet(me.merge_epubs_main, ["-y", "--force"])             # again: merged.epub is not an input
         self.assertEqual(code, 0)
         self.assertNotIn("merged.epub", out.split("Merging:")[0])
-        self.assertIn("One + Two + Ten", zipfile.ZipFile("merged.epub").read("OEBPS/content.opf").decode())
+        self.assertEqual(self.book_order("merged.epub"), ["One", "Two", "Ten"])
 
     def test_merge_pdfs_folder_order_shows_in_the_bookmarks(self):
         folder = self.p("scans")
@@ -777,6 +784,103 @@ class FolderMergeTest(unittest.TestCase):
             quiet(mp.merge_pdfs_main, [self.p("one"), "-o", self.p("m.pdf")])
         self.assertEqual(ctx.exception.code, 2)
         self.assertFalse(os.path.exists(self.p("m.pdf")))
+
+
+# =============================================================================== short titles for merged books
+
+class MergedTitleTest(unittest.TestCase):
+    def test_a_long_series_gets_the_series_name_not_a_list_of_titles(self):
+        vols = [f"Saga, Vol. {n}" for n in range(1, 101)]
+        self.assertEqual(me.merged_title(vols), "Saga")
+        self.assertEqual(me.merged_title([f"Saga {n:03d}" for n in range(1, 101)]), "Saga")
+        self.assertEqual(me.merged_title([f"Saga - Volume {n}: Something {n}" for n in (1, 2, 3)]), "Saga")
+        self.assertEqual(me.merged_title(["Harry Potter and the Philosopher's Stone",
+                                          "Harry Potter and the Chamber of Secrets"]), "Harry Potter")
+
+    def test_words_like_the_or_volume_alone_are_not_a_name(self):
+        self.assertEqual(me.merged_title(["The Hobbit", "The Lord of the Rings"]),
+                         "The Hobbit + The Lord of the Rings")
+        self.assertEqual(me.merged_title(["Volume 1", "Volume 2"]), "Volume 1 + Volume 2")
+        self.assertIsNone(me.common_title_start(["Volume 1", "Volume 2", "Volume 3"]))
+
+    def test_one_title_two_titles_and_many_titles_without_a_common_name(self):
+        self.assertEqual(me.merged_title(["Dune", "Dune"]), "Dune")
+        self.assertEqual(me.merged_title(["Emma", "Persuasion"]), "Emma + Persuasion")
+        many = [f"Unrelated {chr(65 + n)}{'x' * n}" for n in range(1)] + ["Emma", "Persuasion", "Dracula"]
+        self.assertEqual(me.merged_title(many), "Unrelated A and 3 more")
+        self.assertEqual(me.merged_title(many, folder_name="My Shelf"), "My Shelf")
+        self.assertLess(len(me.merged_title([f"Chapter {n}" for n in range(1, 101)], "Saga")), 10)
+
+    def test_folder_name_is_only_used_when_everything_came_from_one_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "Saga"))
+            os.makedirs(os.path.join(d, "Other"))
+            a, b = os.path.join(d, "Saga", "a.pdf"), os.path.join(d, "Saga", "b.pdf")
+            c = os.path.join(d, "Other", "c.pdf")
+            self.assertEqual(me.folder_name_of([a, b], True), "Saga")
+            self.assertEqual(me.folder_name_of([a, b + ":1-2"], True), "Saga")
+            self.assertIsNone(me.folder_name_of([a, c], True))
+            self.assertIsNone(me.folder_name_of([a, b], False))
+
+    def test_merged_epub_of_100_volumes_has_a_short_title_and_no_giant_description(self):
+        with tempfile.TemporaryDirectory() as d:
+            books = []
+            try:
+                for n in range(1, 101):
+                    path = os.path.join(d, f"v{n}.epub")
+                    make_epub(path, f"Saga, Vol. {n}", chapters=1, description=f"What happens in volume {n}.")
+                    books.append(me.Book(path, n))
+                out = os.path.join(d, "all.epub")
+                quiet(me.merge_epubs, books, out)
+            finally:
+                for b in books:
+                    b.zf.close()
+            opf = zipfile.ZipFile(out).read("OEBPS/content.opf").decode()
+        self.assertIn("<dc:title>Saga</dc:title>", opf)
+        self.assertNotIn("<dc:description>", opf)
+        self.assertLess(len(opf.split("<manifest>")[0]), 1500)          # the header of the book stays small
+
+    def test_up_to_three_different_descriptions_are_still_combined(self):
+        with tempfile.TemporaryDirectory() as d:
+            books = []
+            try:
+                for n in (1, 2, 3):
+                    path = os.path.join(d, f"v{n}.epub")
+                    make_epub(path, f"Title {n}", chapters=1, description=f"Story {n}.")
+                    books.append(me.Book(path, n))
+                self.assertEqual(me.combine_descriptions(books, ["T1", "T2", "T3"]), "T1: Story 1.\n\nT2: Story 2.\n\nT3: Story 3.")
+                path = os.path.join(d, "v4.epub")
+                make_epub(path, "Title 4", chapters=1, description="Story 4.")
+                books.append(me.Book(path, 4))
+                self.assertEqual(me.combine_descriptions(books, list("ABCD")), "")
+            finally:
+                for b in books:
+                    b.zf.close()
+
+    def test_merged_pdf_title_and_author_stay_short(self):
+        with tempfile.TemporaryDirectory() as d:
+            sources = []
+            for n in range(1, 11):
+                path = os.path.join(d, f"Saga {n:02d}.pdf")
+                make_pdf(path, 1, author=f"Author {n}")
+                sources.append(mp.open_source(path, n))
+            info = mp.combined_info(sources, None, None)
+            self.assertEqual(info["/Title"], "Saga")
+            self.assertEqual(info["/Author"], "Author 1 et al.")
+            self.assertEqual(mp.combined_info(sources, "Mine", "Me")["/Title"], "Mine")
+            out = os.path.join(d, "m.pdf")
+            self.assertEqual(quiet(mp.merge_pdfs_main, [d, "-o", out, "--yes"])[0], 0)
+            self.assertEqual(PdfReader(out).metadata.title, "Saga")
+
+    def test_merge_pdfs_of_unrelated_files_in_a_folder_is_named_after_the_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = os.path.join(d, "Reading Pile")
+            os.makedirs(folder)
+            for name in ("alpha", "beta", "gamma", "delta"):
+                make_pdf(os.path.join(folder, name + ".pdf"), 1)
+            out = os.path.join(d, "m.pdf")
+            self.assertEqual(quiet(mp.merge_pdfs_main, [folder, "-o", out, "-y"])[0], 0)
+            self.assertEqual(PdfReader(out).metadata.title, "Reading Pile")
 
 
 if __name__ == "__main__":
