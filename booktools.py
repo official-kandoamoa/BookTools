@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-booktools.py - six small tools for ebooks and PDFs in one file.
+booktools.py - seven small tools for ebooks and PDFs in one file.
 
     python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
     python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
@@ -8,6 +8,7 @@ booktools.py - six small tools for ebooks and PDFs in one file.
     python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
+    python booktools.py compress     [book.epub | file.pdf | folder] [--level safe|balanced|strong]
     python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
     python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
 
@@ -19,6 +20,7 @@ Needs Python 3.8+. A command needs only what it uses:
     merge-pdfs     pip install pypdf
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
+    compress       nothing for EPUB without pictures; pip install pillow (pictures), pikepdf (PDF)
     serve          nothing (standard library)
 
 Original files are never modified by any command (rename-epubs only changes file names; serve only reads).
@@ -45,6 +47,7 @@ import getpass
 import glob
 import hashlib
 import html
+import io
 import html.entities as html_entities
 import html.parser
 import mimetypes
@@ -6248,6 +6251,478 @@ def check_links_main(argv=None):
 
 
 # ---------------------------------------------------------------------------
+# compress
+# ---------------------------------------------------------------------------
+
+COMPRESS_HELP = r"""
+Make EPUB and PDF files smaller. Your originals are never changed: the small copy is
+saved next to each one as "name.small.epub" / "name.small.pdf" (or in the folder you give with -o).
+A copy is only kept when it really is smaller.
+
+What you can give it (several at once is fine; nothing = the current folder):
+  book.epub  file.pdf   single files
+  a folder              every .epub and .pdf directly inside it (not its sub-folders)
+  "part*.pdf"           a pattern
+
+How much to squeeze (--level):
+  safe       nothing visible changes. EPUB: packed tighter, junk files (.DS_Store, Thumbs.db,
+             __MACOSX) dropped, PNG pictures re-saved without losing a pixel.
+             PDF: re-packed tighter, unused parts removed.
+  balanced   (default) safe + photos re-saved as lighter JPEG (quality 80) and pictures bigger
+             than 2000 pixels shrunk to 2000. Looks the same on a phone, tablet or screen.
+  strong     the smallest file: photo quality 60, pictures shrunk to 1400 pixels, and in PDFs the
+             photo-like lossless pictures become JPEG too. Fine for reading; not for printing.
+
+Fine tuning: --quality 1-95 (JPEG quality) and --max-side PIXELS (longest side of a picture)
+replace the numbers of the level.
+
+Pictures need Pillow (pip install pillow); without it only the lossless part is done.
+PDFs need pikepdf (pip install pikepdf). EPUBs need nothing.
+
+What it does not touch: locked PDFs (use unlock-pdfs first, or give the password with -p),
+text, fonts, links, bookmarks, the table of contents. Pictures with transparency masks,
+CMYK or special colour spaces are left as they are. Every result is re-opened and checked
+(page count for PDFs; links and file list for EPUBs) and thrown away if anything looks wrong.
+
+Examples:
+  python booktools.py compress book.epub
+  python booktools.py compress                          (every EPUB and PDF in this folder)
+  python booktools.py compress my_folder -o small --level strong
+  python booktools.py compress scan.pdf --quality 70 --max-side 1600
+  python booktools.py compress locked.pdf -p secret
+  python booktools.py compress my_folder --dry-run      (shows the savings, writes nothing)
+"""
+
+COMPRESS_LEVELS = {            # level: (JPEG quality, longest side in pixels, make lossless photos JPEG)
+    "safe": (None, None, False),
+    "balanced": (80, 2000, False),
+    "strong": (60, 1400, True),
+}
+COMPRESS_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+COMPRESS_KEEP_RATIO = 0.98     # a rebuilt picture must be at least this much smaller to be used
+
+
+class CompressError(Exception):
+    pass
+
+
+def _pillow():
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None, None
+    return Image, ImageOps
+
+
+def _resample_filter(Image):
+    return getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+
+
+def _fit_size(size, max_side):
+    """New (width, height) so the longest side is at most max_side; the same size when it already fits."""
+    biggest = max(size)
+    if not max_side or biggest <= max_side:
+        return size
+    scale = max_side / biggest
+    return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
+
+
+def rebuild_picture(data, suffix, quality, max_side):
+    """A smaller version of a .jpg/.jpeg/.png picture (bytes), or None when it cannot be made smaller.
+
+    PNG stays PNG and JPEG stays JPEG, so no link has to change. Nothing is ever made bigger."""
+    Image, ImageOps = _pillow()
+    if Image is None:
+        return None
+    import warnings
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            img = Image.open(io.BytesIO(data))
+            kind = img.format
+            if kind not in ("JPEG", "PNG") or getattr(img, "n_frames", 1) > 1:
+                return None
+            img.load()
+        out = io.BytesIO()
+        if kind == "JPEG":
+            if quality is None:
+                return None
+            img = ImageOps.exif_transpose(img)
+            new_size = _fit_size(img.size, max_side)
+            if new_size != img.size:
+                img = img.resize(new_size, _resample_filter(Image))
+            if img.mode not in ("RGB", "L", "CMYK"):
+                img = img.convert("RGB")
+            options = {"quality": quality, "optimize": True, "progressive": True}
+            if img.info.get("icc_profile"):
+                options["icc_profile"] = img.info["icc_profile"]
+            img.save(out, "JPEG", **options)
+        else:
+            new_size = _fit_size(img.size, max_side if quality is not None else None)
+            if new_size != img.size and img.mode in ("RGB", "RGBA", "L", "LA"):
+                img = img.resize(new_size, _resample_filter(Image))
+            options = {"optimize": True}
+            if img.info.get("icc_profile"):
+                options["icc_profile"] = img.info["icc_profile"]
+            if "transparency" in img.info:
+                options["transparency"] = img.info["transparency"]
+            img.save(out, "PNG", **options)
+        result = out.getvalue()
+    except Exception:           # any odd picture is simply left as it is
+        return None
+    return result if len(result) < len(data) * COMPRESS_KEEP_RATIO else None
+
+
+def compress_epub(src, dst, quality, max_side):
+    """Write a smaller copy of an EPUB. Returns a dict of what was done."""
+    done = {"pictures": 0, "junk": 0}
+    try:
+        zf = zipfile.ZipFile(src)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise CompressError(f"not a readable EPUB ({exc})")
+    tmp = dst + ".part"
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    try:
+        with zf, zipfile.ZipFile(tmp, "w") as out:
+            infos = [i for i in zf.infolist() if not i.filename.endswith("/")]
+            infos.sort(key=lambda i: i.filename != "mimetype")      # the mimetype file must come first
+            written = set()
+            for info in infos:
+                name = info.filename
+                base = posixpath.basename(name).lower()
+                if (name.startswith("__MACOSX/") or base in COMPRESS_JUNK_NAMES or base.startswith("._")) \
+                        and name != "mimetype":
+                    done["junk"] += 1
+                    continue
+                if name in written:
+                    continue
+                written.add(name)
+                try:
+                    data = zf.read(info)
+                except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, zlib.error) as exc:
+                    raise CompressError(f"cannot read {name} ({exc})")
+                suffix = posixpath.splitext(name)[1].lower()
+                if suffix in (".jpg", ".jpeg", ".png") and not name.startswith("META-INF/"):
+                    smaller = rebuild_picture(data, suffix, quality, max_side)
+                    if smaller is not None:
+                        data = smaller
+                        done["pictures"] += 1
+                member = zipfile.ZipInfo(name, date_time=info.date_time)
+                member.external_attr = 0o644 << 16
+                member.compress_type = zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED
+                out.writestr(member, data, compresslevel=9)
+        _verify_epub(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return done
+
+
+def _verify_epub(src, result):
+    """The rebuilt book must be a sound zip and must not have more broken links than the original."""
+    try:
+        with zipfile.ZipFile(result) as zf:
+            bad = zf.testzip()
+            first = zf.infolist()[0].filename if zf.infolist() else ""
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise CompressError(f"the small copy is damaged ({exc})")
+    if bad:
+        raise CompressError(f"the small copy is damaged ({bad})")
+    with zipfile.ZipFile(src) as zf:
+        had_mimetype = "mimetype" in zf.namelist()
+    if had_mimetype and first != "mimetype":
+        raise CompressError("the small copy does not start with the mimetype file")
+    after = check_epub_links(result)
+    if after.problems or after.hidden_problems:
+        before = check_epub_links(src)
+        if len(after.problems) + after.hidden_problems > len(before.problems) + before.hidden_problems:
+            raise CompressError("the small copy would have broken links, so it was not kept")
+
+
+def _pdf_image_info(obj):
+    """(components, filter name) for a picture this tool may rebuild, else None."""
+    P = pikepdf
+    try:
+        if obj.get("/ImageMask", False) or "/Decode" in obj or "/Mask" in obj:
+            return None
+        if int(obj.get("/BitsPerComponent", 8)) != 8:
+            return None
+        smask = obj.get("/SMask")
+        if smask is not None and "/Matte" in smask:
+            return None
+        space = obj.get("/ColorSpace")
+        if isinstance(space, P.Array) and len(space) == 2 and str(space[0]) == "/ICCBased":
+            components = int(space[1].get("/N", 0))
+        elif str(space) == "/DeviceRGB":
+            components = 3
+        elif str(space) == "/DeviceGray":
+            components = 1
+        else:
+            return None
+        if components not in (1, 3):
+            return None
+        filt = obj.get("/Filter")
+        if isinstance(filt, P.Array):
+            if len(filt) != 1:
+                return None
+            filt = filt[0]
+        return components, str(filt)
+    except Exception:
+        return None
+
+
+def _rebuild_pdf_picture(obj, quality, max_side, flate_to_jpeg):
+    """Shrink one picture inside a PDF in place. Returns True when it was replaced."""
+    info = _pdf_image_info(obj)
+    Image, _ = _pillow()
+    if info is None or Image is None:
+        return False
+    components, filt = info
+    width, height = int(obj.Width), int(obj.Height)
+    mode = "RGB" if components == 3 else "L"
+    new_size = _fit_size((width, height), max_side)
+    import warnings
+    try:
+        if filt == "/DCTDecode":
+            if quality is None:
+                return False
+            raw = obj.read_raw_bytes()
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                img = Image.open(io.BytesIO(raw))
+                img.load()
+            if img.mode != mode or img.size != (width, height):
+                return False
+            if new_size != img.size:
+                img = img.resize(new_size, _resample_filter(Image))
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=quality, optimize=True, progressive=True)
+            data = out.getvalue()
+            if len(data) >= len(raw) * COMPRESS_KEEP_RATIO:
+                return False
+            obj.write(data, filter=pikepdf.Name.DCTDecode, decode_parms=None)
+        elif filt == "/FlateDecode":
+            if quality is None:
+                return False
+            raw = obj.read_bytes()
+            if len(raw) != width * height * components:
+                return False
+            old_size = len(obj.read_raw_bytes())
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                img = Image.frombytes(mode, (width, height), raw)
+            if new_size != img.size:
+                img = img.resize(new_size, _resample_filter(Image))
+            if flate_to_jpeg:
+                out = io.BytesIO()
+                img.save(out, "JPEG", quality=quality, optimize=True, progressive=True)
+                data = out.getvalue()
+                if len(data) < old_size * 0.7:                  # much smaller: it was a photograph
+                    obj.write(data, filter=pikepdf.Name.DCTDecode, decode_parms=None)
+                    obj.Width, obj.Height = img.size
+                    return True
+            if new_size == (width, height):
+                return False
+            data = zlib.compress(img.tobytes(), 9)
+            if len(data) >= old_size * COMPRESS_KEEP_RATIO:
+                return False
+            obj.write(data, filter=pikepdf.Name.FlateDecode, decode_parms=None)
+        else:
+            return False
+        obj.Width, obj.Height = img.size
+        return True
+    except Exception:
+        return False
+
+
+def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
+    """Write a smaller copy of a PDF. Returns a dict of what was done."""
+    require_pikepdf()
+    pdf = None
+    for password in [""] + list(passwords or []):
+        try:
+            pdf = pikepdf.open(src, password=password)
+            break
+        except pikepdf.PasswordError:
+            continue
+        except Exception as exc:
+            raise CompressError(f"not a readable PDF ({exc})")
+    if pdf is None:
+        raise CompressError("password protected: give the password with -p")
+    done = {"pictures": 0}
+    tmp = dst + ".part"
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    try:
+        with pdf:
+            if pdf.is_encrypted:
+                raise CompressError("has restrictions or a password: remove them first with unlock-pdfs")
+            pages = len(pdf.pages)
+            if quality is not None:
+                for obj in pdf.objects:
+                    if isinstance(obj, pikepdf.Stream) and obj.get("/Subtype") == "/Image":
+                        if _rebuild_pdf_picture(obj, quality, max_side, flate_to_jpeg):
+                            done["pictures"] += 1
+            try:
+                pdf.remove_unreferenced_resources()
+            except Exception:
+                pass
+            pdf.save(tmp, compress_streams=True, recompress_flate=True,
+                     object_stream_mode=pikepdf.ObjectStreamMode.generate)
+        try:
+            with pikepdf.open(tmp) as check:
+                if len(check.pages) != pages:
+                    raise CompressError("the small copy has a different number of pages, so it was not kept")
+        except pikepdf.PdfError as exc:
+            raise CompressError(f"the small copy is damaged ({exc})")
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return done
+
+
+def _compress_targets(arguments):
+    """[(path, kind)] for the files, folders and patterns typed; kind is 'epub' or 'pdf'."""
+    found, seen = [], set()
+
+    def add(path):
+        kind = "epub" if path.lower().endswith(".epub") else "pdf" if path.lower().endswith(".pdf") else None
+        base = os.path.basename(path)
+        if kind is None or base.startswith(".") or base.lower().endswith((".small.epub", ".small.pdf")):
+            return False
+        real = os.path.realpath(path)
+        if real not in seen:
+            seen.add(real)
+            found.append((path, kind))
+        return True
+
+    for argument in arguments or ["."]:
+        if os.path.isdir(argument):
+            for name in sorted(os.listdir(argument), key=natural_key):
+                full = os.path.join(argument, name)
+                if os.path.isfile(full):
+                    add(full)
+        elif not os.path.exists(argument) and any(c in argument for c in "*?["):
+            matches = sorted(glob.glob(argument), key=natural_key)
+            if not any(os.path.isfile(m) and add(m) for m in matches):
+                warn(f"no .epub or .pdf files match: {argument}")
+        elif os.path.isfile(argument):
+            if not add(argument):
+                warn(f"skipped (not an .epub or .pdf, or already a .small copy): {argument}")
+        else:
+            warn(f"not found: {argument}")
+    return found
+
+
+def compress_main(argv=None):
+    parser = argparse.ArgumentParser(prog=f"{PROG} compress", description=COMPRESS_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("paths", nargs="*", metavar="PATH",
+                        help="EPUB or PDF files, or folders (default: the current folder)")
+    parser.add_argument("-o", "--output", metavar="FOLDER",
+                        help='where to save the small copies (default: next to each original, as "name.small.ext"); '
+                             "with a single file, a file name ending in .epub / .pdf also works")
+    parser.add_argument("--level", choices=list(COMPRESS_LEVELS), default="balanced",
+                        help="safe = lossless; balanced = lighter pictures (default); strong = smallest")
+    parser.add_argument("--quality", type=int, metavar="1-95", help="JPEG quality of pictures (replaces the level's)")
+    parser.add_argument("--max-side", type=int, metavar="PIXELS",
+                        help="shrink pictures whose longest side is bigger than this (replaces the level's)")
+    parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                        help="password for locked PDFs; repeat it to try several")
+    parser.add_argument("--dry-run", action="store_true", help="show the savings but save nothing")
+    args = parser.parse_args(argv)
+    quality, max_side, flate_to_jpeg = COMPRESS_LEVELS[args.level]
+    if args.quality is not None:
+        if not 1 <= args.quality <= 95:
+            parser.error("--quality must be between 1 and 95")
+        quality = args.quality
+    if args.max_side is not None:
+        if args.max_side < 100:
+            parser.error("--max-side must be at least 100")
+        max_side = args.max_side
+        quality = 80 if quality is None else quality     # asking for shrinking means pictures are processed
+    targets = _compress_targets(args.paths)
+    if not targets:
+        print("Nothing to compress: no .epub or .pdf files found.", file=sys.stderr)
+        return 2
+    if quality is not None and _pillow()[0] is None:
+        warn("Pillow is not installed, so pictures are left as they are (pip install pillow). "
+             "Only the lossless part is done.")
+        quality = None
+    single_file = None
+    if args.output and len(targets) == 1 and args.output.lower().endswith((".epub", ".pdf")):
+        single_file = args.output
+        if not single_file.lower().endswith("." + targets[0][1]):
+            parser.error(f"-o {args.output}: the name must end in .{targets[0][1]} like the input")
+
+    total_before = total_after = made = failed = 0
+    used = set()
+    scratch = tempfile.mkdtemp(prefix="booktools-compress-") if args.dry_run else None
+    try:
+        for path, kind in targets:
+            before = os.path.getsize(path)
+            stem, ext = os.path.splitext(os.path.basename(path))
+            if single_file:
+                final = single_file
+            elif args.output:
+                final = os.path.join(args.output, f"{stem}.small{ext}")
+            else:
+                final = os.path.join(os.path.dirname(path), f"{stem}.small{ext}")
+            number = 2
+            while os.path.normcase(os.path.abspath(final)) in used:
+                final = os.path.join(os.path.dirname(final), f"{stem}.small ({number}){ext}")
+                number += 1
+            if same_file(final, path):
+                print(f"skipped {path}: the small copy would replace the original")
+                failed += 1
+                continue
+            used.add(os.path.normcase(os.path.abspath(final)))
+            target = os.path.join(scratch, os.path.basename(final)) if scratch else final
+            try:
+                if kind == "epub":
+                    done = compress_epub(path, target, quality, max_side)
+                else:
+                    done = compress_pdf(path, target, args.password, quality, max_side, flate_to_jpeg)
+            except CompressError as exc:
+                print(f"{path}: {exc}")
+                failed += 1
+                continue
+            except OSError as exc:
+                print(f"{path}: {exc.strerror or exc}")
+                failed += 1
+                continue
+            after = os.path.getsize(target)
+            total_before += before
+            if after >= before:
+                os.remove(target)
+                total_after += before
+                print(f"{path}: already as small as it gets ({human_size(before)}), no new file")
+                continue
+            total_after += after
+            made += 1
+            extra = f", {done['pictures']} picture{'s' if done['pictures'] != 1 else ''} lightened" if done["pictures"] else ""
+            extra += f", {done['junk']} junk file{'s' if done['junk'] != 1 else ''} dropped" if done.get("junk") else ""
+            percent = round(100 * (before - after) / before)
+            where = "would be saved as" if args.dry_run else "->"
+            print(f"{path}: {human_size(before)} -> {human_size(after)} (-{percent}%){extra}\n    {where} {final}")
+            if scratch:
+                os.remove(target)
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+    if total_before:
+        saved = total_before - total_after
+        print(f"\n{len(targets)} file{'s' if len(targets) != 1 else ''}: {made} made smaller"
+              + (f", {failed} could not be done" if failed else "")
+              + f". Saved {human_size(saved)} of {human_size(total_before)}."
+              + (" (preview only - nothing was saved)" if args.dry_run else ""))
+    elif failed:
+        print(f"\n{failed} could not be done.")
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -6256,6 +6731,7 @@ COMMANDS = {
     "merge-pdfs": (merge_pdfs_main, "merge two or more PDF files into one (page selection, bookmarks)"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
+    "compress": (compress_main, "make EPUBs and PDFs smaller (lossless, or lighter pictures)"),
     "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
     "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
 }

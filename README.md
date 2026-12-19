@@ -8,6 +8,7 @@ Five small tools for ebooks and PDFs, all in one file (`booktools.py`).
 | `merge-pdfs` | Joins several PDFs into one, with a bookmark per file. You can take only some pages of a file. |
 | `unlock-pdfs` | Makes unlocked copies of PDFs (removes printing/copying restrictions, or the open password if you give it). Your originals are never changed. |
 | `rename-epubs` | Renames EPUB files to their real title (and author). |
+| `compress` | Makes EPUBs and PDFs smaller. `--level safe` changes nothing you can see; `balanced` (default) lightens photos; `strong` makes the smallest file. Your originals are never changed; the small copy is saved as `name.small.epub` / `name.small.pdf`. |
 | `check-links` | Checks that the files a book or web page links (css, js, images, other pages, "#places") really exist. Works on an EPUB, one page, or a whole folder. |
 | `serve` | Opens an EPUB, or a folder of PDFs, as a small website you read in your browser. |
 
@@ -18,6 +19,7 @@ Python 3.8 or newer. Each command needs only what it uses:
 | Command | Install first |
 |---|---|
 | `merge-epubs`, `rename-epubs`, `check-links`, `serve` | nothing |
+| `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
 | `merge-pdfs` | `pip install pypdf` |
 | `unlock-pdfs` | `pip install pikepdf` |
 
@@ -32,6 +34,8 @@ python booktools.py merge-epubs "ebook 1.epub" "ebook 2.epub"
 python booktools.py merge-pdfs "part 1.pdf" "part 2.pdf" -o book.pdf
 python booktools.py unlock-pdfs "locked.pdf" -p yourpassword
 python booktools.py rename-epubs --author
+python booktools.py compress book.epub
+python booktools.py compress my_folder --level strong
 python booktools.py check-links book.epub
 python booktools.py check-links my_folder
 python booktools.py serve book.epub
