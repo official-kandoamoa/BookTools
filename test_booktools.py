@@ -439,7 +439,9 @@ class MergePdfTest(unittest.TestCase):
         make_pdf(self.p("a.pdf"), 1)
         make_pdf(self.p("b.pdf"), 1)
         sources = [mp.open_source(self.p("a.pdf"), 1), mp.open_source(self.p("b.pdf"), 2)]
-        missing_dir = self.p("nope/out.pdf")
+        with open(self.p("afile"), "w") as fh:
+            fh.write("x")
+        missing_dir = self.p("afile/out.pdf")          # a file where a folder is needed: cannot be written
         with self.assertRaises(OSError):
             mp.merge_pdfs(sources, missing_dir)
         self.assertFalse(os.path.exists(missing_dir + ".part"))

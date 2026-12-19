@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-booktools.py - five small tools for ebooks and PDFs in one file.
+booktools.py - six small tools for ebooks and PDFs in one file.
 
     python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
     python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
@@ -8,6 +8,7 @@ booktools.py - five small tools for ebooks and PDFs in one file.
     python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
+    python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
     python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
 
 Every command has its own help, with all options and examples:
@@ -45,6 +46,7 @@ import glob
 import hashlib
 import html
 import html.entities as html_entities
+import html.parser
 import mimetypes
 import os
 import posixpath
@@ -1497,6 +1499,7 @@ class Merger:
 
     # 9) Write the EPUB (to a temporary file first, so a failure never leaves a half-written book behind).
     def write_epub(self, output, opf, toc, meta):
+        os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
         tmp = output + ".part"
         try:
             with zipfile.ZipFile(tmp, "w") as zf:
@@ -1832,6 +1835,7 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", fold
             raise PdfMergeError(f"{s.path}: could not be added ({exc})")
     writer.add_metadata(combined_info(sources, title, author, folder_name))
     total = len(writer.pages)
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     tmp = output + ".part"
     try:
         with open(tmp, "wb") as fh:
@@ -5693,6 +5697,557 @@ def serve_main(argv=None):
 
 
 # ---------------------------------------------------------------------------
+# check-links
+# ---------------------------------------------------------------------------
+
+CHECK_LINKS_HELP = r"""
+Check that the files a book or web page points to really exist: the .css, .js,
+images, fonts and other .html files it links, and the "#places" inside them.
+
+What you can give it (several at once is fine; nothing = the current folder):
+  book.epub        looks inside the EPUB. Also checks the book's own file list
+                   and reading order, the contents page and the cover.
+  page.html        one web page (or .xhtml / .htm); links are looked up next to it
+  style.css        one style sheet (its url(...) and @import files)
+  a folder         every .epub, .html, .xhtml, .htm and .css inside it,
+                   and inside its sub-folders too (--no-subfolders = only this folder)
+
+What counts as a problem:
+  - a linked file that is missing
+  - a file that exists but with other capital letters (works on Windows, breaks on
+    phones, Linux and most web servers)
+  - a link to a "#place" that is not in that page
+  - a link that goes outside the book, or to a file on your own computer (C:\...)
+  - a link written with backslashes (\) instead of slashes (/)
+  - EPUB only: a file in the file list that is not in the book, a reading-order entry
+    that is not in the file list, a file in the book that is not in the file list
+
+Links to websites (https://...), mail and data: links are not opened, only counted.
+Scripts (.js) are checked as files, but what a script loads while running cannot be
+checked. Nothing is ever changed.
+
+Examples:
+  python booktools.py check-links book.epub
+  python booktools.py check-links
+  python booktools.py check-links "C:\Books" site/index.html
+  python booktools.py check-links my_folder --no-subfolders -v
+
+Exit code: 0 = everything is fine, 1 = problems found, 2 = could not start.
+"""
+
+LINK_HTML_SUFFIXES = {".html", ".xhtml", ".htm"}
+LINK_CSS_SUFFIXES = {".css"}
+LINK_MAX_MEMBER = 64 * 1024 * 1024   # bigger files inside a book are not read, only looked up
+LINK_MAX_PROBLEMS = 200              # per container, so a broken book cannot flood the screen
+_LINK_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)""", re.I)
+_CSS_IMPORT = re.compile(r"""@import\s+(?:"([^"]*)"|'([^']*)')""", re.I)
+_LINK_URL_ATTRS = {
+    "a": ("href",), "area": ("href",), "link": ("href",), "script": ("src",),
+    "img": ("src",), "image": ("href", "xlink:href"), "source": ("src",),
+    "audio": ("src",), "video": ("src", "poster"), "track": ("src",),
+    "iframe": ("src",), "embed": ("src",), "object": ("data",), "use": ("href", "xlink:href"),
+    "input": ("src",), "body": ("background",),
+}
+
+
+def _decode_text(data):
+    for encoding in ("utf-8-sig", "utf-16"):
+        try:
+            return data.decode(encoding)
+        except UnicodeError:
+            pass
+    return data.decode("latin-1")
+
+
+class LinkCollector(html.parser.HTMLParser):
+    """Collects (line, attribute, value) for every file reference, plus the ids on a page."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.refs = []        # (line, kind, value) kind: 'link' or 'css'
+        self.ids = set()
+        self._in_style = False
+        self._style_line = 1
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        line = self.getpos()[0]
+        for name, value in attrs:
+            if value is None:
+                continue
+            name = name.lower()
+            if name in ("id", "name") or name == "xml:id":
+                self.ids.add(value)
+            if name in _LINK_URL_ATTRS.get(tag, ()) and value.strip():
+                self.refs.append((line, "link", value.strip(), tag))
+            elif name in ("srcset", "imagesrcset") and tag in ("img", "source", "link"):
+                for piece in value.split(","):
+                    piece = piece.strip().split(None, 1)
+                    if piece:
+                        self.refs.append((line, "link", piece[0], tag))
+            elif name == "style":
+                self.refs.extend((line + n, k, v, "style") for n, k, v in css_references(value))
+        if tag == "style":
+            self._in_style = True
+            self._style_line = line
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "style":
+            self._in_style = False
+
+    def handle_startendtag(self, tag, attrs):  # <tag/> must not open a <style> block
+        self.handle_starttag(tag, attrs)
+        if tag.lower() == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if self._in_style:
+            line = self._style_line
+            self.refs.extend((line + n, k, v, "style") for n, k, v in css_references(data))
+            self._style_line += data.count("\n")
+
+
+def css_references(text):
+    """[(line offset, 'css', value)] for url(...) and @import in a style sheet."""
+    text = _CSS_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    found = []
+    for pattern in (_CSS_URL, _CSS_IMPORT):
+        for m in pattern.finditer(text):
+            value = next((g for g in m.groups() if g), "").strip()
+            if value:
+                found.append((text.count("\n", 0, m.start()), "css", value))
+    return found
+
+
+class LinkSource:
+    """Either the inside of an EPUB (names in a zip) or a folder on disk.
+
+    Files are named by a key: a zip name, or a path on disk. find() says whether a key
+    exists, and when it only exists with other capital letters, what the real name is."""
+
+    def __init__(self):
+        self.ids_cache = {}
+
+    def key_for(self, base_key, path):
+        raise NotImplementedError
+
+    def find(self, key):
+        raise NotImplementedError
+
+    def read(self, key):
+        raise NotImplementedError
+
+
+class ZipLinkSource(LinkSource):
+    def __init__(self, zf):
+        super().__init__()
+        self.zf = zf
+        self.sizes = {}
+        for info in zf.infolist():
+            if not info.filename.endswith("/"):
+                self.sizes[info.filename] = info.file_size
+        self.lower = {}
+        for name in self.sizes:
+            self.lower.setdefault(name.casefold(), name)
+
+    def key_for(self, base_key, path):
+        if path.startswith("/"):
+            joined = path.lstrip("/")
+        else:
+            joined = posixpath.join(posixpath.dirname(base_key), path)
+        parts = []
+        for part in joined.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    return None            # climbs out of the book
+                parts.pop()
+            else:
+                parts.append(part)
+        return "/".join(parts)
+
+    def find(self, key):
+        if key in self.sizes:
+            return "ok", key
+        real = self.lower.get(key.casefold())
+        if real:
+            return "case", real
+        if any(n.startswith(key.rstrip("/") + "/") for n in self.sizes):
+            return "folder", key
+        return "missing", None
+
+    def read(self, key):
+        if self.sizes.get(key, 0) > LINK_MAX_MEMBER:
+            return b""
+        try:
+            return self.zf.read(key)
+        except (KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, zlib.error):
+            return b""
+
+    def label(self, key):
+        return key
+
+
+class DiskLinkSource(LinkSource):
+    def __init__(self, root):
+        super().__init__()
+        self.root = os.path.abspath(root)     # where a link starting with "/" points
+
+    def key_for(self, base_key, path):
+        if path.startswith("/"):
+            joined = os.path.join(self.root, *path.lstrip("/").split("/"))
+        else:
+            joined = os.path.join(os.path.dirname(base_key), *path.split("/"))
+        return os.path.normpath(joined)
+
+    def find(self, key):
+        if os.path.isfile(key):
+            return self._case(key)
+        if os.path.isdir(key):
+            return "folder", key
+        return "missing", None
+
+    @staticmethod
+    def _case(key):
+        """'ok' when every part of the path has exactly the right capitals."""
+        head, tail = os.path.split(key)
+        try:
+            names = os.listdir(head or ".")
+        except OSError:
+            return "ok", key
+        if tail in names:
+            return "ok", key
+        for name in names:
+            if name.casefold() == tail.casefold():
+                return "case", os.path.join(head, name)
+        return "ok", key        # a filesystem that matched it some other way (e.g. Unicode forms)
+
+    def read(self, key):
+        try:
+            if os.path.getsize(key) > LINK_MAX_MEMBER:
+                return b""
+            with open(key, "rb") as handle:
+                return handle.read()
+        except OSError:
+            return b""
+
+    def label(self, key):
+        return key
+
+
+class LinkReport:
+    def __init__(self, name):
+        self.name = name
+        self.problems = []      # (where, text)
+        self.checked = 0
+        self.external = 0
+        self.files = 0
+        self.hidden_problems = 0
+
+    def problem(self, where, text):
+        if len(self.problems) >= LINK_MAX_PROBLEMS:
+            self.hidden_problems += 1
+        else:
+            self.problems.append((where, text))
+
+
+def _split_link(value):
+    """(path, fragment) with %20 etc. decoded and ?query removed."""
+    value = html_unescape(value)
+    path, _, fragment = value.partition("#")
+    path = path.partition("?")[0]
+    return unquote(path), unquote(fragment)
+
+
+def _page_ids(source, key):
+    if key not in source.ids_cache:
+        collector = LinkCollector()
+        try:
+            collector.feed(_decode_text(source.read(key)))
+            collector.close()
+        except Exception:
+            pass
+        source.ids_cache[key] = collector.ids
+    return source.ids_cache[key]
+
+
+def check_one_reference(source, report, base_key, line, value, ids_of_base, what=""):
+    """Look up one link found in the file base_key."""
+    where = f"{source.label(base_key)}:{line}"
+    raw = value
+    if _LINK_SCHEME.match(value):
+        if re.match(r"^[A-Za-z]:[\\/]", value):
+            report.problem(where, f"points to a file on your own computer: {raw}")
+        else:
+            report.external += 1
+        return
+    if value.startswith("//"):
+        report.external += 1
+        return
+    if "\\" in value.partition("#")[0]:
+        report.problem(where, f"uses \\ instead of / (breaks in most readers): {raw}")
+        value = value.replace("\\", "/")
+    path, fragment = _split_link(value)
+    report.checked += 1
+    if not path:                                   # "#place" in the same page
+        if fragment and not fragment.startswith(("epubcfi(", "t=")) and what in ("a", "area", "use", "image"):
+            if fragment not in ids_of_base and fragment != "top":
+                report.problem(where, f'no place named "#{fragment}" on this page')
+        return
+    target = source.key_for(base_key, path)
+    if target is None:
+        report.problem(where, f"goes outside the book: {raw}")
+        return
+    status, real = source.find(target)
+    if status == "missing":
+        report.problem(where, f"file not found: {raw}")
+        return
+    if status == "case":
+        report.problem(where, f"capital letters differ: {raw}   (real name: {posixpath.basename(real.replace(os.sep, '/'))})")
+        target = real
+    elif status == "folder":
+        for index in ("index.html", "index.htm", "index.xhtml"):
+            candidate = source.key_for(target + "/x", index) if isinstance(source, ZipLinkSource) \
+                else os.path.join(target, index)
+            if source.find(candidate)[0] != "missing":
+                return
+        if isinstance(source, DiskLinkSource):
+            return        # a folder link is fine on a web server that lists folders
+        report.problem(where, f"points to a folder, not a file: {raw}")
+        return
+    if fragment and not fragment.startswith(("epubcfi(", "t=")) \
+            and os.path.splitext(target)[1].lower() in LINK_HTML_SUFFIXES:
+        if fragment not in _page_ids(source, target):
+            report.problem(where, f'no place named "#{fragment}" in {posixpath.basename(path)}: {raw}')
+
+
+def check_document(source, report, key, kind):
+    """Check every reference inside one html/css/xml file."""
+    text = _decode_text(source.read(key))
+    report.files += 1
+    if kind == "css":
+        for line, _, value in css_references(text):
+            check_one_reference(source, report, key, line + 1, value, set(), "css")
+        return
+    collector = LinkCollector()
+    try:
+        collector.feed(text)
+        collector.close()
+    except Exception as exc:                        # damaged markup: report, keep going
+        report.problem(source.label(key), f"could not be read as a web page ({exc})")
+    source.ids_cache[key] = collector.ids
+    for line, ref_kind, value, tag in collector.refs:
+        if ref_kind == "css":
+            if value.startswith("#"):
+                continue                            # url(#filter) inside the same SVG/page
+            check_one_reference(source, report, key, line, value, collector.ids, "css")
+        else:
+            check_one_reference(source, report, key, line, value, collector.ids, tag)
+
+
+def _kind_of(name):
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix in LINK_HTML_SUFFIXES:
+        return "html"
+    if suffix in LINK_CSS_SUFFIXES:
+        return "css"
+    return None
+
+
+def check_epub_links(path):
+    report = LinkReport(path)
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        report.problem(path, f"not a readable EPUB ({exc})")
+        return report
+    with zf:
+        source = ZipLinkSource(zf)
+        # 1. where is the book's file list (.opf)?
+        opf_key = None
+        container = source.read("META-INF/container.xml")
+        if not container:
+            report.problem("META-INF/container.xml", "missing: readers cannot find the book")
+        else:
+            try:
+                root = parse_untrusted_xml(container)
+                for el in root.iter():
+                    if local(el.tag) == "rootfile" and el.get("full-path"):
+                        opf_key = unquote(el.get("full-path"))
+                        break
+            except ET.ParseError as exc:
+                report.problem("META-INF/container.xml", f"damaged ({exc})")
+        listed = set()
+        if opf_key and source.find(opf_key)[0] != "ok":
+            report.problem("META-INF/container.xml", f"book file list not found: {opf_key}")
+            opf_key = None
+        if opf_key:
+            listed |= _check_opf(source, report, opf_key)
+        # 2. every page, style sheet and the contents file
+        for name in sorted(source.sizes):
+            kind = _kind_of(name)
+            if kind:
+                check_document(source, report, name, kind)
+            elif name.lower().endswith(".ncx"):
+                _check_ncx(source, report, name)
+        # 3. files in the book that its file list does not mention
+        if opf_key:
+            for name in sorted(source.sizes):
+                if name in listed or name == opf_key or name == "mimetype" \
+                        or name.startswith("META-INF/") or name.endswith("/"):
+                    continue
+                report.problem(name, "is in the book but not in its file list")
+    return report
+
+
+def _check_opf(source, report, opf_key):
+    """Manifest and reading order. Returns the set of file names the manifest lists."""
+    listed = set()
+    try:
+        root = parse_untrusted_xml(source.read(opf_key))
+    except ET.ParseError as exc:
+        report.problem(opf_key, f"damaged ({exc})")
+        return listed
+    items = {}
+    for el in root.iter():
+        if local(el.tag) == "item" and el.get("href"):
+            items[el.get("id")] = el
+    for item_id, el in items.items():
+        href = el.get("href")
+        if _LINK_SCHEME.match(href):
+            report.external += 1
+            continue
+        path, _ = _split_link(href)
+        key = source.key_for(opf_key, path)
+        report.checked += 1
+        if key is None:
+            report.problem(opf_key, f"file list entry goes outside the book: {href}")
+            continue
+        status, real = source.find(key)
+        if status == "missing":
+            report.problem(opf_key, f"file list entry not in the book: {href}")
+        elif status == "case":
+            report.problem(opf_key, f"file list entry has other capital letters: {href}   (real name: {real})")
+            listed.add(real)
+        else:
+            listed.add(key)
+    for el in root.iter():
+        if local(el.tag) == "itemref":
+            ref = el.get("idref")
+            if ref not in items:
+                report.problem(opf_key, f'reading order mentions "{ref}", which is not in the file list')
+    for el in root.iter():
+        if local(el.tag) == "meta" and el.get("name") == "cover":
+            if el.get("content") not in items:
+                report.problem(opf_key, f'cover points to "{el.get("content")}", which is not in the file list')
+        if local(el.tag) == "reference" and el.get("href"):          # old-style guide (cover, toc)
+            path, _ = _split_link(el.get("href"))
+            key = source.key_for(opf_key, path)
+            if key is not None and not _LINK_SCHEME.match(path) and source.find(key)[0] == "missing":
+                report.problem(opf_key, f"guide entry not in the book: {el.get('href')}")
+    return listed
+
+
+def _check_ncx(source, report, key):
+    try:
+        root = parse_untrusted_xml(source.read(key))
+    except ET.ParseError as exc:
+        report.problem(key, f"damaged ({exc})")
+        return
+    report.files += 1
+    for el in root.iter():
+        if local(el.tag) == "content" and el.get("src"):
+            check_one_reference(source, report, key, 0, el.get("src"), set(), "a")
+
+
+def check_disk_links(path, root):
+    report = LinkReport(path)
+    source = DiskLinkSource(root)
+    kind = _kind_of(path)
+    if not os.path.isfile(path):
+        report.problem(path, "file not found")
+        return report
+    check_document(source, report, os.path.abspath(path), kind)
+    return report
+
+
+def _collect_link_targets(arguments, subfolders):
+    """Expand files and folders into [(kind, path, root)]; kind is 'epub', 'html' or 'css'."""
+    targets, seen = [], set()
+
+    def add(kind, path, root):
+        real = os.path.realpath(path)
+        if real not in seen:
+            seen.add(real)
+            targets.append((kind, path, root))
+
+    for arg in arguments:
+        if os.path.isdir(arg):
+            for folder, dirs, files in os.walk(arg):
+                dirs[:] = sorted((d for d in dirs if not d.startswith(".")), key=natural_key) if subfolders else []
+                for name in sorted(files, key=natural_key):
+                    if name.startswith("."):
+                        continue
+                    full = os.path.join(folder, name)
+                    if name.lower().endswith(".epub"):
+                        add("epub", full, None)
+                    elif _kind_of(name):
+                        add(_kind_of(name), full, arg)
+        elif os.path.isfile(arg):
+            if arg.lower().endswith(".epub"):
+                add("epub", arg, None)
+            elif _kind_of(arg):
+                add(_kind_of(arg), arg, os.path.dirname(os.path.abspath(arg)))
+            else:
+                warn(f"skipped (not an .epub, .html, .xhtml, .htm or .css file): {arg}")
+        else:
+            warn(f"not found: {arg}")
+    return targets
+
+
+def check_links_main(argv=None):
+    parser = argparse.ArgumentParser(prog=f"{PROG} check-links", description=CHECK_LINKS_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("paths", nargs="*", metavar="PATH",
+                        help="EPUB files, web pages, style sheets or folders (default: the current folder)")
+    parser.add_argument("--no-subfolders", action="store_true",
+                        help="for a folder: look only in the folder itself")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="also list the files that are fine")
+    args = parser.parse_args(argv)
+    paths = []
+    for p in args.paths or ["."]:
+        expanded = sorted(glob.glob(p), key=natural_key) if glob.has_magic(p) and not os.path.exists(p) else [p]
+        paths.extend(expanded or [p])
+    targets = _collect_link_targets(paths, not args.no_subfolders)
+    if not targets:
+        print("Nothing to check: no .epub, .html, .xhtml, .htm or .css files found.", file=sys.stderr)
+        return 2
+    bad = 0
+    total_problems = 0
+    for kind, path, root in targets:
+        report = check_epub_links(path) if kind == "epub" else check_disk_links(path, root)
+        count = len(report.problems) + report.hidden_problems
+        total_problems += count
+        if count:
+            bad += 1
+            print(f"\n{path}: {count} problem{'s' if count != 1 else ''}")
+            for where, text in report.problems:
+                print(f"  {where}  {text}")
+            if report.hidden_problems:
+                print(f"  ... and {report.hidden_problems} more")
+        elif args.verbose:
+            print(f"{path}: OK ({report.checked} links in {report.files} files, "
+                  f"{report.external} to websites not opened)")
+    print(f"\nChecked {len(targets)} item{'s' if len(targets) != 1 else ''}: "
+          + ("everything is fine." if not bad else f"{bad} with problems ({total_problems} in all)."))
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -5701,6 +6256,7 @@ COMMANDS = {
     "merge-pdfs": (merge_pdfs_main, "merge two or more PDF files into one (page selection, bookmarks)"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
+    "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
     "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
 }
 
