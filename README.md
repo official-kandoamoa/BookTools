@@ -41,6 +41,8 @@ python booktools.py compress book.epub
 python booktools.py compress my_folder --level strong
 python booktools.py check-links book.epub
 python booktools.py check-links my_folder
+python booktools.py metadata book.epub --title "My Book" --author "Jane Doe"
+python booktools.py reorder book.epub --show
 python booktools.py serve book.epub
 ```
 
@@ -116,6 +118,7 @@ python booktools.py compress --check-config       (says whether the file is vali
 | `unlock-pdfs` | the **folder** for the unlocked copies (default `./unlocked_pdfs`). |
 | `rename-epubs` | the **folder** to save renamed copies in (default: rename in place). |
 | `validate`, `check-links` | a text **file** that also gets the report. |
+| `metadata`, `reorder` | save a changed **copy** (a file name, or a folder) instead of changing the file itself. |
 
 ### No nesting (`--flat`)
 By default a merged book has one contents entry per book, with that book's chapters inside it. `--flat` (also written `--no-nesting`, `--flat-toc` for EPUBs, `--keep-bookmarks-only` for PDFs) lists all chapters on one level, so an extra single-chapter file is treated exactly like the chapters of the other books. For EPUBs it also leaves out the generated cover, description and details pages, because those belong to a book entry.
@@ -130,3 +133,30 @@ For example, one command replaces a shell loop that merges each sub-folder and c
 python booktools.py merge-pdfs --each-folder --ignore compiled_and_compressed --compress balanced -y
 ```
 
+### Seeing and changing a book's details (`metadata`)
+```
+python booktools.py metadata "My Book.epub"                          # show title, author, publisher, cover ...
+python booktools.py metadata "My Book.epub" --title "My Book" --author "Jane Doe" --series "The Saga" --series-index 2
+python booktools.py metadata "My Book.epub" --cover cover.jpg         # replace the cover, or add one
+python booktools.py metadata "My Book.epub" --edit                    # asks for every detail, one by one
+python booktools.py metadata Saga -y --publisher "Acme"               # every book in a folder
+```
+- Details you can set: `--title --author --publisher --language --description --date --subject --rights --series --series-index --isbn --cover`, and `--clear DETAIL` removes one. Repeat `--author` / `--subject` for several.
+- With nothing to change, the details are only shown. A change is saved in the file itself after a safety copy `name.epub.bak` is made next to it (`--no-backup` skips it; `-o` saves a changed copy instead; `--dry-run` only shows what would change). Pictures, text and layout are never touched. Changing several files at once asks once first (`-y` skips that).
+- PDFs: `--description` is the PDF's Subject and `--subject` its keywords; `--creator` and `--producer` exist only for PDFs, while publisher, date, rights, series, ISBN and cover are EPUB-only and are skipped with a note. A locked PDF is not changed (use `unlock-pdfs` first) but can be shown with `--password`.
+
+### Moving chapters and books around (`reorder`)
+```
+python booktools.py reorder "Saga.epub" --show                      # the numbered list of chapters
+python booktools.py reorder "Saga.epub"                             # asks for your moves, one by one
+python booktools.py reorder "Saga.epub" --do "move 9 before 1" --do "move 12,13 into 5"
+python booktools.py reorder "Saga.epub" --plan moves.txt            # the same moves, one per line
+python booktools.py reorder "Report.pdf" --pages --do "move 10-12 before 1"
+```
+Every entry has a fixed number that does not change while you move things. The moves: `move 5 before|after 2`, `move 5 into 2` (last inside it, `first` for the start), `move 5 out` (out of its parent, right behind it), `move 5 root`, `up` / `down` / `top` / `bottom`, `indent` / `outdent`, `rename 5 New title`, and several at once with `5,7,10-12`. Moving something takes everything inside it along, so a whole book moves with its chapters, and a chapter can be moved into another book. In the question mode you can also type `list`, `undo`, `done` (save) and `quit`.
+- **EPUB**: the contents list is rewritten (both the `nav` and the `.ncx` file) and the reading order follows it; `--toc-only` changes only the contents list.
+- **PDF**: bookmarks and the pages they own move together (pages before the first bookmark stay in front); `--pages` moves single pages instead and the bookmarks follow their pages. Links between pages and page labels are not carried over to the rearranged copy.
+- A safety copy `name.bak` is made before the file changes (`--no-backup`, `-o` and `--dry-run` work as in `metadata`).
+
+### Choosing the order of the files before a merge
+`merge-epubs` and `merge-pdfs` accept `--arrange` (move the files around yourself, or `drop 3` to leave one out) and `--order-file order.txt` (file names, one per line, in the order you want; names it does not list follow in their usual order). To put books under a common parent or group, merge them and use `reorder` afterwards.

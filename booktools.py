@@ -351,9 +351,12 @@ def announce_files(files, expanded, args):
     """Show the order the files will be merged in (when they came from a folder, or with --dry-run).
 
     Returns an exit code if the run should stop here (--dry-run, or the answer was 'no'), else None."""
-    if not (expanded or args.dry_run):
+    manual = getattr(args, "manual_order", False)
+    if not (expanded or args.dry_run or manual):
         return None
-    if expanded:
+    if manual:
+        print(f"{len(files)} files, in the order you chose:")
+    elif expanded:
         how = ("sorted by name, numbers counted as numbers (part 2 before part 10)" if args.sort == "natural"
                else "sorted by name, letter by letter (part 10 before part 2)")
         print(f"{len(files)} files, {how}{', last to first' if args.reverse else ''}:")
@@ -364,7 +367,7 @@ def announce_files(files, expanded, args):
     if args.dry_run:
         print("(preview only - nothing was merged)")
         return 0
-    if expanded and not getattr(args, "no_confirm", False) and ask_yes_no("Continue?", True, answer_mode(args)) is False:
+    if (expanded or manual) and not getattr(args, "no_confirm", False) and ask_yes_no("Continue?", True, answer_mode(args)) is False:
         print("Stopped: nothing was merged.", file=sys.stderr)
         return 1
     return None
@@ -384,6 +387,12 @@ def add_folder_options(parser):
                         help="batch mode: every sub-folder of the folder you name (or of the current folder) is merged "
                              "into its own file, named after the folder (Saga/ -> Saga.epub). With this, -o names the "
                              "FOLDER the results go to (default: the folder you named), and -t/-a/-d cannot be used")
+    parser.add_argument("--arrange", action="store_true",
+                        help="before merging, choose the order of the files yourself: move them around, or leave some "
+                             "out (needs a terminal; type 'help' there for the moves)")
+    parser.add_argument("--order-file", metavar="FILE",
+                        help="a text file with the file names in the order you want, one per line (files it does not "
+                             "name follow in their usual order); the same as --arrange without the questions")
     parser.add_argument("--compress", metavar="LEVEL", choices=tuple(COMPRESS_LEVELS),
                         help="after merging, also make a smaller copy with the compress command, at this level "
                              "(safe, balanced or strong); the copy is saved next to the merged file as name.small.ext")
@@ -1846,6 +1855,8 @@ def merge_each_folder(args, parser, extension, run):
     for name, flag in (("title", "-t"), ("author", "-a"), ("description", "-d")):
         if getattr(args, name, None):
             parser.error(f"{flag} cannot be used with --each-folder: each result is named after its folder")
+    if getattr(args, "arrange", False) or getattr(args, "order_file", None):
+        parser.error("--arrange and --order-file choose the order of one set of files, so they cannot be used with --each-folder")
     out_dir = args.output or root
     if out_dir.lower().endswith(extension):
         parser.error(f"with --each-folder, -o names the folder the results go to, not a file ({out_dir})")
@@ -1970,6 +1981,10 @@ def merge_epubs_run(args, parser):
     except ValueError as exc:
         parser.error(str(exc))
     ignore.report()
+    try:
+        inputs = arrange_files(inputs, args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if len(inputs) < 2:
         parser.error(f"need at least two EPUB files to merge, but found {len(inputs)}. Name the files, or give "
                      f"the folder they are in (with nothing named, the current folder is used)")
@@ -2261,6 +2276,10 @@ def merge_pdfs_run(args, parser):
     except ValueError as exc:
         parser.error(str(exc))
     ignore.report()
+    try:
+        inputs = arrange_files(inputs, args, lambda f: split_selection(f)[0])
+    except ValueError as exc:
+        parser.error(str(exc))
     if len(inputs) < 2:
         parser.error(f"need at least two PDF files to merge, but found {len(inputs)}. Name the files, or give "
                      f"the folder they are in (with nothing named, the current folder is used)")
@@ -5691,7 +5710,7 @@ GENERAL_KEYS = ('auto_apply_custom_settings', 'answer')
 
 # Names accepted for a section (after lower-casing and '_' -> '-').
 SECTION_NAMES = ('general', 'merge-epubs', 'merge-pdfs', 'unlock-pdfs', 'rename-epubs', 'compress',
-                 'check-links', 'validate', 'serve')
+                 'check-links', 'validate', 'metadata', 'reorder', 'serve')
 SECTION_ALIASES = {'server': 'serve'}
 
 # Options that are never read from the settings file: the file-related ones, the answers (use "answer"
@@ -5954,7 +5973,8 @@ def settings_parsers():
     return {'merge-epubs': build_merge_epubs_parser(), 'merge-pdfs': build_merge_pdfs_parser(),
             'unlock-pdfs': unlock_build_parser(), 'rename-epubs': build_rename_epubs_parser(),
             'compress': build_compress_parser(), 'check-links': build_check_links_parser(),
-            'validate': build_validate_parser()}
+            'validate': build_validate_parser(), 'metadata': build_metadata_parser(),
+            'reorder': build_reorder_parser()}
 
 
 def parse_with_settings(parser, command, argv):
@@ -8310,6 +8330,1596 @@ def validate_run(args, ap) -> int:
 
 
 # ---------------------------------------------------------------------------
+# metadata: see and change the details of EPUBs and PDFs
+# ---------------------------------------------------------------------------
+
+class EditError(Exception):
+    """Something that stops the edit of one file; the message says what, in plain words."""
+
+
+ZIP_PROBLEMS = (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, zlib.error)
+OPF_ROLE = "{http://www.idpf.org/2007/opf}role"
+EPUB_TEXT_FIELDS = ("title", "publisher", "language", "description", "date", "rights")
+PDF_KEYS = {"title": "/Title", "author": "/Author", "description": "/Subject", "subject": "/Keywords",
+            "creator": "/Creator", "producer": "/Producer"}
+METADATA_CLEARABLE = ("author", "publisher", "description", "date", "subject", "rights", "series", "isbn",
+                      "creator", "producer", "title")
+METADATA_HELP = r"""
+metadata: see and change the details of EPUB and PDF files (title, author, publisher, cover ...).
+
+Examples
+    python booktools.py metadata "My Book.epub"                      # just show the details
+    python booktools.py metadata "My Book.epub" --title "My Book" --author "Jane Doe"
+    python booktools.py metadata Saga --series "The Saga" --publisher "Acme"   # every book in the folder
+    python booktools.py metadata "My Book.epub" --cover cover.jpg    # new cover picture (or add one)
+    python booktools.py metadata "My Book.epub" --edit               # asks for each detail, one by one
+    python booktools.py metadata scan.pdf --title "Report 2026" --subject report --subject finance
+    python booktools.py metadata "My Book.epub" --clear publisher    # remove a detail
+
+With nothing to change the details are only shown. A change is saved in the same file, after a safety copy
+named "file.epub.bak" is made next to it (--no-backup skips the copy; -o saves a changed copy elsewhere
+instead). Pictures, text and layout are never touched.
+
+In PDFs: --description is the "Subject" of the PDF and --subject (repeatable) are its keywords;
+--publisher, --date, --rights, --series, --isbn and --cover only exist in EPUBs and are skipped for PDFs.
+--creator and --producer (the program that made the file) only exist in PDFs.
+Locked PDFs are not changed (remove the lock first with unlock-pdfs); they can still be shown with --password.
+"""
+EDIT_FIELDS_EPUB = (("title", "Title"), ("author", "Author(s), separated by ;"), ("publisher", "Publisher"),
+                    ("language", "Language code (en, fr ...)"), ("description", "Description"),
+                    ("date", "Date"), ("subject", "Subjects, separated by ;"), ("rights", "Rights"),
+                    ("series", "Series"), ("series_index", "Number in the series"), ("isbn", "ISBN"))
+EDIT_FIELDS_PDF = (("title", "Title"), ("author", "Author"), ("description", "Subject"),
+                   ("subject", "Keywords, separated by ;"), ("creator", "Created with"),
+                   ("producer", "Producer"), ("language", "Language code (en, fr ...)"))
+LIST_FIELDS = ("author", "subject")
+
+
+def rewrite_zip(src, dst, changes=None, additions=None, drop=()):
+    """Copy a zip file to `dst`, with some members replaced (`changes`: {name: bytes}), added (`additions`) or
+    left out (`drop`). The mimetype member stays first and every other member keeps its date and storage."""
+    changes, additions = changes or {}, additions or {}
+    seen = set()
+    try:
+        with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as out:
+            infos = sorted(zin.infolist(), key=lambda i: i.filename != "mimetype")
+            for info in infos:
+                name = info.filename
+                if name in seen or name in drop:
+                    continue
+                seen.add(name)
+                data = changes[name] if name in changes else zin.read(info)
+                member = zipfile.ZipInfo(name, date_time=info.date_time)
+                member.external_attr = info.external_attr
+                member.compress_type = zipfile.ZIP_STORED if name == "mimetype" else info.compress_type
+                out.writestr(member, data)
+            for name, data in additions.items():
+                if name not in seen:
+                    member = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+                    member.external_attr = 0o644 << 16
+                    member.compress_type = zipfile.ZIP_DEFLATED
+                    out.writestr(member, data)
+    except ZIP_PROBLEMS as exc:
+        raise EditError(f"cannot read the book ({exc})")
+
+
+def edit_destination(path, output, count):
+    """(where the changed file goes, whether that is the file itself) for -o: a folder, or a file name."""
+    if not output:
+        return path, True
+    if count == 1 and output.lower().endswith((".epub", ".pdf")):
+        if os.path.splitext(output)[1].lower() != os.path.splitext(path)[1].lower():
+            raise EditError(f"-o {output}: the name must end in {os.path.splitext(path)[1]} like the input")
+        final = output
+    else:
+        final = os.path.join(output, os.path.basename(path))
+    return (path, True) if same_file(final, path) else (final, False)
+
+
+def prepare_destination(path, final, in_place, mode):
+    """Make the folder of a copy and settle an existing copy; returns False when told not to overwrite."""
+    if in_place:
+        return True
+    folder = os.path.dirname(os.path.abspath(final))
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as exc:
+        raise EditError(f"cannot create the folder {folder}: {exc.strerror or exc}")
+    if os.path.exists(final):
+        answer = ask_yes_no(f"{final} already exists. Overwrite?", False, mode)
+        if answer is None:
+            raise EditError(f"{final} already exists - choose another name with -o, or use -y to overwrite")
+        return answer
+    return True
+
+
+def commit_edit(tmp, src, final, in_place, backup):
+    """Put the finished temporary file in place; returns the name of the safety copy (or '')."""
+    saved = ""
+    if in_place:
+        if backup:
+            saved = src + ".bak"
+            number = 2
+            while os.path.exists(saved):
+                saved = f"{src}.bak{number}"
+                number += 1
+            shutil.copy2(src, saved)
+        os.replace(tmp, src)
+    else:
+        os.replace(tmp, final)
+    return saved
+
+
+# --------------------------------------------------------------------------- reading EPUB details
+
+def epub_package(zf):
+    """(opf path, opf bytes, opf root element) of an open EPUB."""
+    try:
+        container = parse_xml(zf.read("META-INF/container.xml"))
+    except KeyError:
+        raise EditError("not an EPUB: META-INF/container.xml is missing")
+    except ET.ParseError as exc:
+        raise EditError(f"the book's container.xml is damaged ({exc})")
+    opf_path = next((unquote(e.get("full-path")) for e in container.iter()
+                     if local(e.tag) == "rootfile" and e.get("full-path")), None)
+    if not opf_path or opf_path not in zf.namelist():
+        raise EditError("the book's package (.opf) file is missing")
+    raw = zf.read(opf_path)
+    try:
+        return opf_path, raw, parse_xml(raw)
+    except ET.ParseError as exc:
+        raise EditError(f"the book's package (.opf) file is damaged ({exc})")
+
+
+def _plain(el):
+    return " ".join("".join(el.itertext()).split())
+
+
+def epub_details(root):
+    """The details of a book from its package element, as a dict."""
+    meta = next((c for c in root if local(c.tag) == "metadata"), None)
+    if meta is None:
+        raise EditError("the book's package file has no <metadata> section")
+    info = {k: [] for k in ("title", "author", "publisher", "language", "description", "date", "subject",
+                            "rights", "isbn", "identifier", "other_people")}
+    info.update(series="", series_index="", cover="", version=root.get("version", ""))
+    roles, positions, collections, types = {}, {}, {}, {}
+    for el in meta:
+        if local(el.tag) != "meta":
+            continue
+        ref = (el.get("refines") or "").lstrip("#")
+        prop = el.get("property")
+        if prop == "role" and ref:
+            roles[ref] = _plain(el)
+        elif prop == "group-position" and ref:
+            positions[ref] = _plain(el)
+        elif prop == "collection-type" and ref:
+            types[ref] = _plain(el)
+        elif prop == "belongs-to-collection" and el.get("id"):
+            collections[el.get("id")] = _plain(el)
+        elif el.get("name") == "calibre:series":
+            info["series"] = el.get("content", "")
+        elif el.get("name") == "calibre:series_index":
+            info["series_index"] = el.get("content", "")
+    for el in meta:
+        tag, text = local(el.tag), _plain(el)
+        if not text:
+            continue
+        if tag == "creator" or tag == "contributor":
+            role = el.get(OPF_ROLE) or el.get("role") or roles.get(el.get("id"), "")
+            if tag == "creator" and role in ("", "aut"):
+                info["author"].append(text)
+            else:
+                info["other_people"].append(f"{text} ({role or tag})")
+        elif tag == "identifier":
+            info["identifier"].append(text)
+            if normalize_isbn(text, el.get(f"{{{NS_OPF}}}scheme") or el.get("scheme") or ""):
+                info["isbn"].append(text)
+        elif tag in info:
+            info[tag].append(text)
+    if not info["series"] and collections:
+        wanted = [i for i in collections if types.get(i, "series") == "series"] or list(collections)
+        info["series"] = collections[wanted[0]]
+        info["series_index"] = positions.get(wanted[0], "")
+    cover = epub_cover_item(root)
+    info["cover"] = cover.get("href", "") if cover is not None else ""
+    return info
+
+
+def epub_cover_item(root):
+    """The manifest <item> of the cover picture, or None."""
+    manifest = next((c for c in root if local(c.tag) == "manifest"), None)
+    if manifest is None:
+        return None
+    items = [i for i in manifest if local(i.tag) == "item"]
+    for item in items:
+        if "cover-image" in (item.get("properties") or "").split():
+            return item
+    meta = next((c for c in root if local(c.tag) == "metadata"), None)
+    for el in (meta if meta is not None else []):
+        if local(el.tag) == "meta" and el.get("name") == "cover" and el.get("content"):
+            for item in items:
+                if item.get("id") == el.get("content") and (item.get("media-type") or "").startswith("image/"):
+                    return item
+    return None
+
+
+def show_text(values, limit=300):
+    text = "; ".join(values) if isinstance(values, (list, tuple)) else str(values or "")
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
+
+
+def epub_rows(info):
+    rows = [("Title", show_text(info["title"])), ("Author", show_text(info["author"])),
+            ("Publisher", show_text(info["publisher"])), ("Language", show_text(info["language"])),
+            ("Date", show_text(info["date"])), ("Subjects", show_text(info["subject"])),
+            ("Description", show_text(info["description"])), ("Rights", show_text(info["rights"])),
+            ("Series", info["series"] + (f" #{info['series_index']}" if info["series"] and info["series_index"] else "")),
+            ("ISBN", show_text([normalize_isbn(v, "ISBN") or v for v in info["isbn"]]).replace("urn:isbn:", "")),
+            ("Others", show_text(info["other_people"])), ("Cover", info["cover"]),
+            ("EPUB version", info["version"])]
+    return rows
+
+
+# --------------------------------------------------------------------------- changing EPUB details
+
+def _tag_pattern(prefix, name):
+    return re.compile(r"<%s%s\b([^>]*?)(?:/>|>(.*?)</%s%s\s*>)" % (re.escape(prefix), name, re.escape(prefix), name), re.S)
+
+
+def _id_of(attrs):
+    found = re.search(r"""\bid\s*=\s*["']([^"']+)["']""", attrs)
+    return found.group(1) if found else None
+
+
+def _tidy(inner):
+    return re.sub(r"\n[ \t]*(?=\n)", "", inner)
+
+
+def _append(inner, markup):
+    """Add `markup` at the end of the metadata, indented like the lines already there."""
+    body = inner.rstrip()
+    tail = inner[len(body):] or "\n"
+    first = re.match(r"\s*", inner).group()
+    indent = first if "\n" in first else "\n    "
+    return body + indent + markup + tail
+
+
+def _make(prefix, name, value, attrs=""):
+    return f"<{prefix}{name}{attrs}>{escape(value)}</{prefix}{name}>"
+
+
+def _drop_refines(inner, ids):
+    for item in ids:
+        inner = re.sub(r"""<meta\b[^>]*\brefines\s*=\s*["']#%s["'][^>]*?(?:/>|>.*?</meta\s*>)""" % re.escape(item),
+                       "", inner, flags=re.S)
+    return _tidy(inner)
+
+
+def _set_single(inner, prefix, name, value):
+    """One element (title, publisher ...) set to `value`, or removed when `value` is empty."""
+    matches = list(_tag_pattern(prefix, name).finditer(inner))
+    if not matches:
+        return (_append(inner, _make(prefix, name, value)) if value else inner), []
+    gone = []
+    for n in range(len(matches) - 1, -1, -1):
+        m = matches[n]
+        if n == 0 and value:
+            attrs = m.group(1).rstrip("/").rstrip()
+            inner = inner[:m.start()] + _make(prefix, name, value, attrs) + inner[m.end():]
+        else:
+            if _id_of(m.group(1)):
+                gone.append(_id_of(m.group(1)))
+            inner = inner[:m.start()] + inner[m.end():]
+    return _tidy(inner), gone
+
+
+def _set_many(inner, prefix, name, values, keep=None, plain_attrs=""):
+    """All elements of one kind (subjects, authors) replaced by `values`; `keep(attrs)` spares some of them."""
+    matches = [m for m in _tag_pattern(prefix, name).finditer(inner) if not (keep and keep(m.group(1)))]
+    slot = "\x00SLOT\x00"
+    gone = []
+    for n in range(len(matches) - 1, -1, -1):
+        m = matches[n]
+        if _id_of(m.group(1)):
+            gone.append(_id_of(m.group(1)))
+        inner = inner[:m.start()] + (slot if n == 0 else "") + inner[m.end():]
+    markup = [_make(prefix, name, v, plain_attrs) for v in values]
+    if slot in inner:
+        first = re.match(r"\s*", inner).group()
+        indent = first if "\n" in first else "\n    "
+        inner = inner.replace(slot, indent.join(markup))
+    else:
+        for item in markup:
+            inner = _append(inner, item)
+    return _tidy(inner), gone
+
+
+def _set_series(inner, series, index, epub3):
+    """Series name and number as Calibre writes them (and as EPUB 3 collections too, in an EPUB 3 book)."""
+    gone = []
+    for m in list(re.finditer(r"""<meta\b[^>]*\bproperty\s*=\s*["']belongs-to-collection["'][^>]*>.*?</meta\s*>""",
+                              inner, re.S)):
+        if _id_of(m.group(0)):
+            gone.append(_id_of(m.group(0)))
+    inner = re.sub(r"""<meta\b[^>]*\bproperty\s*=\s*["']belongs-to-collection["'][^>]*>.*?</meta\s*>""", "", inner,
+                   flags=re.S)
+    inner = re.sub(r"""<meta\b[^>]*\bname\s*=\s*["']calibre:series(?:_index)?["'][^>]*?(?:/>|>\s*</meta\s*>)""", "",
+                   inner, flags=re.S)
+    inner = _drop_refines(inner, gone)
+    if series:
+        inner = _append(inner, f'<meta name="calibre:series" content={quoteattr(series)}/>')
+        if index:
+            inner = _append(inner, f'<meta name="calibre:series_index" content={quoteattr(index)}/>')
+        if epub3:
+            ident = "booktools-series"
+            inner = _append(inner, f'<meta property="belongs-to-collection" id="{ident}">{escape(series)}</meta>')
+            inner = _append(inner, f'<meta refines="#{ident}" property="collection-type">series</meta>')
+            if index:
+                inner = _append(inner, f'<meta refines="#{ident}" property="group-position">{escape(index)}</meta>')
+    return _tidy(inner)
+
+
+def _set_isbn(inner, prefix, text, isbn):
+    """Replace the ISBN identifiers (never the one the book is identified by) with `isbn`, or just remove them."""
+    unique_id = re.search(r"""unique-identifier\s*=\s*["']([^"']+)["']""", text)
+    unique_id = unique_id.group(1) if unique_id else None
+    gone = []
+    for m in reversed(list(_tag_pattern(prefix, "identifier").finditer(inner))):
+        scheme = re.search(r"""scheme\s*=\s*["']([^"']*)["']""", m.group(1))
+        if normalize_isbn(" ".join((m.group(2) or "").split()), scheme.group(1) if scheme else "") \
+                and _id_of(m.group(1)) != unique_id:
+            if _id_of(m.group(1)):
+                gone.append(_id_of(m.group(1)))
+            inner = inner[:m.start()] + inner[m.end():]
+    inner = _tidy(_drop_refines(inner, gone))
+    if isbn:
+        inner = _append(inner, _make(prefix, "identifier", isbn))
+    return inner
+
+
+def _is_author(attrs, roles):
+    role = re.search(r"""\brole\s*=\s*["']([^"']*)["']""", attrs)
+    role = role.group(1) if role else roles.get(_id_of(attrs) or "", "")
+    return role in ("", "aut")
+
+
+def edit_opf(text, root, changes):
+    """The package file text with `changes` applied; returns (new text, [what was skipped])."""
+    found = re.search(r"(<(?:[\w.-]+:)?metadata\b[^>]*?(?<!/)>)(.*?)(</(?:[\w.-]+:)?metadata\s*>)", text, re.S)
+    if not found:
+        raise EditError("the book's package file has no <metadata> section")
+    head, inner, tail = found.group(1), found.group(2), found.group(3)
+    dc = re.search(r"""xmlns:([\w.-]+)\s*=\s*["']%s["']""" % re.escape(NS_DC), text)
+    if dc:
+        prefix = dc.group(1) + ":"
+    else:
+        prefix = "dc:"
+        head = head[:-1] + f' xmlns:dc="{NS_DC}">'
+    epub3 = (root.get("version") or "2").startswith("3")
+    has_opf_ns = bool(re.search(r"""xmlns:opf\s*=""", text))
+    roles = {}
+    meta = next((c for c in root if local(c.tag) == "metadata"), None)
+    for el in (meta if meta is not None else []):
+        if local(el.tag) == "meta" and el.get("property") == "role" and el.get("refines"):
+            roles[el.get("refines").lstrip("#")] = _plain(el)
+    notes = []
+    for name in EPUB_TEXT_FIELDS:
+        if name in changes:
+            if name == "title" and not changes[name]:
+                raise EditError("an EPUB needs a title, so it cannot be removed")
+            if name == "language":
+                if not changes[name]:
+                    raise EditError("an EPUB needs a language, so it cannot be removed")
+                if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]+)*", changes[name]):
+                    raise EditError(f"'{changes[name]}' is not a language code (use something like en, fr or pt-BR)")
+            inner, gone = _set_single(inner, prefix, name, changes[name])
+            inner = _drop_refines(inner, gone)
+    if "author" in changes:
+        role = ' opf:role="aut"' if has_opf_ns and not epub3 else ""
+        inner, gone = _set_many(inner, prefix, "creator", changes["author"], keep=lambda a: not _is_author(a, roles),
+                                plain_attrs=role)
+        inner = _drop_refines(inner, gone)
+    if "subject" in changes:
+        inner, gone = _set_many(inner, prefix, "subject", changes["subject"])
+        inner = _drop_refines(inner, gone)
+    if "isbn" in changes:
+        value = changes["isbn"]
+        if value:
+            value = normalize_isbn(value, "ISBN")
+            if not value:
+                raise EditError(f"'{changes['isbn']}' does not look like an ISBN (10 or 13 digits)")
+        inner = _set_isbn(inner, prefix, text, value)
+    if "series" in changes or "series_index" in changes:
+        current = epub_details(root)
+        series = changes["series"] if "series" in changes else current["series"]
+        index = changes["series_index"] if "series_index" in changes else current["series_index"]
+        if not series and index:
+            raise EditError("a number in the series needs a series name (--series)")
+        inner = _set_series(inner, series, index or "", epub3)
+    if epub3:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        modified = re.compile(r"""(<meta\b[^>]*\bproperty\s*=\s*["']dcterms:modified["'][^>]*>)[^<]*(</meta\s*>)""")
+        if modified.search(inner):
+            inner = modified.sub(lambda m: m.group(1) + stamp + m.group(2), inner, count=1)
+        else:
+            inner = _append(inner, f'<meta property="dcterms:modified">{stamp}</meta>')
+    return text[:found.start()] + head + inner + tail + text[found.end():], notes
+
+
+def _image_for(old_media, data, mode):
+    """The bytes of a new cover in the picture format the book already uses (converted when needed)."""
+    kind = sniff_image(data)
+    if kind not in ("png", "jpeg", "gif", "webp", "avif"):
+        raise EditError("the cover file is not a picture this tool knows (use a JPG or PNG)")
+    wanted = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif"}.get(old_media)
+    if kind in ("webp", "avif"):
+        answer = ask_yes_no(f"The cover is a {kind.upper()} picture, which many readers cannot show. "
+                            f"Convert it to {'PNG' if wanted in (None, 'png') else 'JPG'}?", True, mode)
+        if not answer:
+            raise EditError("the cover was not changed (use a JPG or PNG file)")
+    elif wanted in (None, kind):
+        return data, kind
+    target = "jpg" if wanted == "jpeg" else "png"
+    try:
+        new, media = convert_image(data, kind, target)
+    except Exception as exc:
+        raise EditError(f"the cover must be converted to {target.upper()} but that failed ({exc}); "
+                        f"Pillow (pip install pillow) is needed for that")
+    return new, "jpeg" if media == "image/jpeg" else "png"
+
+
+def edit_epub(src, dst, changes, cover_file=None, mode=None):
+    """Write a copy of an EPUB with new details; returns notes about what was done."""
+    notes = []
+    try:
+        zf = zipfile.ZipFile(src)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise EditError(f"not a readable EPUB ({exc})")
+    with zf:
+        opf_path, raw, root = epub_package(zf)
+        text = raw.decode("utf-8-sig", "replace")
+        text, _ = edit_opf(text, root, changes)
+        replace, add = {}, {}
+        if cover_file:
+            try:
+                with open(cover_file, "rb") as fh:
+                    picture = fh.read()
+            except OSError as exc:
+                raise EditError(f"cannot read the cover file {cover_file} ({exc.strerror or exc})")
+            old = epub_cover_item(root)
+            folder = posixpath.dirname(opf_path)
+            if old is not None:
+                data, _kind = _image_for(old.get("media-type"), picture, mode)
+                target = posixpath.normpath(posixpath.join(folder, unquote(old.get("href", ""))))
+                replace[target] = data
+                notes.append("cover picture replaced")
+            else:
+                data, kind = _image_for(None, picture, mode)
+                extension = {"jpeg": "jpg"}.get(kind, kind)
+                names = set(zf.namelist())
+                target, number = posixpath.join(folder, f"images/cover.{extension}"), 2
+                while target in names:
+                    target = posixpath.join(folder, f"images/cover-{number}.{extension}")
+                    number += 1
+                href = posixpath.relpath(target, folder or ".")
+                ids = set(re.findall(r"""\bid\s*=\s*["']([^"']+)["']""", text))
+                item_id = "cover-image"
+                while item_id in ids:
+                    item_id += "-x"
+                props = ' properties="cover-image"' if (root.get("version") or "").startswith("3") else ""
+                item = f'<item id="{item_id}" href={quoteattr(quote(href))} media-type="image/{kind}"{props}/>'
+                text, count = re.subn(r"(</(?:[\w.-]+:)?manifest\s*>)", lambda m: "  " + item + "\n  " + m.group(1),
+                                      text, count=1)
+                if not count:
+                    raise EditError("the book's package file has no <manifest> section")
+                text = re.sub(r"(</(?:[\w.-]+:)?metadata\s*>)",
+                              lambda m: f'  <meta name="cover" content="{item_id}"/>\n  ' + m.group(1), text, count=1)
+                add[target] = data
+                notes.append("cover picture added")
+        replace[opf_path] = text.encode("utf-8")
+        try:
+            parse_xml(replace[opf_path])
+        except ET.ParseError as exc:
+            raise EditError(f"the changed package file would be broken ({exc}); nothing was saved")
+    rewrite_zip(src, dst, replace, add)
+    return notes
+
+
+# --------------------------------------------------------------------------- PDF details
+
+def open_pdf_reader(path, passwords):
+    """(reader, locked) of a PDF; a locked one is opened with a password given, or EditError."""
+    require_pypdf()
+    try:
+        reader = PdfReader(path)
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise EditError(f"cannot be opened as a PDF ({exc})")
+    locked = bool(reader.is_encrypted)
+    if locked and not any(reader.decrypt(pw) for pw in [""] + list(passwords or [])):
+        raise EditError("the PDF is password protected" + ("; none of the passwords given fits" if passwords
+                                                           else " (use --password to look inside)"))
+    return reader, locked
+
+
+def pdf_details(reader):
+    meta = reader.metadata or {}
+
+    def get(key):
+        value = meta.get(key)
+        return str(value).strip() if value is not None else ""
+    info = {"title": get("/Title"), "author": get("/Author"), "description": get("/Subject"),
+            "subject": get("/Keywords"), "creator": get("/Creator"), "producer": get("/Producer"),
+            "created": get("/CreationDate"), "modified": get("/ModDate"), "pages": len(reader.pages)}
+    try:
+        info["language"] = str(reader.trailer["/Root"].get("/Lang") or "")
+    except Exception:
+        info["language"] = ""
+    info["extra"] = {k[1:]: str(v) for k, v in meta.items() if k not in PDF_KEYS.values()
+                     and k not in ("/CreationDate", "/ModDate", "/Trapped")}
+    return info
+
+
+def pdf_date(text):
+    """'D:20260102030405+01'00'' -> '2026-01-02 03:04:05'."""
+    found = re.match(r"D:(\d{4})(\d\d)?(\d\d)?(\d\d)?(\d\d)?(\d\d)?", text or "")
+    if not found:
+        return text or ""
+    year, month, day, hour, minute, sec = found.groups()
+    out = f"{year}-{month or '01'}-{day or '01'}"
+    return out + (f" {hour}:{minute or '00'}:{sec or '00'}" if hour else "")
+
+
+def pdf_rows(info):
+    rows = [("Title", info["title"]), ("Author", info["author"]), ("Subject", info["description"]),
+            ("Keywords", info["subject"]), ("Created with", info["creator"]), ("Producer", info["producer"]),
+            ("Language", info["language"]), ("Created", pdf_date(info["created"])),
+            ("Changed", pdf_date(info["modified"])), ("Pages", str(info["pages"]))]
+    rows += [(k, show_text(v, 120)) for k, v in info["extra"].items()]
+    return rows
+
+
+def edit_pdf(src, dst, reader, changes):
+    """Write a copy of a PDF with new details; returns notes about what was done."""
+    from pypdf.generic import NameObject, TextStringObject
+    writer = PdfWriter(clone_from=reader)
+    info = writer._info
+    for field_name, key in PDF_KEYS.items():
+        if field_name not in changes:
+            continue
+        value = changes[field_name]
+        if isinstance(value, list):
+            value = ", ".join(value)
+        if value:
+            info[NameObject(key)] = TextStringObject(value)
+        elif NameObject(key) in info:
+            del info[NameObject(key)]
+    if "language" in changes:
+        root = writer._root_object
+        if changes["language"]:
+            root[NameObject("/Lang")] = TextStringObject(changes["language"])
+        elif "/Lang" in root:
+            del root["/Lang"]
+    info[NameObject("/ModDate")] = TextStringObject(time.strftime("D:%Y%m%d%H%M%SZ", time.gmtime()))
+    notes = []
+    if "/Metadata" in writer._root_object:
+        del writer._root_object[NameObject("/Metadata")]       # an old XMP copy would disagree with the new details
+        notes.append("the old XMP details block was removed so it cannot disagree")
+    try:
+        with open(dst, "wb") as fh:
+            writer.write(fh)
+    except OSError as exc:
+        raise EditError(f"cannot write the file ({exc.strerror or exc})")
+    return notes
+
+
+def verify_pdf_pages(dst, pages):
+    try:
+        check = PdfReader(dst)
+        if len(check.pages) != pages:
+            raise EditError("the changed PDF lost pages, so it was not kept")
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise EditError(f"the changed PDF is damaged ({exc}), so it was not kept")
+
+
+# --------------------------------------------------------------------------- the command
+
+def build_metadata_parser():
+    """The command line of metadata (also used to build the settings file)."""
+    parser = argparse.ArgumentParser(prog=f"{PROG} metadata", description=METADATA_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser)
+    parser.add_argument("paths", nargs="*", metavar="PATH",
+                        help="EPUB or PDF files, or folders (default: the current folder)")
+    parser.add_argument("--title", help="new title")
+    parser.add_argument("--author", action="append", metavar="NAME",
+                        help="new author; repeat it for several authors (replaces the authors now there)")
+    parser.add_argument("--publisher", help="new publisher (EPUB)")
+    parser.add_argument("--language", help="new language code such as en, fr or pt-BR")
+    parser.add_argument("--description", help="new description (in a PDF: its Subject)")
+    parser.add_argument("--date", help="new publication date, as you want it written (EPUB)")
+    parser.add_argument("--subject", action="append", metavar="WORD",
+                        help="new subject / keyword; repeat it for several (replaces those now there)")
+    parser.add_argument("--rights", help="new rights line (EPUB)")
+    parser.add_argument("--series", help="series the book belongs to (EPUB)")
+    parser.add_argument("--series-index", metavar="NUMBER", help="number of the book in its series (EPUB)")
+    parser.add_argument("--isbn", help="ISBN of the book (EPUB)")
+    parser.add_argument("--cover", metavar="PICTURE", help="a JPG or PNG that becomes the cover (EPUB); one is added "
+                                                           "when the book has none")
+    parser.add_argument("--creator", help="program that made the PDF (PDF)")
+    parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
+    parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
+                        help="remove a detail (one of: " + ", ".join(METADATA_CLEARABLE) + "); repeatable")
+    parser.add_argument("--edit", action="store_true",
+                        help="ask for each detail one by one (Enter keeps it, - removes it)")
+    parser.add_argument("-o", "--output", metavar="FOLDER",
+                        help="do not change the files: save changed copies in this folder (created if needed); "
+                             "with a single file, a file name ending in .epub / .pdf also works")
+    parser.add_argument("--no-backup", action="store_true",
+                        help='do not keep a safety copy "file.epub.bak" of a file that is changed in place')
+    parser.add_argument("--dry-run", action="store_true", help="show what would change, save nothing")
+    parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                        help="password for looking inside locked PDFs; repeat it to try several")
+    add_ignore_option(parser)
+    add_config_options(parser)
+    return parser
+
+
+def metadata_changes(args):
+    """{detail: new value} typed on the command line (a value of None or [] removes the detail)."""
+    changes = {}
+    for name in ("title", "publisher", "language", "description", "date", "rights", "series", "series_index",
+                 "isbn", "creator", "producer"):
+        if getattr(args, name, None) is not None:
+            changes[name] = getattr(args, name).strip()
+    for name in LIST_FIELDS:
+        if getattr(args, name, None):
+            changes[name] = [v.strip() for v in getattr(args, name) if v.strip()]
+    for name in args.clear or []:
+        changes[name] = [] if name in LIST_FIELDS else ""
+    return changes
+
+
+def current_value(info, kind, name):
+    """The value of a detail now, in the shape used for `changes`."""
+    value = info.get(name, "")
+    if name == "series_index":
+        value = info.get("series_index", "")
+    if kind == "pdf" and name == "subject":
+        return [v.strip() for v in re.split(r"[;,]", value) if v.strip()]
+    if kind == "epub" and name in ("title", "publisher", "language", "description", "date", "rights", "isbn"):
+        return "; ".join(value) if isinstance(value, list) else value
+    return value
+
+
+def ask_details(info, kind):
+    """--edit: ask for every detail of one file. Returns {detail: new value}, or None when cancelled."""
+    changes = {}
+    fields = EDIT_FIELDS_EPUB if kind == "epub" else EDIT_FIELDS_PDF
+    print("Enter keeps what is there, - removes it, Ctrl+C stops.", file=sys.stderr)
+    try:
+        for name, label in fields:
+            now = current_value(info, kind, name)
+            shown = "; ".join(now) if isinstance(now, list) else now
+            answer = input(f"{label} [{show_text(shown, 80)}]: ").strip()
+            if answer == "":
+                continue
+            if answer == "-":
+                changes[name] = [] if name in LIST_FIELDS else ""
+            elif name in LIST_FIELDS:
+                changes[name] = [v.strip() for v in answer.split(";") if v.strip()]
+            else:
+                changes[name] = answer
+    except (EOFError, KeyboardInterrupt):
+        print("", file=sys.stderr)
+        return None
+    return changes
+
+
+def describe_change(name, old, new):
+    old_text = "; ".join(old) if isinstance(old, list) else str(old or "")
+    new_text = "; ".join(new) if isinstance(new, list) else str(new or "")
+    return f"  {name}: {show_text(old_text, 80) or '(empty)'}  ->  {show_text(new_text, 80) or '(removed)'}"
+
+
+EPUB_ONLY = {"publisher", "date", "rights", "series", "series_index", "isbn"}
+PDF_ONLY = {"creator", "producer"}
+
+
+def metadata_main(argv=None):
+    parser = build_metadata_parser()
+    args = parse_with_settings(parser, "metadata", argv)
+    mode = answer_mode(args)
+    changes = metadata_changes(args)
+    if args.edit and (changes or args.cover):
+        parser.error("--edit asks for the details itself; do not combine it with --title, --author ... or --cover")
+    ignore = Ignorer.from_args(args)
+    targets = _compress_targets(args.paths, ignore)
+    ignore.report()
+    if not targets:
+        print("No .epub or .pdf files found.", file=sys.stderr)
+        return 2
+    changing = bool(changes or args.cover or args.edit)
+    if args.cover and not os.path.isfile(args.cover):
+        parser.error(f"the cover file {args.cover} was not found")
+    if args.output and not changing:
+        parser.error("-o saves changed copies, but nothing was asked to change")
+    if args.edit and (not sys.stdin or not sys.stdin.isatty()):
+        parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
+    if changing and len(targets) > 1 and not args.edit and not args.dry_run:
+        names = ", ".join(sorted(set(changes) | ({"cover"} if args.cover else set())))
+        answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
+        if answer is None:
+            parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
+        if not answer:
+            print("Stopped: nothing was changed.", file=sys.stderr)
+            return 1
+    changed = failed = 0
+    for path, kind in targets:
+        try:
+            changed += 1 if metadata_one(path, kind, changes, args, mode, len(targets)) else 0
+        except EditError as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+            failed += 1
+        except KeyboardInterrupt:
+            print("\nStopped.", file=sys.stderr)
+            return 130
+    if changing and len(targets) > 1:
+        print(f"\nDone: {changed} changed, {failed} failed, {len(targets) - changed - failed} left as they were.")
+    return 1 if failed else 0
+
+
+def metadata_one(path, kind, changes, args, mode, count):
+    """Show, or change, the details of one file. True when the file was (or would be) changed."""
+    passwords = args.password or []
+    changing = bool(changes or args.cover or args.edit)
+    reader = None
+    if kind == "epub":
+        try:
+            with zipfile.ZipFile(path) as zf:
+                _opf, _raw, root = epub_package(zf)
+                info = epub_details(root)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise EditError(f"not a readable EPUB ({exc})")
+        rows = epub_rows(info)
+    else:
+        reader, locked = open_pdf_reader(path, passwords)
+        info = pdf_details(reader)
+        rows = pdf_rows(info)
+        if locked and changing:
+            raise EditError("the PDF is locked, and changing a copy would lose the lock; "
+                            "remove it first with unlock-pdfs")
+    if not changing:
+        print(f"{path}")
+        width = max(len(label) for label, _ in rows)
+        for label, value in rows:
+            if value:
+                print(f"  {label:<{width}}  {value}")
+        print()
+        return False
+    todo = dict(changes)
+    if args.edit:
+        print(f"\n{path}")
+        todo = ask_details(info, kind)
+        if todo is None:
+            raise EditError("stopped, nothing was changed")
+    skipped = sorted(k for k in todo if (kind == "pdf" and k in EPUB_ONLY | {"series_index"}) or
+                     (kind == "epub" and k in PDF_ONLY))
+    for name in skipped:
+        todo.pop(name)
+    cover = args.cover if kind == "epub" else None
+    notes = []
+    if skipped:
+        notes.append(f"not available for {kind.upper()}s, skipped: {', '.join(skipped)}")
+    if args.cover and kind == "pdf":
+        notes.append("a cover cannot be set in a PDF, skipped")
+    lines, real = [], {}
+    for name, new in todo.items():
+        old = current_value(info, kind, name)
+        if (old or "") != (new or ""):
+            lines.append(describe_change(name, old, new))
+            real[name] = new
+    todo = real
+    if cover:
+        lines.append(f"  cover: {info['cover'] or '(none)'}  ->  {cover}")
+    print(f"{path}")
+    for note in notes:
+        print(f"  ({note})")
+    if not lines:
+        print("  nothing to change.")
+        return False
+    print("\n".join(lines))
+    if args.dry_run:
+        print("  (preview only - nothing was saved)")
+        return True
+    if args.edit:
+        answer = ask_yes_no("Save these changes?", True, mode)
+        if not answer:
+            print("  not saved.")
+            return False
+    final, in_place = edit_destination(path, args.output, count)
+    if not prepare_destination(path, final, in_place, mode):
+        print("  Stopped: the existing file was left as it is.", file=sys.stderr)
+        return False
+    tmp = (path if in_place else final) + ".part"
+    try:
+        if kind == "epub":
+            done = edit_epub(path, tmp, todo, cover, mode)
+            try:
+                _verify_epub(path, tmp)
+            except CompressError as exc:
+                raise EditError(str(exc).replace("the small copy", "the changed book"))
+        else:
+            done = edit_pdf(path, tmp, reader, todo)
+            verify_pdf_pages(tmp, info["pages"])
+        saved = commit_edit(tmp, path, final, in_place, not args.no_backup)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    for note in done:
+        print(f"  ({note})")
+    print(f"  saved{'' if in_place else ' as ' + final}" + (f"; the old file is kept as {saved}" if saved else ""))
+    return True
+
+# ---------------------------------------------------------------------------
+# reorder: move chapters (or whole books) around, also into another parent
+# ---------------------------------------------------------------------------
+
+class ArrangeError(Exception):
+    """A reorder command that cannot be done; the message says why."""
+
+
+@dataclass
+class ArrNode:
+    """One entry of the list being arranged: a contents entry, a bookmark, a page or a file."""
+    id: int
+    title: str
+    target: Any = None              # EPUB: (path in the book, fragment) / PDF: page number from 0 / file: its name
+    children: list = field(default_factory=list)
+
+
+REORDER_HELP = r"""
+reorder: move the chapters of an EPUB, or the bookmarks and pages of a PDF, into the order (and the
+nesting) you want. Whole books of a merged file move too, with everything inside them.
+
+Examples
+    python booktools.py reorder "Saga.epub"                        # asks for your moves, one by one
+    python booktools.py reorder "Saga.epub" --show                 # only shows the numbered list
+    python booktools.py reorder "Saga.epub" --do "move 7 before 2" --do "move 8,9 into 1"
+    python booktools.py reorder "Saga.epub" --plan moves.txt       # the same moves, one per line in a file
+    python booktools.py reorder "Report.pdf" --pages --do "move 10-12 before 1"   # loose pages
+
+Every entry has a fixed number (shown by --show or the 'list' command); the numbers do not change while you
+move things, so you can type all your moves in one go. The moves:
+
+    move 5 before 2           put 5 in front of 2 (the same level as 2)
+    move 5 after 2            put 5 behind 2
+    move 5 into 2             make 5 the last item inside 2  (add "first" to make it the first)
+    move 5 out                take 5 out of its parent, right behind that parent
+    move 5 root               put 5 at the end of the top level  (add "first" for the very start)
+    up 5 / down 5 [times]     one step up or down among its neighbours
+    top 5 / bottom 5          first or last among its neighbours
+    indent 5 / outdent 5      go inside the entry above / go out one level
+    rename 5 New name         change its title
+    move 5,7,10-12 ...        several at once (numbers separated by commas, or ranges)
+
+Moving an entry takes everything inside it along. In an EPUB the reading order follows the contents list
+(--toc-only leaves the reading order alone). In a PDF the pages move with their bookmarks (pages before the
+first bookmark stay in front). A safety copy "file.bak" is made before the file is changed (--no-backup skips it).
+In the question mode type: list, undo, help, done (save) or quit (leave without saving).
+"""
+
+
+def arrange_walk(forest):
+    for node in forest:
+        yield node
+        yield from arrange_walk(node.children)
+
+
+def arrange_number(forest):
+    """Give the entries their fixed numbers 1, 2, 3 ... in the order they are now."""
+    for n, node in enumerate(arrange_walk(forest), 1):
+        node.id = n
+
+
+def arrange_find(forest, node_id, parent=None):
+    """(list holding the entry, its place in that list, its parent) or None."""
+    for place, node in enumerate(forest):
+        if node.id == node_id:
+            return forest, place, parent
+        found = arrange_find(node.children, node_id, node)
+        if found:
+            return found
+    return None
+
+
+def arrange_lines(forest, show):
+    """The numbered, indented list for the screen; `show(node)` adds what each entry points to."""
+    out = []
+
+    def go(level, depth):
+        for node in level:
+            extra = show(node)
+            out.append(f"{'   ' * depth}{node.id:>4}. {show_text(node.title, 70) or '(no title)'}"
+                       + (f"   [{extra}]" if extra else ""))
+            go(node.children, depth + 1)
+    go(forest, 0)
+    return out
+
+
+def arrange_ids(text):
+    """'3,5-7' -> [3, 5, 6, 7]."""
+    ids = []
+    for piece in text.replace(" ", "").split(","):
+        found = re.fullmatch(r"(\d+)(?:-(\d+))?", piece)
+        if not found:
+            raise ArrangeError(f"'{text}' is not a number or a list of numbers like 3,5-7")
+        low, high = int(found.group(1)), int(found.group(2) or found.group(1))
+        if high < low or high - low > 5000:
+            raise ArrangeError(f"'{piece}' is not a sensible range")
+        ids += range(low, high + 1)
+    return list(dict.fromkeys(ids))
+
+
+def _contains(node, other):
+    return node is other or any(_contains(c, other) for c in node.children)
+
+
+def arrange_detach(forest, node):
+    sibs, place, _parent = arrange_find(forest, node.id)
+    del sibs[place]
+
+
+def arrange_apply(forest, line, nested=True, allow_drop=False):
+    """Do one command on the list; returns a sentence about what happened, or raises ArrangeError."""
+    words = [w for w in line.replace(";", " ").split() if w.lower() not in ("to", "the", "of")]
+    if not words:
+        raise ArrangeError("empty command")
+    verb = words[0].lower()
+
+    def node_of(node_id):
+        found = arrange_find(forest, node_id)
+        if not found:
+            raise ArrangeError(f"there is no entry number {node_id} (see the list for the numbers)")
+        return found[0][found[1]]
+
+    def label(node):
+        return f"{node.id} ({show_text(node.title, 40)})"
+
+    if verb == "rename":
+        found = re.match(r"\s*rename\s+(\d+)\s+(.+)$", line, re.I)
+        if not found:
+            raise ArrangeError("use: rename NUMBER New title")
+        node = node_of(int(found.group(1)))
+        node.title = found.group(2).strip()
+        return f"renamed {node.id}"
+    if allow_drop and verb in ("drop", "remove", "skip"):
+        if len(words) != 2:
+            raise ArrangeError("use: drop NUMBERS")
+        nodes = [node_of(i) for i in arrange_ids(words[1])]
+        for node in nodes:
+            arrange_detach(forest, node)
+        return f"left out {', '.join(label(n) for n in nodes)}"
+    if verb in ("up", "down", "top", "bottom", "first", "last"):
+        if len(words) < 2:
+            raise ArrangeError(f"use: {verb} NUMBER")
+        ids = arrange_ids(words[1])
+        if verb in ("up", "down"):
+            steps = int(words[2]) if len(words) > 2 and words[2].isdigit() else 1
+        nodes = [node_of(i) for i in ids]
+        if verb in ("up", "down") and len(nodes) != 1:
+            raise ArrangeError(f"{verb} moves one entry at a time")
+        for node in nodes:
+            sibs, place, _p = arrange_find(forest, node.id)
+            if verb == "up":
+                new = max(0, place - steps)
+            elif verb == "down":
+                new = min(len(sibs) - 1, place + steps)
+            elif verb in ("top", "first"):
+                new = 0
+            else:
+                new = len(sibs) - 1
+            if new == place and len(nodes) == 1:
+                raise ArrangeError(f"{label(node)} cannot go further {'up' if new == 0 else 'down'} on its level")
+            del sibs[place]
+            sibs.insert(new, node)
+        return f"moved {', '.join(label(n) for n in nodes)}"
+    if verb in ("indent", "outdent"):
+        if len(words) != 2:
+            raise ArrangeError(f"use: {verb} NUMBERS")
+        if not nested:
+            raise ArrangeError("this list has no levels, so nothing can go inside anything")
+        if verb == "outdent":
+            return arrange_apply(forest, f"move {words[1]} out", nested)
+        node = node_of(arrange_ids(words[1])[0])
+        sibs, place, _p = arrange_find(forest, node.id)
+        if place == 0:
+            raise ArrangeError(f"{label(node)} is the first on its level, so there is nothing above it to go into")
+        return arrange_apply(forest, f"move {words[1]} into {sibs[place - 1].id}", nested)
+    if verb not in ("move", "mv"):
+        raise ArrangeError(f"unknown command '{words[0]}' (type help for the list of commands)")
+    if len(words) < 3:
+        raise ArrangeError("use: move NUMBERS before|after|into NUMBER, or move NUMBERS out|root")
+    where = words[2].lower()
+    if where in ("top", "bottom", "first", "last"):
+        return arrange_apply(forest, f"{where} {words[1]}", nested, allow_drop)
+    chosen = [node_of(i) for i in arrange_ids(words[1])]
+    first = words[-1].lower() == "first"
+    if where in ("into", "inside", "in", "under"):
+        if not nested:
+            raise ArrangeError("this list has no levels, so nothing can go inside anything")
+    if where in ("out", "root", "top-level") and not nested and where == "out":
+        raise ArrangeError("this list has no levels")
+    # entries inside another chosen entry travel with it
+    chosen = [n for n in chosen if not any(o is not n and _contains(o, n) for o in chosen)]
+    if where in ("before", "after", "into", "inside", "in", "under"):
+        if len(words) < 4:
+            raise ArrangeError(f"use: move NUMBERS {where} NUMBER")
+        anchor = node_of(int(words[3])) if words[3].isdigit() else None
+        if anchor is None:
+            raise ArrangeError(f"'{words[3]}' is not an entry number")
+        if any(_contains(n, anchor) for n in chosen):
+            raise ArrangeError(f"{label(anchor)} is part of what you are moving, so it cannot be the destination")
+        for node in chosen:
+            arrange_detach(forest, node)
+        if where in ("before", "after"):
+            sibs, place, _p = arrange_find(forest, anchor.id)
+            at = place if where == "before" else place + 1
+            sibs[at:at] = chosen
+        else:
+            at = 0 if first else len(anchor.children)
+            anchor.children[at:at] = chosen
+        return f"moved {', '.join(label(n) for n in chosen)} {where} {label(anchor)}"
+    if where == "out":
+        if not nested:
+            raise ArrangeError("this list has no levels")
+        last_after = {}
+        for node in chosen:
+            _s, _pl, parent = arrange_find(forest, node.id)
+            if parent is None:
+                raise ArrangeError(f"{label(node)} is already on the top level")
+        for node in chosen:
+            _s, _pl, parent = arrange_find(forest, node.id)
+            arrange_detach(forest, node)
+            sibs, place, _gp = arrange_find(forest, parent.id)
+            anchor_place = place
+            if id(parent) in last_after:
+                anchor_place = next(i for i, s in enumerate(sibs) if s is last_after[id(parent)])
+            sibs.insert(anchor_place + 1, node)
+            last_after[id(parent)] = node
+        return f"took {', '.join(label(n) for n in chosen)} out of their parent"
+    if where in ("root", "top-level", "toplevel"):
+        for node in chosen:
+            arrange_detach(forest, node)
+        at = 0 if first else len(forest)
+        forest[at:at] = chosen
+        return f"moved {', '.join(label(n) for n in chosen)} to the top level"
+    raise ArrangeError(f"'{words[2]}' is not before, after, into, out or root")
+
+
+HELP_SHORT = """commands:  move 5 before 2 | move 5 after 2 | move 5 into 2 [first] | move 5 out | move 5 root [first]
+           up 5 [n] | down 5 [n] | top 5 | bottom 5 | indent 5 | outdent 5 | rename 5 New title
+           several at once: move 5,7,10-12 into 2      list | undo | done (save) | quit (leave)"""
+
+
+def arrange_session(forest, show, nested=True, allow_drop=False, intro=""):
+    """Ask for moves until the person says done. Returns True to save, False to leave."""
+    history = []
+    print(intro or "")
+    print("\n".join(arrange_lines(forest, show)))
+    print(HELP_SHORT)
+    while True:
+        try:
+            line = input("move> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", file=sys.stderr)
+            return False
+        low = line.lower()
+        if not line:
+            continue
+        if low in ("done", "save", "d", "go", "ok"):
+            return True
+        if low in ("quit", "q", "cancel", "exit"):
+            if history and ask_yes_no("Leave without saving your moves?", False) is False:
+                continue
+            return False
+        if low in ("list", "l", "ls"):
+            print("\n".join(arrange_lines(forest, show)))
+            continue
+        if low in ("help", "?", "h"):
+            print(REORDER_HELP)
+            continue
+        if low == "undo":
+            if history:
+                forest[:] = history.pop()
+                print("undone.")
+            else:
+                print("nothing to undo.")
+            continue
+        before = copy.deepcopy(forest)
+        try:
+            print(arrange_apply(forest, line, nested, allow_drop))
+            history.append(before)
+        except ArrangeError as exc:
+            print(f"cannot do that: {exc}")
+
+
+def arrange_commands(args):
+    """The moves given with --plan and --do, in that order."""
+    commands = []
+    if args.plan:
+        try:
+            with open(args.plan, encoding="utf-8-sig") as fh:
+                for raw in fh:
+                    line = raw.split("#", 1)[0].strip()
+                    if line:
+                        commands.append(line)
+        except OSError as exc:
+            raise EditError(f"cannot read the plan file {args.plan} ({exc.strerror or exc})")
+    return commands + list(args.do or [])
+
+
+# --------------------------------------------------------------------------- EPUB contents list
+
+def _rel_href(from_file, path, fragment=""):
+    base = posixpath.dirname(from_file) or "."
+    return quote(posixpath.relpath(path, base)) + (f"#{fragment}" if fragment else "")
+
+
+def epub_contents(zf, opf_path, root):
+    """(forest, toc files) of an EPUB: the entries of its contents list, and where that list is stored."""
+    folder = posixpath.dirname(opf_path)
+    manifest = next((c for c in root if local(c.tag) == "manifest"), None)
+    items = [i for i in (manifest if manifest is not None else []) if local(i.tag) == "item"]
+    names = set(zf.namelist())
+
+    def full(item):
+        return posixpath.normpath(posixpath.join(folder, unquote(item.get("href", ""))))
+
+    def target(base, src):
+        if not src or is_external(src):
+            return None
+        path, _hash, frag = src.partition("#")
+        joined = posixpath.normpath(posixpath.join(posixpath.dirname(base), unquote(path))) if path else base
+        return (joined, unquote(frag))
+
+    nav = next((i for i in items if "nav" in (i.get("properties") or "").split() and full(i) in names), None)
+    spine = next((c for c in root if local(c.tag) == "spine"), None)
+    ncx_id = spine.get("toc") if spine is not None else None
+    ncx = next((i for i in items if (i.get("media-type") == "application/x-dtbncx+xml" or i.get("id") == ncx_id)
+                and full(i) in names), None)
+    files = {"nav": full(nav) if nav is not None else None, "ncx": full(ncx) if ncx is not None else None}
+    forest = []
+    if nav is not None:
+        try:
+            doc = parse_xml(zf.read(files["nav"]))
+        except (ET.ParseError, KeyError):
+            doc = None
+        if doc is not None:
+            toc = next((e for e in doc.iter() if local(e.tag) == "nav"
+                        and "toc" in (e.get(f"{{{NS_OPS}}}type") or e.get("type") or "").split()), None)
+            ol = next((c for c in (toc if toc is not None else []) if local(c.tag) == "ol"), None)
+
+            def walk_ol(ol_el):
+                out = []
+                for li in ol_el:
+                    if local(li.tag) != "li":
+                        continue
+                    label = next((c for c in li if local(c.tag) in ("a", "span")), None)
+                    node = ArrNode(0, _plain(label) if label is not None else _plain(li),
+                                   target(files["nav"], label.get("href")) if label is not None and local(label.tag) == "a" else None)
+                    sub = next((c for c in li if local(c.tag) == "ol"), None)
+                    node.children = walk_ol(sub) if sub is not None else []
+                    out.append(node)
+                return out
+            if ol is not None:
+                forest = walk_ol(ol)
+    if not forest and ncx is not None:
+        try:
+            doc = parse_xml(zf.read(files["ncx"]))
+        except (ET.ParseError, KeyError):
+            doc = None
+        if doc is not None:
+            def walk_points(parent):
+                out = []
+                for point in parent:
+                    if local(point.tag) != "navPoint":
+                        continue
+                    text = next((_plain(t) for t in point.iter() if local(t.tag) == "text"), "")
+                    content = next((c for c in point if local(c.tag) == "content"), None)
+                    out.append(ArrNode(0, text, target(files["ncx"], content.get("src")) if content is not None else None,
+                                       walk_points(point)))
+                return out
+            nav_map = next((e for e in doc if local(e.tag) == "navMap"), None)
+            forest = walk_points(nav_map) if nav_map is not None else []
+    if not forest:
+        raise EditError("this book has no contents list (table of contents) to rearrange")
+    arrange_number(forest)
+    return forest, files
+
+
+def _first_target(node):
+    if node.target:
+        return node.target
+    for child in node.children:
+        found = _first_target(child)
+        if found:
+            return found
+    return None
+
+
+def _out_nodes(nodes, toc_file):
+    """OutNode entries for render_ncx / render_nav, with links worked out from the file that holds the list."""
+    out = []
+    for node in nodes:
+        point = _first_target(node)
+        if not point:
+            continue
+        out.append(OutNode(node.title or "(untitled)", _rel_href(toc_file, point[0], point[1]),
+                           _out_nodes(node.children, toc_file)))
+    return out
+
+
+def edit_epub_contents(src, dst, forest, files, toc_only=False):
+    """Write a copy of an EPUB whose contents list (and, unless toc_only, reading order) follows `forest`."""
+    with zipfile.ZipFile(src) as zf:
+        opf_path, raw, root = epub_package(zf)
+        opf_text = raw.decode("utf-8-sig", "replace")
+        changes, notes = {}, []
+        if files["ncx"]:
+            text = zf.read(files["ncx"]).decode("utf-8-sig", "replace")
+            nodes = _out_nodes(forest, files["ncx"])
+            rendered = render_ncx("x", "x", nodes)
+            new_map = re.search(r"<navMap>.*?</navMap>", rendered, re.S).group(0)
+            text, count = re.subn(r"<(?:\w+:)?navMap\b.*?</(?:\w+:)?navMap\s*>", lambda m: new_map, text, count=1,
+                                  flags=re.S)
+            if not count:
+                raise EditError("the book's .ncx contents file has no navMap")
+            text = re.sub(r"""(name\s*=\s*["']dtb:depth["']\s+content\s*=\s*["'])\d+""",
+                          lambda m: m.group(1) + str(max(1, depth(nodes))), text)
+            changes[files["ncx"]] = text.encode("utf-8")
+        if files["nav"]:
+            text = zf.read(files["nav"]).decode("utf-8-sig", "replace")
+            nodes = _out_nodes(forest, files["nav"])
+            rendered = render_nav("x", "en", "x", nodes)
+            new_list = rendered[rendered.index("<ol>"):rendered.rindex("</ol>") + 5]
+            found = re.search(r"""(<nav\b[^>]*(?:epub:type|type)\s*=\s*["'][^"']*\btoc\b[^"']*["'][^>]*>)(.*?)(</nav\s*>)""",
+                              text, re.S)
+            if not found:
+                raise EditError("the book's navigation file has no contents list")
+            body = found.group(2)
+            start, end = body.find("<ol"), body.rfind("</ol>")
+            body = (body[:start] + new_list + body[end + 5:]) if start >= 0 and end >= 0 else body + new_list
+            text = text[:found.start(2)] + body + text[found.end(2):]
+            changes[files["nav"]] = text.encode("utf-8")
+        if not toc_only:
+            moved = respine(zf, opf_path, opf_text, root, forest, changes)
+            if moved:
+                notes.append(f"reading order rearranged ({moved} sections moved)")
+        for name, data in changes.items():
+            try:
+                parse_xml(data)
+            except ET.ParseError as exc:
+                raise EditError(f"the changed file {name} would be broken ({exc}); nothing was saved")
+    rewrite_zip(src, dst, changes)
+    return notes
+
+
+def respine(zf, opf_path, opf_text, root, forest, changes):
+    """Rearrange the reading order (spine) so it follows the contents list; returns how many sections moved."""
+    folder = posixpath.dirname(opf_path)
+    manifest = next((c for c in root if local(c.tag) == "manifest"), None)
+    path_of = {i.get("id"): posixpath.normpath(posixpath.join(folder, unquote(i.get("href", ""))))
+               for i in (manifest if manifest is not None else []) if local(i.tag) == "item"}
+    block = re.search(r"(<(?:\w+:)?spine\b[^>]*>)(.*?)(</(?:\w+:)?spine\s*>)", opf_text, re.S)
+    if not block:
+        return 0
+    refs = list(re.finditer(r"<(?:\w+:)?itemref\b[^>]*?(?:/>|>.*?</(?:\w+:)?itemref\s*>)", block.group(2), re.S))
+    paths = []
+    for ref in refs:
+        found = re.search(r"""idref\s*=\s*["']([^"']*)["']""", ref.group(0))
+        paths.append(path_of.get(found.group(1)) if found else None)
+    order = []
+    for node in arrange_walk(forest):
+        if node.target and node.target[0] in paths and node.target[0] not in order:
+            order.append(node.target[0])
+    groups, front, current = {}, [], None
+    for ref, path in zip(refs, paths):
+        if path in order:
+            current = path
+        if current is None:
+            front.append(ref.group(0))
+        else:
+            groups.setdefault(current, []).append(ref.group(0))
+    new = front + [t for p in order for t in groups.get(p, [])]
+    old = [r.group(0) for r in refs]
+    if new == old:
+        return 0
+    pieces, last = [], 0
+    for ref, text in zip(refs, new):
+        pieces.append(block.group(2)[last:ref.start()] + text)
+        last = ref.end()
+    inner = "".join(pieces) + block.group(2)[last:]
+    changes[opf_path] = (opf_text[:block.start(2)] + inner + opf_text[block.end(2):]).encode("utf-8")
+    return sum(1 for a, b in zip(old, new) if a != b)
+
+
+# --------------------------------------------------------------------------- PDF bookmarks and pages
+
+def pdf_forest(reader, pages_mode=False):
+    """The bookmarks of a PDF as a list of entries, or (pages_mode) one entry per page."""
+    total = len(reader.pages)
+    if pages_mode:
+        forest = [ArrNode(0, f"Page {n}", n - 1) for n in range(1, total + 1)]
+        arrange_number(forest)
+        return forest
+    dropped = [0]
+
+    def walk(items):
+        out = []
+        for item in items:
+            if isinstance(item, list):
+                if out:
+                    out[-1].children = walk(item)
+                else:
+                    out.extend(walk(item))
+                continue
+            try:
+                page = reader.get_destination_page_number(item)
+            except Exception:
+                page = None
+            out.append(ArrNode(0, str(getattr(item, "title", "") or "").strip(), page if page is not None and page >= 0 else None))
+        return out
+
+    def settle(nodes):
+        kept = []
+        for node in nodes:
+            node.children = settle(node.children)
+            if node.target is None and node.children:
+                node.target = node.children[0].target
+            if node.target is None:
+                dropped[0] += 1
+                continue
+            kept.append(node)
+        return kept
+    try:
+        forest = settle(walk(reader.outline))
+    except Exception as exc:
+        raise EditError(f"the bookmarks cannot be read ({exc})")
+    if not forest:
+        raise EditError("this PDF has no bookmarks to rearrange; use --pages to move loose pages instead")
+    arrange_number(forest)
+    pdf_forest.dropped = dropped[0]
+    return forest
+
+
+def pdf_blocks(forest, total):
+    """({entry number: its pages}, the pages before the first entry): the pages each bookmark owns."""
+    order = list(arrange_walk(forest))
+    starts = [n.target for n in order]
+    if any(b < a for a, b in zip(starts, starts[1:])):
+        raise EditError("the bookmarks are not in page order, so the pages cannot be matched to them; "
+                        "use --pages to move loose pages instead")
+    blocks = {}
+    for n, node in enumerate(order):
+        if n + 1 < len(order) and starts[n + 1] == starts[n]:
+            blocks[node.id] = []
+        else:
+            end = starts[n + 1] if n + 1 < len(order) else total
+            blocks[node.id] = list(range(starts[n], end))
+    return blocks, list(range(0, starts[0]))
+
+
+def edit_pdf_order(src, dst, reader, original, forest, pages_mode):
+    """Write a copy of a PDF with its pages and bookmarks in the new order."""
+    total = len(reader.pages)
+    writer = PdfWriter()
+    if pages_mode:
+        order = [node.target for node in forest]
+        where = {page: n for n, page in enumerate(order)}
+        try:
+            old_marks = pdf_forest(reader)
+        except EditError:
+            old_marks = []
+        outline = lambda: _write_outline(writer, old_marks, lambda page: where.get(page, 0))   # noqa: E731
+    else:
+        blocks, front = pdf_blocks(original, total)
+        order, starts = list(front), {}
+        for node in arrange_walk(forest):
+            starts[node.id] = min(len(order), total - 1)
+            order += blocks[node.id]
+        outline = lambda: _write_outline(writer, forest, None, starts)   # noqa: E731
+    if sorted(order) != list(range(total)):
+        raise EditError("internal error: the new page order lost or doubled pages; nothing was saved")
+    writer.append(reader, pages=order, import_outline=False)
+    if reader.metadata:
+        writer.add_metadata({k: v for k, v in dict(reader.metadata).items()})
+    outline()
+    try:
+        with open(dst, "wb") as fh:
+            writer.write(fh)
+    except OSError as exc:
+        raise EditError(f"cannot write the file ({exc.strerror or exc})")
+
+
+def _write_outline(writer, forest, page_map, starts=None, parent=None):
+    for node in forest:
+        page = starts[node.id] if starts is not None else page_map(node.target)
+        item = writer.add_outline_item(node.title or "(untitled)", page, parent=parent)
+        _write_outline(writer, node.children, page_map, starts, item)
+
+
+# --------------------------------------------------------------------------- the command
+
+def build_reorder_parser():
+    """The command line of reorder (also used to build the settings file)."""
+    parser = argparse.ArgumentParser(prog=f"{PROG} reorder", description=REORDER_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser)
+    parser.add_argument("file", metavar="FILE", help="the EPUB or PDF to rearrange")
+    parser.add_argument("--show", action="store_true", help="only show the numbered list of chapters, change nothing")
+    parser.add_argument("--do", action="append", metavar="MOVE",
+                        help='one move, e.g. --do "move 7 before 2"; repeat it for more (done in the order given); '
+                             "without --do and --plan you are asked for moves one by one")
+    parser.add_argument("--plan", metavar="FILE", help="a text file with one move per line (# starts a comment)")
+    parser.add_argument("--pages", action="store_true",
+                        help="PDF only: move single pages instead of bookmarks (bookmarks follow their pages)")
+    parser.add_argument("--toc-only", action="store_true",
+                        help="EPUB only: change the contents list but leave the reading order as it is")
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="do not change the file: save the rearranged copy under this name "
+                             "(or in this folder, when it has no .epub / .pdf ending)")
+    parser.add_argument("--no-backup", action="store_true", help='no safety copy "file.bak" when changing in place')
+    parser.add_argument("--dry-run", action="store_true", help="show the result of the moves, save nothing")
+    parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                        help="password for locked PDFs; repeat it to try several")
+    add_config_options(parser)
+    return parser
+
+
+def reorder_main(argv=None):
+    parser = build_reorder_parser()
+    args = parse_with_settings(parser, "reorder", argv)
+    mode = answer_mode(args)
+    path = args.file
+    lower = path.lower()
+    if not os.path.isfile(path):
+        parser.error(f"file not found: {path}")
+    if not lower.endswith((".epub", ".pdf")):
+        parser.error("reorder works on .epub and .pdf files")
+    kind = "epub" if lower.endswith(".epub") else "pdf"
+    if args.pages and kind != "pdf":
+        parser.error("--pages is for PDFs")
+    if args.toc_only and kind != "epub":
+        parser.error("--toc-only is for EPUBs")
+    try:
+        commands = arrange_commands(args)
+        reader = None
+        if kind == "epub":
+            try:
+                with zipfile.ZipFile(path) as zf:
+                    opf_path, _raw, root = epub_package(zf)
+                    forest, files = epub_contents(zf, opf_path, root)
+            except (zipfile.BadZipFile, OSError) as exc:
+                raise EditError(f"not a readable EPUB ({exc})")
+            show = lambda n: n.target[0] + (f"#{n.target[1]}" if n.target[1] else "") if n.target else ""   # noqa: E731
+        else:
+            reader, locked = open_pdf_reader(path, args.password or [])
+            if locked and not (args.show):
+                raise EditError("the PDF is locked, and a rearranged copy would lose the lock; remove it first "
+                                "with unlock-pdfs")
+            forest = pdf_forest(reader, args.pages)
+            show = lambda n: f"page {n.target + 1}"   # noqa: E731
+            if getattr(pdf_forest, "dropped", 0) and not args.pages:
+                warn(f"{pdf_forest.dropped} bookmark(s) point nowhere and are left out")
+        original = copy.deepcopy(forest)
+        nested = not args.pages
+        if args.show:
+            print(f"{path}")
+            print("\n".join(arrange_lines(forest, show)))
+            return 0
+        if commands:
+            for command in commands:
+                try:
+                    print(arrange_apply(forest, command, nested))
+                except ArrangeError as exc:
+                    raise EditError(f"'{command}': {exc}. Nothing was changed.")
+        else:
+            if not sys.stdin or not sys.stdin.isatty():
+                parser.error("without a terminal, give the moves with --do or --plan (or use --show to see the numbers)")
+            if not arrange_session(forest, show, nested, intro=f"{path}\nMove things until it looks right, then type done."):
+                print("Stopped: nothing was changed.", file=sys.stderr)
+                return 1
+        if [(n.id, n.title) for n in arrange_walk(forest)] == [(n.id, n.title) for n in arrange_walk(original)] \
+                and _shape(forest) == _shape(original):
+            print("Nothing moved, so the file was left as it is.")
+            return 0
+        print("\nNew order:")
+        print("\n".join(arrange_lines(forest, show)))
+        if args.dry_run:
+            print("(preview only - nothing was saved)")
+            return 0
+        final, in_place = edit_destination(path, args.output, 1)
+        if not prepare_destination(path, final, in_place, mode):
+            print("Stopped: the existing file was left as it is.", file=sys.stderr)
+            return 1
+        tmp = (path if in_place else final) + ".part"
+        try:
+            notes = []
+            if kind == "epub":
+                notes = edit_epub_contents(path, tmp, forest, files, args.toc_only)
+                try:
+                    _verify_epub(path, tmp)
+                except CompressError as exc:
+                    raise EditError(str(exc).replace("the small copy", "the rearranged book"))
+            else:
+                edit_pdf_order(path, tmp, reader, original, forest, args.pages)
+                verify_pdf_pages(tmp, len(reader.pages))
+            saved = commit_edit(tmp, path, final, in_place, not args.no_backup)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        for note in notes:
+            print(f"({note})")
+        print(f"Saved{'' if in_place else ' as ' + final}" + (f"; the old file is kept as {saved}" if saved else ""))
+        return 0
+    except EditError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _shape(forest):
+    return [(n.id, _shape(n.children)) for n in forest]
+
+
+# --------------------------------------------------------------------------- choosing the order of files to merge
+
+def apply_order_file(files, order_file, path_of=lambda f: f):
+    """Put `files` in the order of the names listed in a text file (names not listed follow, in their old order)."""
+    try:
+        with open(order_file, encoding="utf-8-sig") as fh:
+            wanted = [line.split("#", 1)[0].strip() for line in fh]
+    except OSError as exc:
+        raise ValueError(f"cannot read the order file {order_file} ({exc.strerror or exc})")
+    wanted = [w for w in wanted if w]
+    left, first = list(files), []
+    for name in wanted:
+        low = name.replace("\\", "/").casefold()
+        match = None
+        for f in left:
+            real = path_of(f).replace("\\", "/")
+            base = posixpath.basename(real)
+            stem = posixpath.splitext(base)[0]
+            if low in (real.casefold(), base.casefold(), stem.casefold()):
+                match = f
+                break
+        if match is None:
+            warn(f"the order file names '{name}', but no such file is being merged")
+        else:
+            first.append(match)
+            left.remove(match)
+    return first + left
+
+
+def arrange_files(files, args, path_of=lambda f: f):
+    """--order-file and --arrange of the merge commands; returns the files in their new order."""
+    if getattr(args, "order_file", None):
+        files = apply_order_file(files, args.order_file, path_of)
+        args.manual_order = True
+    if getattr(args, "arrange", False):
+        if not sys.stdin or not sys.stdin.isatty():
+            raise ValueError("--arrange asks questions, so it needs a terminal; write the order in a text file "
+                             "and use --order-file instead")
+        forest = [ArrNode(n, os.path.basename(path_of(f)), f) for n, f in enumerate(files, 1)]
+        if not arrange_session(forest, lambda n: "", nested=False, allow_drop=True,
+                               intro=f"{len(files)} files will be merged in this order. Change it if you like, then type done."):
+            raise ValueError("stopped: nothing was merged")
+        files = [n.target for n in forest]
+        args.manual_order = True
+    return files
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -8321,6 +9931,8 @@ COMMANDS = {
     "validate": (validate_main, "check EPUBs and PDFs for problems (EPUBCheck, qpdf, page by page)"),
     "compress": (compress_main, "make EPUBs and PDFs smaller (lossless, or lighter pictures)"),
     "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
+    "metadata": (metadata_main, "see and change the title, author, cover ... of EPUBs and PDFs"),
+    "reorder": (reorder_main, "move chapters or books around, also into another parent (EPUB and PDF)"),
     "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
 }
 
