@@ -1,6 +1,6 @@
 # booktools
 
-Five small tools for ebooks and PDFs, all in one file (`booktools.py`).
+Ten small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
@@ -11,6 +11,8 @@ Five small tools for ebooks and PDFs, all in one file (`booktools.py`).
 | `validate` | Checks EPUBs and PDFs for problems and says PASS, FAIL or UNCHECKED for each. EPUBs use the official EPUBCheck when available (otherwise a basic built-in check); PDFs get a strict structure check and a page-by-page read. Works on files, a folder, or a folder with sub-folders (`-r`); `--json` saves a full report. |
 | `compress` | Makes EPUBs and PDFs smaller. `--level safe` changes nothing you can see; `balanced` (default) lightens photos; `strong` makes the smallest file. Your originals are never changed; the small copy is saved as `name.small.epub` / `name.small.pdf`. |
 | `check-links` | Checks that the files a book or web page links (css, js, images, other pages, "#places") really exist. Works on an EPUB, one page, or a whole folder. |
+| `metadata` | Shows and changes the details of an EPUB or PDF: title, authors, publisher, language, description, date, subjects, series, ISBN and cover. |
+| `reorder` | Moves chapters or whole books around (also into another book), in an EPUB's contents list and reading order or in a PDF's bookmarks and pages. Works in the terminal or on a page in your browser (`--ui`). |
 | `serve` | Opens an EPUB, or a folder of PDFs, as a small website you read in your browser. |
 
 ## What you need
@@ -20,6 +22,7 @@ Python 3.8 or newer. Each command needs only what it uses:
 | Command | Install first |
 |---|---|
 | `merge-epubs`, `rename-epubs`, `check-links`, `serve` | nothing |
+| `metadata`, `reorder` | nothing for EPUBs; `pip install pypdf` for PDFs (`pillow` only to convert a new cover picture) |
 | `validate` | nothing for the basic EPUB check; `pip install epubcheck` (+ Java) for the full one; `pip install pikepdf pypdf` for PDFs |
 | `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
 | `merge-pdfs` | `pip install pypdf` |
@@ -65,14 +68,9 @@ Every command explains all its options: `python booktools.py merge-pdfs --help`.
 
 ## Good to know
 
-- Your original files are never modified (`rename-epubs` only changes file names).
+- Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve` (needs `pypdf` and `pikepdf`).
-
-## License
-
-MIT, see `LICENSE`. The `serve` command is the code of
-[epub-server](https://github.com/official-kandoamoa/epub-server).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit` (needs `pypdf`, `pikepdf` and `pillow`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### WebP and AVIF covers
 Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge-epubs` can convert such a cover, but only with your say-so:
@@ -90,13 +88,14 @@ Every command accepts `-y` ("yes") and `-n` ("no"). They answer every yes/no que
 | "Continue?" before a whole folder is merged | continues | stops, nothing is merged |
 | "Overwrite?" when the output file already exists | overwrites it | stops, the file is left alone |
 | "Convert it to PNG?" for a WebP/AVIF cover | converts | leaves the cover as it is |
+| "Change ... in all N files?" (`metadata` on several files) | changes them | stops, nothing is changed |
 
-- Without `-y` or `-n`, and with no terminal to answer (a script, for example), nothing is asked: a folder is merged, an existing output file is an error (use `--force`), and covers are left alone.
+- Without `-y` or `-n`, and with no terminal to answer (a script, for example), nothing is asked: a folder is merged, an existing output file is an error (use `--force`), and covers are left alone. The exceptions: `metadata` on several files, and `-o` over a file that already exists, stop with a message asking you to use `-y`.
 - `unlock-pdfs` asks only for passwords, which `-y` cannot supply. `-n` there means "never ask for a password" (the same as `--no-prompt`).
-- The other commands ask no questions; they accept `-y` and `-n` anyway so your habits never cause an error.
+- `compress`, `rename-epubs`, `validate` and `check-links` ask no questions; they accept `-y` and `-n` anyway so your habits never cause an error.
 
 ### Settings file (`booktools.ini`)
-Every option of every command can be saved in one settings file, so you do not have to type it each time. It works the same way for all commands (it is the settings file `serve` always had, made universal).
+Almost every option of every command can be saved in one settings file (not file names given on the command line, passwords, or options that take a list such as `--author` or `--do`; `--ignore` can be a list), so you do not have to type it each time. It works the same way for all commands (it is the settings file `serve` always had, made universal).
 
 ```
 python booktools.py merge-epubs --init-config     (writes booktools.ini here, with every setting explained)
@@ -161,3 +160,8 @@ Every entry has a fixed number that does not change while you move things. The m
 
 ### Choosing the order of the files before a merge
 `merge-epubs` and `merge-pdfs` accept `--arrange` (move the files around yourself, or `drop 3` to leave one out) and `--order-file order.txt` (file names, one per line, in the order you want; names it does not list follow in their usual order). To put books under a common parent or group, merge them and use `reorder` afterwards.
+
+## License
+
+MIT, see `LICENSE`. The `serve` command is the code of
+[epub-server](https://github.com/official-kandoamoa/epub-server).

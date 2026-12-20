@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-booktools.py - eight small tools for ebooks and PDFs in one file.
+booktools.py - ten small tools for ebooks and PDFs in one file.
 
     python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
     python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
@@ -12,6 +12,8 @@ booktools.py - eight small tools for ebooks and PDFs in one file.
     python booktools.py validate     [book.epub | file.pdf | folder] [-r] [--json report.json]
     python booktools.py compress     [book.epub | file.pdf | folder] [--level safe|balanced|strong]
     python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
+    python booktools.py metadata     [book.epub | file.pdf | folder] [--title T] [--author A] [--cover IMG] [--edit] ...
+    python booktools.py reorder      book.epub | file.pdf  [--show] [--do "move 5 before 2"] [--ui] ...
     python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
 
 Every command has its own help, with all options and examples:
@@ -24,9 +26,14 @@ Needs Python 3.8+. A command needs only what it uses:
     rename-epubs   nothing (standard library)
     validate       nothing for a basic EPUB check; pip install epubcheck (+ Java) for the full one; pikepdf / pypdf for PDF
     compress       nothing for EPUB without pictures; pip install pillow (pictures), pikepdf (PDF)
+    check-links    nothing (standard library)
+    metadata       nothing for EPUB (Pillow only to convert a cover picture); pip install pypdf for PDF
+    reorder        nothing for EPUB; pip install pypdf for PDF
     serve          nothing (standard library)
 
-Original files are never modified by any command (rename-epubs only changes file names; serve only reads).
+Your original files are only changed by the commands whose job it is: rename-epubs (file names), and metadata
+and reorder (the book itself, after a safety copy "name.epub.bak" / "name.pdf.bak", unless you use -o or
+--no-backup). The other commands only read them.
 """
 from __future__ import annotations
 
@@ -5860,7 +5867,9 @@ def read_config(path):
 # ---- the settings of the other commands: made from their command-line options ----
 
 def settings_options(parser):
-    """{setting name: argparse action} - every option of a command that can be set in the settings file."""
+    """{setting name: argparse action} - the options of a command that can be set in the settings file: not the
+    file-related ones (CONFIG_SKIP_DESTS), not the options that take a list of values (--author, --do ...), except
+    --ignore, whose patterns from the file and the command line are added together."""
     found = {}
     for action in parser._actions:
         if not action.option_strings or action.dest in CONFIG_SKIP_DESTS:
@@ -8359,7 +8368,7 @@ Examples
 
 With nothing to change the details are only shown. A change is saved in the same file, after a safety copy
 named "file.epub.bak" is made next to it (--no-backup skips the copy; -o saves a changed copy elsewhere
-instead). Pictures, text and layout are never touched.
+instead). Text and layout are never touched, and pictures only when you ask for a new cover.
 
 In PDFs: --description is the "Subject" of the PDF and --subject (repeatable) are its keywords;
 --publisher, --date, --rights, --series, --isbn and --cover only exist in EPUBs and are skipped for PDFs.
@@ -9185,6 +9194,7 @@ nesting) you want. Whole books of a merged file move too, with everything inside
 
 Examples
     python booktools.py reorder "Saga.epub"                        # asks for your moves, one by one
+    python booktools.py reorder "Saga.epub" --ui                   # arrange it on a page in your browser
     python booktools.py reorder "Saga.epub" --show                 # only shows the numbered list
     python booktools.py reorder "Saga.epub" --do "move 7 before 2" --do "move 8,9 into 1"
     python booktools.py reorder "Saga.epub" --plan moves.txt       # the same moves, one per line in a file
@@ -9206,7 +9216,7 @@ move things, so you can type all your moves in one go. The moves:
 
 Moving an entry takes everything inside it along. In an EPUB the reading order follows the contents list
 (--toc-only leaves the reading order alone). In a PDF the pages move with their bookmarks (pages before the
-first bookmark stay in front). A safety copy "file.bak" is made before the file is changed (--no-backup skips it).
+first bookmark stay in front). A safety copy "file.epub.bak" (or .pdf.bak) is made before the file is changed (--no-backup skips it).
 In the question mode type: list, undo, help, done (save) or quit (leave without saving).
 """
 
@@ -9776,7 +9786,7 @@ def build_reorder_parser():
     parser.add_argument("-o", "--output", metavar="FILE",
                         help="do not change the file: save the rearranged copy under this name "
                              "(or in this folder, when it has no .epub / .pdf ending)")
-    parser.add_argument("--no-backup", action="store_true", help='no safety copy "file.bak" when changing in place')
+    parser.add_argument("--no-backup", action="store_true", help='no safety copy "file.epub.bak" / "file.pdf.bak" when changing in place')
     parser.add_argument("--dry-run", action="store_true", help="show the result of the moves, save nothing")
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="password for locked PDFs; repeat it to try several")
