@@ -92,3 +92,19 @@ Every command accepts `-y` ("yes") and `-n` ("no"). They answer every yes/no que
 - Without `-y` or `-n`, and with no terminal to answer (a script, for example), nothing is asked: a folder is merged, an existing output file is an error (use `--force`), and covers are left alone.
 - `unlock-pdfs` asks only for passwords, which `-y` cannot supply. `-n` there means "never ask for a password" (the same as `--no-prompt`).
 - The other commands ask no questions; they accept `-y` and `-n` anyway so your habits never cause an error.
+
+### Settings file (`booktools.ini`)
+Every option of every command can be saved in one settings file, so you do not have to type it each time. It works the same way for all commands (it is the settings file `serve` always had, made universal).
+
+```
+python booktools.py merge-epubs --init-config     (writes booktools.ini here, with every setting explained)
+python booktools.py compress --check-config       (says whether the file is valid)
+```
+- Open `booktools.ini` in any text editor. Each command has its own section named after it (`[merge-epubs]`, `[compress]`, `[serve]` ...), and `[general]` is for everything. To use a setting, remove the `#` in front of it and change the value.
+- A setting is the name of the command-line option, with `_` instead of `-`: `--cover-format jpg` is `cover_format = jpg`, `--dry-run` is `dry_run = yes`.
+- **What you type on the command line always wins over the file**, and the file wins over the built-in defaults. `--no-config` ignores the file for one run; `--config FILE` uses another file.
+- `[general]` has two settings of its own: `auto_apply_custom_settings` (yes = the file is used automatically, no = only with `--config`) and `answer` (ask, yes or no: the same as always typing `-y` or `-n`).
+- Where the file is looked for (the first one found is used): `booktools.ini` in the current folder, next to the script, then in your user config folder. The old name `epub_server.ini` still works for `serve`. The list is `DEFAULT_CONFIG_LOCATIONS` near the top of the settings code in `booktools.py`.
+- Passwords are never read from the file (it is plain text). Use a password file or an environment variable instead (see `--help` of `merge-pdfs` and `unlock-pdfs`).
+- A mistake in the file is explained in plain words ("unknown setting ...", "must be one of ..."). A broken file that was found automatically is skipped with a warning; one you named with `--config` stops the command.
+

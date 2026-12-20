@@ -1266,7 +1266,7 @@ class ConfigFileTests(TempDirCase):
             with self.assertRaisesRegex(es.ConfigError, expected, msg=body):
                 es.read_config(path)
         for text, expected in (
-            ('port = 1\n', 'must start with a \\[server\\] line'),
+            ('port = 1\n', 'must start with a section line'),
             ('[other]\nport = 1\n', 'unknown section'),
             ('[server\n', ''),
         ):
@@ -1515,7 +1515,7 @@ class ConfigFileTests(TempDirCase):
         target.write_text('[server]\nport = 1234\n')
         self.assertIn('already exists', es.init_config(target))
         self.assertEqual(target.read_text(), '[server]\nport = 1234\n')
-        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith('.epub')], [])
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith('.booktools')], [])
 
     def test_init_config_still_works_where_hard_links_are_unavailable(self):
         target = self.tmp / 'nolink.ini'
@@ -1523,7 +1523,7 @@ class ConfigFileTests(TempDirCase):
             self.assertEqual(es.init_config(target), 0)
         self.assertEqual(target.read_text(encoding='utf-8'), es.CONFIG_TEMPLATE)
         self.assertEqual(
-            sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('.epub')), []
+            sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('.booktools')), []
         )
 
     def test_check_config_reports_valid_corrupted_and_missing(self):

@@ -8,6 +8,7 @@ booktools.py - eight small tools for ebooks and PDFs in one file.
     python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
+    python booktools.py COMMAND --init-config      (write booktools.ini: every setting of every command)
     python booktools.py validate     [book.epub | file.pdf | folder] [-r] [--json report.json]
     python booktools.py compress     [book.epub | file.pdf | folder] [--level safe|balanced|strong]
     python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
@@ -1709,11 +1710,8 @@ def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=F
 
 # --------------------------------------------------------------------------- command line
 
-def merge_epubs_main(argv=None):
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
-
+def build_merge_epubs_parser():
+    """The command line of merge-epubs (also used to build the settings file)."""
     parser = argparse.ArgumentParser(
         prog=f"{PROG} merge-epubs", description=MERGE_EPUBS_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1742,7 +1740,17 @@ def merge_epubs_main(argv=None):
                              "little quality and transparency)")
     parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
                         help="quality when converting to jpg (default: 90)")
-    args = parser.parse_args(argv)
+    add_config_options(parser)
+    return parser
+
+
+def merge_epubs_main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
+
+    parser = build_merge_epubs_parser()
+    args = parse_with_settings(parser, "merge-epubs", argv)
     if not 1 <= args.jpg_quality <= 95:
         parser.error("--jpg-quality must be between 1 and 95")
     convert_images = answer_mode(args) or "ask"
@@ -1983,11 +1991,8 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", fold
 
 # --------------------------------------------------------------------------- command line
 
-def merge_pdfs_main(argv=None):
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
-
+def build_merge_pdfs_parser():
+    """The command line of merge-pdfs (also used to build the settings file)."""
     parser = argparse.ArgumentParser(
         prog=f"{PROG} merge-pdfs", description=MERGE_PDFS_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2014,7 +2019,17 @@ def merge_pdfs_main(argv=None):
     group.add_argument("--keep-bookmarks-only", action="store_true",
                        help="keep the files' own bookmarks but add no entry per file")
     parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
-    args = parser.parse_args(argv)
+    add_config_options(parser)
+    return parser
+
+
+def merge_pdfs_main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
+
+    parser = build_merge_pdfs_parser()
+    args = parse_with_settings(parser, "merge-pdfs", argv)
 
     output = args.output if args.output.lower().endswith(".pdf") else args.output + ".pdf"
     try:
@@ -2473,6 +2488,7 @@ def unlock_build_parser():
     ap.add_argument("--dry-run", action="store_true",
                     help="Show what would happen; write nothing")
     ap.add_argument("--log", metavar="CSV", help="Write a per-file CSV report")
+    add_config_options(ap)
     return ap
 
 
@@ -2490,9 +2506,9 @@ def write_log(path: str, results) -> None:
 
 def unlock_pdfs_main(argv=None) -> int:
     make_console_safe()
-    require_pikepdf()
     parser = unlock_build_parser()
-    args = parser.parse_args(argv)
+    args = parse_with_settings(parser, "unlock-pdfs", argv)
+    require_pikepdf()
     no_args_given = not args.inputs
     if no_args_given:
         args.inputs = ["."]
@@ -2710,7 +2726,8 @@ def unique_path(folder, stem, taken):
     return folder / candidate
 
 
-def rename_epubs_main(argv=None):
+def build_rename_epubs_parser():
+    """The command line of rename-epubs (also used to build the settings file)."""
     parser = argparse.ArgumentParser(prog=f"{PROG} rename-epubs", description=RENAME_EPUBS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     add_answer_options(parser, asks=False)
@@ -2720,7 +2737,13 @@ def rename_epubs_main(argv=None):
     group.add_argument("--author", action="store_true", help='name files "Title - Author.epub"')
     group.add_argument("--author-first", action="store_true", help='name files "Author - Title.epub"')
     parser.add_argument("--dry-run", action="store_true", help="preview only; rename nothing")
-    args = parser.parse_args(argv)
+    add_config_options(parser)
+    return parser
+
+
+def rename_epubs_main(argv=None):
+    parser = build_rename_epubs_parser()
+    args = parse_with_settings(parser, "rename-epubs", argv)
     dry_run = args.dry_run
     mode = "author-first" if args.author_first else "author" if args.author else "title"
 
@@ -5280,7 +5303,7 @@ def lan_addresses():
 # Config file: settings that would otherwise be typed on every run
 # ---------------------------------------------------------------------------
 
-CONFIG_FILE_NAME = 'epub_server.ini'
+CONFIG_FILE_NAME = 'booktools.ini'
 
 
 # >>> Where the settings file is looked for when you don't pass --config. Edit this list. <<<
@@ -5289,7 +5312,11 @@ CONFIG_FILE_NAME = 'epub_server.ini'
 #   ~               your home folder
 #   {script_dir}    the folder this script is in
 #   {user_config}   your per-user config folder (~/.config, or %APPDATA% on Windows)
+# (The epub_server.ini names at the end are the file's old name, still read.)
 DEFAULT_CONFIG_LOCATIONS = [
+    'booktools.ini',
+    '{script_dir}/booktools.ini',
+    '{user_config}/booktools/config.ini',
     'epub_server.ini',
     '{script_dir}/epub_server.ini',
     '{user_config}/epub_server/config.ini',
@@ -5299,17 +5326,11 @@ DEFAULT_CONFIG_LOCATIONS = [
 MAX_CONFIG_BYTES = 64 * 1024
 
 
-CONFIG_TEMPLATE = """\
-# epub_server settings.  Anything you type on the command line wins over this file,
-# and anything left out here uses the built-in default.
-# Lines starting with # or ; are comments.  Yes/no values: yes, no, true, false, on, off.
-
-[server]
-
-# Apply this file automatically whenever you run the script without --config, e.g. just
-#   python3 booktools.py serve    (or: uv run booktools.py serve)
-# With "no" (or this line missing) the file is only used when you pass --config FILE.
-auto_apply_custom_settings = yes
+# The settings of "serve" are written by hand, because several of them (access, path, open_browser)
+# are not simply the name of a command-line option. The other commands' settings are made from
+# their command-line options, see build_config_template().
+SERVE_TEMPLATE = """\
+[serve]
 
 # Who can open it:
 #   only-me  - only this device (the default)
@@ -5413,8 +5434,31 @@ def find_config_file():
     return None
 
 
-def read_config(path):
-    """Read and check a config file; returns only the settings it actually sets."""
+GENERAL_KEYS = ('auto_apply_custom_settings', 'answer')
+
+# Names accepted for a section (after lower-casing and '_' -> '-').
+SECTION_NAMES = ('general', 'merge-epubs', 'merge-pdfs', 'unlock-pdfs', 'rename-epubs', 'compress',
+                 'check-links', 'validate', 'serve')
+SECTION_ALIASES = {'server': 'serve'}
+
+# Options that are never read from the settings file: the file-related ones, the answers (use "answer"
+# instead) and passwords (a settings file is plain text; keep passwords out of it).
+CONFIG_SKIP_DESTS = frozenset({'help', 'config', 'no_config', 'init_config', 'check_config', 'yes', 'no',
+                               'password', 'version'})
+
+_YES_NO = {'1': True, 'yes': True, 'true': True, 'on': True, '0': False, 'no': False, 'false': False, 'off': False}
+
+
+def parse_yes_no(text, key):
+    try:
+        return _YES_NO[text.strip().lower()]
+    except KeyError:
+        raise ConfigError(f'"{key}" must be yes or no, not "{text.strip()}"') from None
+
+
+def read_ini(path):
+    """Read a settings file's text: {section name: {setting: text}}. Only the file's form is checked here
+    (readable, valid INI, known section names); what the settings mean is checked per command."""
     path = Path(path)
     try:
         with open(path, 'rb') as f:
@@ -5436,16 +5480,57 @@ def read_config(path):
     try:
         parser.read_string(text, source=path.name)
     except configparser.MissingSectionHeaderError:
-        raise ConfigError('must start with a [server] line before the settings') from None
+        raise ConfigError('must start with a section line such as [general] or [serve] before the '
+                          'settings') from None
     except configparser.Error as exc:
         raise ConfigError(f'is not valid settings text ({" ".join(str(exc).split())})') from None
-    unknown_sections = [name for name in parser.sections() if name.lower() != 'server']
-    if unknown_sections:
-        raise ConfigError(f'has an unknown section [{unknown_sections[0]}]; only [server] is used')
-    names = [name for name in parser.sections() if name.lower() == 'server']
-    if not names:
+    found = {}
+    for name in parser.sections():
+        key = name.strip().lower().replace('_', '-')
+        key = SECTION_ALIASES.get(key, key)
+        if key not in SECTION_NAMES:
+            raise ConfigError(f'has an unknown section [{name}]; the sections are: {", ".join(SECTION_NAMES)}')
+        if key in found:
+            raise ConfigError(f'has the section [{key}] twice')
+        found[key] = dict(parser[name])
+    return found
+
+
+def auto_apply_of(sections):
+    """Does the file ask to be applied automatically? ([general] says so; the old [server] section may too.)"""
+    for name in ('general', 'serve'):
+        if 'auto_apply_custom_settings' in sections.get(name, {}):
+            return parse_yes_no(sections[name]['auto_apply_custom_settings'], 'auto_apply_custom_settings')
+    return False
+
+
+def check_general(sections):
+    """The [general] section: {'answer': 'yes'/'no'/None, ...}."""
+    general = sections.get('general', {})
+    for key in general:
+        if key not in GENERAL_KEYS:
+            raise ConfigError(f'has an unknown setting "{key}" in [general] (valid: {", ".join(GENERAL_KEYS)})')
+    result = {}
+    if 'auto_apply_custom_settings' in general:
+        result['auto_apply_custom_settings'] = parse_yes_no(general['auto_apply_custom_settings'],
+                                                            'auto_apply_custom_settings')
+    return result
+
+
+def answer_defaults(text, key='answer'):
+    word = text.strip().lower()
+    if word in ('', 'ask'):
         return {}
-    section = parser[names[0]]
+    if word in ('yes', 'y', 'true', 'on', 'always-yes'):
+        return {'yes': True}
+    if word in ('no', 'n', 'false', 'off', 'always-no'):
+        return {'no': True}
+    raise ConfigError(f'"{key}" must be ask, yes or no, not "{text.strip()}"')
+
+
+def serve_settings(sections, path):
+    """The [serve] settings (and auto_apply_custom_settings), checked and converted."""
+    section = sections.get('serve', {})
     for key in section:
         if key not in CONFIG_KEYS:
             raise ConfigError(f'has an unknown setting "{key}" (valid: {", ".join(CONFIG_KEYS)})')
@@ -5458,10 +5543,7 @@ def read_config(path):
         'allow_remote',
     ):
         if key in section:
-            try:
-                settings[key] = section.getboolean(key)
-            except ValueError:
-                raise ConfigError(f'"{key}" must be yes or no, not "{section[key]}"') from None
+            settings[key] = parse_yes_no(section[key], key)
     if 'pdfjs' in section:
         settings['pdfjs'] = parse_pdfjs_mode(section['pdfjs'], ConfigError)
     if 'pdfjs_latest_version' in section:
@@ -5489,8 +5571,187 @@ def read_config(path):
         value = section['path'].strip()
         if not value:
             raise ConfigError('"path" is empty')
-        settings['path'] = str((path.resolve().parent / Path(value).expanduser()))
+        settings['path'] = str((Path(path).resolve().parent / Path(value).expanduser()))
+    general = check_general(sections)
+    if 'auto_apply_custom_settings' in general:
+        settings['auto_apply_custom_settings'] = general['auto_apply_custom_settings']
     return settings
+
+
+def read_config(path):
+    """Read and check a settings file for `serve`; returns only the settings it actually sets.
+    (The other commands' sections are checked by `command_settings`.)"""
+    return serve_settings(read_ini(path), path)
+
+
+# ---- the settings of the other commands: made from their command-line options ----
+
+def settings_options(parser):
+    """{setting name: argparse action} - every option of a command that can be set in the settings file."""
+    found = {}
+    for action in parser._actions:
+        if not action.option_strings or action.dest in CONFIG_SKIP_DESTS:
+            continue
+        if isinstance(action, (argparse._HelpAction, argparse._VersionAction, argparse._AppendAction,
+                               argparse._CountAction, argparse._AppendConstAction)):
+            continue
+        found[action.dest] = action
+    return found
+
+
+def convert_setting(action, raw, key):
+    """The value of one setting as the command-line option would have made it; NOTHING when left empty."""
+    text = raw.strip()
+    if text == '':
+        return NOTHING
+    if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        return action.const if parse_yes_no(text, key) else action.default
+    if action.nargs is not None:
+        raise ConfigError(f'"{key}" cannot be set in a settings file')
+    value = text
+    if action.type is not None:
+        try:
+            value = action.type(text)
+        except (ValueError, TypeError, argparse.ArgumentTypeError) as exc:
+            raise ConfigError(f'"{key}": {exc}') from None
+    if action.choices is not None and value not in action.choices:
+        if isinstance(value, str) and value.lower().replace('_', '-') in action.choices:
+            value = value.lower().replace('_', '-')
+        else:
+            raise ConfigError(f'"{key}" must be one of {", ".join(map(str, action.choices))}, not "{text}"')
+    if isinstance(value, str) and value.startswith('~'):
+        value = os.path.expanduser(value)
+    return value
+
+
+NOTHING = object()
+
+
+def command_settings(parser, command, sections):
+    """{option name: value} to use as defaults for `command`, from [general] and the command's own section."""
+    options = settings_options(parser)
+    check_general(sections)
+    defaults = {}
+    for source, name in (('general', 'answer'), (command, 'answer')):
+        if name in sections.get(source, {}):
+            defaults.pop('yes', None)
+            defaults.pop('no', None)
+            defaults.update(answer_defaults(sections[source][name]))
+    section = sections.get(command, {})
+    for key, raw in section.items():
+        if key == 'answer':
+            continue
+        if key not in options:
+            valid = ', '.join(sorted(set(options) | {'answer'}))
+            raise ConfigError(f'has an unknown setting "{key}" in [{command}] (valid: {valid})')
+        value = convert_setting(options[key], raw, key)
+        if value is not NOTHING:
+            defaults[key] = value
+    for group in parser._mutually_exclusive_groups:
+        chosen = [a.dest for a in group._group_actions if defaults.get(a.dest) not in (None, False)]
+        if len(chosen) > 1:
+            raise ConfigError(f'sets both "{chosen[0]}" and "{chosen[1]}" in [{command}]; use one of them')
+    return defaults
+
+
+def options_given(parser, argv):
+    """The option names (dest) that were typed on the command line."""
+    given = set()
+    table = parser._option_string_actions
+    for token in argv:
+        if token == '--':
+            break
+        if not token.startswith('-') or token == '-':
+            continue
+        option = token.split('=', 1)[0]
+        action = table.get(option)
+        if action is None and option.startswith('--'):
+            matches = {a for name, a in table.items() if name.startswith(option)}
+            if len(matches) == 1:
+                action = next(iter(matches))
+        if action is not None:
+            given.add(action.dest)
+        elif not option.startswith('--'):             # joined short flags such as -ry
+            for letter in option[1:]:
+                action = table.get('-' + letter)
+                if action is not None:
+                    given.add(action.dest)
+                    if action.nargs != 0:
+                        break
+    return given
+
+
+def add_config_options(parser):
+    group = parser.add_argument_group('settings file (booktools.ini)')
+    group.add_argument('--config', metavar='FILE',
+                       help='read default settings from this file (otherwise the first file that exists in '
+                            'DEFAULT_CONFIG_LOCATIONS, a list near the top of this script, is used)')
+    group.add_argument('--no-config', action='store_true', help='ignore any settings file this time')
+    group.add_argument('--init-config', action='store_true',
+                       help='write a commented settings file with every setting of every command (to --config '
+                            'FILE, or the first entry of DEFAULT_CONFIG_LOCATIONS) and exit')
+    group.add_argument('--check-config', action='store_true',
+                       help='report whether the settings file is valid, without doing anything else')
+
+
+def settings_parsers():
+    """{command: parser} of every command whose settings are made from its command-line options."""
+    return {'merge-epubs': build_merge_epubs_parser(), 'merge-pdfs': build_merge_pdfs_parser(),
+            'unlock-pdfs': unlock_build_parser(), 'rename-epubs': build_rename_epubs_parser(),
+            'compress': build_compress_parser(), 'check-links': build_check_links_parser(),
+            'validate': build_validate_parser()}
+
+
+def parse_with_settings(parser, command, argv):
+    """parser.parse_args(argv), with the defaults of the settings file under the command line:
+    what you type beats the file, and the file beats the built-in defaults."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if '-h' in argv or '--help' in argv:     # help must work even when the settings file is broken
+        return parser.parse_args(argv)
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument('--config')
+    pre.add_argument('--no-config', action='store_true')
+    pre.add_argument('--init-config', action='store_true')
+    pre.add_argument('--check-config', action='store_true')
+    known, _ = pre.parse_known_args(argv)
+    if known.config and known.no_config:
+        parser.error('--config cannot be combined with --no-config')
+    if known.check_config:
+        sys.exit(check_config(Path(known.config) if known.config else None))
+    if known.init_config:
+        places = config_candidates()
+        if not known.config and not places:
+            sys.exit('error: DEFAULT_CONFIG_LOCATIONS in this script is empty; name a file with --config')
+        sys.exit(init_config(Path(known.config) if known.config else places[0]))
+    defaults, used = {}, None
+    if not known.no_config:
+        explicit = bool(known.config)
+        path = Path(known.config) if explicit else find_config_file()
+        if path is not None:
+            try:
+                sections = read_ini(path)
+                if explicit or auto_apply_of(sections):
+                    defaults = command_settings(parser, command, sections)
+                    used = path
+            except ConfigError as exc:
+                if explicit:
+                    sys.exit(f'error: settings file {path} {exc}')
+                warn(f'ignoring settings file {path}: it {exc}')
+    if defaults:
+        given = options_given(parser, argv)
+        for group in parser._mutually_exclusive_groups:
+            names = {a.dest for a in group._group_actions}
+            if names & given:                      # a choice typed on the command line replaces the file's
+                for name in names - given:
+                    defaults.pop(name, None)
+        for name in given:
+            defaults.pop(name, None)
+        if defaults:
+            print(f'using settings from {used}', file=sys.stderr)
+            parser.set_defaults(**defaults)
+    elif used is not None and known.config:
+        print(f'using settings from {used}', file=sys.stderr)
+    return parser.parse_args(argv)
 
 
 def write_new_file_atomically(target, text):
@@ -5501,7 +5762,7 @@ def write_new_file_atomically(target, text):
     a stray temporary file, never a half-written settings file. Raises FileExistsError if
     `target` is already there."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix='.epub_server_', suffix='.tmp')
+    fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix='.booktools_', suffix='.tmp')
     temp = Path(temp_name)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -5543,10 +5804,71 @@ def pdfjs_version_text(text):
     return value
 
 
+def build_config_template():
+    """The commented settings file with every setting of every command."""
+    import textwrap
+    out = [
+        '# booktools settings.  Anything you type on the command line wins over this file,',
+        '# and anything left out here uses the built-in default.',
+        '# Lines starting with # or ; are comments.  Yes/no values: yes, no, true, false, on, off.',
+        '# Each command has its own section named after it; [general] applies to all of them.',
+        '# To use a setting, remove the # in front of it and change the value.',
+        '',
+        '[general]',
+        '',
+        '# Apply this file automatically whenever you run a command without --config.',
+        '# With "no" (or this line missing) the file is only used when you pass --config FILE.',
+        'auto_apply_custom_settings = yes',
+        '',
+        '# What to answer when a command asks a yes/no question ("Continue?", "Overwrite?", "Convert it',
+        '# to PNG?"): ask = ask me (the default), yes = always yes (like -y), no = always no (like -n).',
+        '# A section below can set its own "answer".',
+        '# answer = ask',
+        '',
+    ]
+    parsers = settings_parsers()
+    for command in SECTION_NAMES[1:]:
+        if command == 'serve':
+            out.extend(SERVE_TEMPLATE.rstrip('\n').split('\n'))
+            out.append('')
+            continue
+        parser = parsers[command]
+        formatter = parser._get_formatter()
+        out += [f'[{command}]', '']
+        for key, action in settings_options(parser).items():
+            help_text = formatter._expand_help(action) if action.help else ''
+            out += ['# ' + line for line in textwrap.wrap(' '.join(help_text.split()), 92)] if help_text else []
+            if action.choices is not None:
+                out.append('# Values: ' + ', '.join(map(str, action.choices)))
+            if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+                example = 'no' if action.default in (None, False) else 'yes'
+            elif action.default not in (None, ''):
+                example = str(action.default)
+            else:
+                example = '<' + (action.metavar if isinstance(action.metavar, str) else 'value') + '>'
+            out += [f'# {key} = {example}', '']
+    return '\n'.join(out).rstrip('\n') + '\n'
+
+
+_TEMPLATE_CACHE = []
+
+
+def config_template():
+    if not _TEMPLATE_CACHE:
+        _TEMPLATE_CACHE.append(build_config_template())
+    return _TEMPLATE_CACHE[0]
+
+
+def __getattr__(name):          # CONFIG_TEMPLATE is built on first use, because it is made from the commands
+    if name == 'CONFIG_TEMPLATE':
+        return config_template()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 def init_config(target):
     """Write the commented template to `target`. Returns 0, or an error message to exit with."""
     try:
-        write_new_file_atomically(target, CONFIG_TEMPLATE)
+        write_new_file_atomically(target, config_template())
     except FileExistsError:
         return f'error: {target} already exists; edit it, or remove it first to start over'
     except OSError as exc:
@@ -5555,16 +5877,27 @@ def init_config(target):
     return 0
 
 
+def check_sections(sections, path):
+    """Check every section of a settings file; returns how many settings it sets (apart from auto-apply)."""
+    serve_settings(sections, path)
+    for command, parser in settings_parsers().items():
+        command_settings(parser, command, sections)
+    return sum(len([key for key in section if key != 'auto_apply_custom_settings'])
+               for section in sections.values())
+
+
 def describe_config(path):
     """(is it fine, one line saying what the file is) for `check_config`."""
     if not path.is_file():
         return True, 'not found (that is fine: built-in defaults are used)'
     try:
-        found = read_config(path)
+        sections = read_ini(path)
+        count = check_sections(sections, path)
+        auto = auto_apply_of(sections)
     except ConfigError as exc:
         return False, f'CORRUPTED or invalid: it {exc}. It will be skipped.'
-    if found.get('auto_apply_custom_settings'):
-        return True, f'valid, and applied automatically ({len(found) - 1} setting(s) changed)'
+    if auto:
+        return True, f'valid, and applied automatically ({count} setting(s) changed)'
     return (
         True,
         'valid, but auto_apply_custom_settings is not "yes", so it is only used with --config',
@@ -5572,7 +5905,7 @@ def describe_config(path):
 
 
 def check_config(explicit):
-    """Report on the settings file(s) without starting a server; returns the exit status."""
+    """Report on the settings file(s) without running a command; returns the exit status."""
     if explicit is not None:
         ok, message = describe_config(explicit)
         if not explicit.is_file():
@@ -6341,7 +6674,8 @@ def _collect_link_targets(arguments, subfolders):
     return targets
 
 
-def check_links_main(argv=None):
+def build_check_links_parser():
+    """The command line of check-links (also used to build the settings file)."""
     parser = argparse.ArgumentParser(prog=f"{PROG} check-links", description=CHECK_LINKS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     add_answer_options(parser, asks=False)
@@ -6351,7 +6685,13 @@ def check_links_main(argv=None):
                         help="for a folder: look only in the folder itself")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="also list the files that are fine")
-    args = parser.parse_args(argv)
+    add_config_options(parser)
+    return parser
+
+
+def check_links_main(argv=None):
+    parser = build_check_links_parser()
+    args = parse_with_settings(parser, "check-links", argv)
     paths = []
     for p in args.paths or ["."]:
         expanded = sorted(glob.glob(p), key=natural_key) if glob.has_magic(p) and not os.path.exists(p) else [p]
@@ -6746,7 +7086,8 @@ def _compress_targets(arguments):
     return found
 
 
-def compress_main(argv=None):
+def build_compress_parser():
+    """The command line of compress (also used to build the settings file)."""
     parser = argparse.ArgumentParser(prog=f"{PROG} compress", description=COMPRESS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     add_answer_options(parser, asks=False)
@@ -6763,7 +7104,13 @@ def compress_main(argv=None):
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="password for locked PDFs; repeat it to try several")
     parser.add_argument("--dry-run", action="store_true", help="show the savings but save nothing")
-    args = parser.parse_args(argv)
+    add_config_options(parser)
+    return parser
+
+
+def compress_main(argv=None):
+    parser = build_compress_parser()
+    args = parse_with_settings(parser, "compress", argv)
     quality, max_side, flate_to_jpeg = COMPRESS_LEVELS[args.level]
     if args.quality is not None:
         if not 1 <= args.quality <= 95:
@@ -7545,7 +7892,8 @@ def validate_print_version() -> None:
         print("  pypdf:      not installed")
 
 
-def validate_main(argv=None) -> int:
+def build_validate_parser():
+    """The command line of validate (also used to build the settings file)."""
     ap = argparse.ArgumentParser(prog=f"{PROG} validate", description=VALIDATE_HELP,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     add_answer_options(ap, asks=False)
@@ -7585,7 +7933,13 @@ def validate_main(argv=None) -> int:
     ap.add_argument(
         "--version", action="store_true", help="print version and tool status, then exit"
     )
-    args = ap.parse_args(argv)
+    add_config_options(ap)
+    return ap
+
+
+def validate_main(argv=None) -> int:
+    ap = build_validate_parser()
+    args = parse_with_settings(ap, "validate", argv)
 
     if args.version:
         validate_print_version()
