@@ -1,4 +1,4 @@
-import copy, io, tempfile, unittest, unittest.mock, zipfile
+import copy, io, json, tempfile, unittest, unittest.mock, zipfile
 from pathlib import Path
 import booktools
 import test_booktools as helpers
@@ -502,3 +502,128 @@ class SettingsKnowTheNewCommandsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrowserPageTest(Base):
+    def forest(self):
+        N = booktools.ArrNode
+        f = [N(0, "Book A", ("a", ""), [N(0, "A1", ("a1", "")), N(0, "A2", ("a2", "")), N(0, "A3", ("a3", ""))]),
+             N(0, "Book B", ("b", ""), [N(0, "B1", ("b1", "")), N(0, "B2", ("b2", ""))]), N(0, "Extra", ("e", ""))]
+        booktools.arrange_number(f)
+        return f
+
+    def test_moves_between_gives_commands_that_rebuild_any_arrangement(self):
+        import random
+        original = self.forest()
+        rng = random.Random(7)
+        for _ in range(300):
+            work = copy.deepcopy(original)
+            for _step in range(rng.randint(1, 6)):
+                ids = [n.id for n in booktools.arrange_walk(work)]
+                a, b = rng.choice(ids), rng.choice(ids)
+                try:
+                    booktools.arrange_apply(work, f"move {a} {rng.choice(['before', 'after', 'into', 'root'])} {b}")
+                except booktools.ArrangeError:
+                    pass
+            if rng.random() < .3:
+                booktools.arrange_apply(work, f"rename {rng.choice([n.id for n in booktools.arrange_walk(work)])} New name")
+            commands = booktools.moves_between(original, work)
+            check = copy.deepcopy(original)
+            for c in commands:
+                booktools.arrange_apply(check, c)
+            self.assertEqual(booktools._shape(check), booktools._shape(work))
+            self.assertEqual([n.title for n in booktools.arrange_walk(check)], [n.title for n in booktools.arrange_walk(work)])
+        self.assertEqual(booktools.moves_between(original, copy.deepcopy(original)), [])
+
+    def test_a_small_change_gives_one_command(self):
+        original = self.forest()
+        final = copy.deepcopy(original)
+        booktools.arrange_apply(final, "move 8 before 1")
+        self.assertEqual(booktools.moves_between(original, final), ["move 8 before 1"])
+
+    def test_page_data_is_checked(self):
+        original = self.forest()
+        good = [{"id": n.id, "title": n.title, "children": []} for n in original]
+        with self.assertRaises(booktools.ArrangeError):
+            booktools.forest_from_json(good, original)                         # entries lost
+        with self.assertRaises(booktools.ArrangeError):
+            booktools.forest_from_json([{"id": 99, "title": "x", "children": []}], original)
+        with self.assertRaises(booktools.ArrangeError):
+            booktools.forest_from_json("nonsense", original)
+
+    def test_the_page_round_trip_through_the_terminal(self):
+        import re, threading, time, urllib.request
+        book = self.epub("a.epub", "Book A", chapters=3)
+        other = self.epub("b.epub", "Book B", chapters=2, version="3.0")
+        merged = self.dir / "saga.epub"
+        self.assertEqual(cli("merge-epubs", str(book), str(other), "-o", str(merged))[0], 0)
+        out = io.StringIO()
+        result = {}
+
+        def run():
+            with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", io.StringIO()):
+                result["code"] = booktools.main(["reorder", str(merged), "--ui", "--no-browser", "--no-backup"])
+        thread = threading.Thread(target=run)
+        thread.start()
+        url = None
+        for _ in range(100):
+            found = re.search(r"http://127\.0\.0\.1:\d+/[\w-]+/", out.getvalue())
+            if found:
+                url = found.group(0)
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(url)
+        page = urllib.request.urlopen(url).read().decode()
+        self.assertIn("Reorder", page)
+        data = json.loads(urllib.request.urlopen(url + "data").read())
+        tree = data["tree"]
+        self.assertTrue(data["nested"])
+        self.assertEqual(tree[0]["title"], "Book A")
+        # the wrong address, and a request that pretends to come from another site, get nothing
+        with self.assertRaises(Exception):
+            urllib.request.urlopen(url.rsplit("/", 2)[0] + "/nope/data")
+        request = urllib.request.Request(url + "data", headers={"Host": "evil.example"})
+        with self.assertRaises(Exception):
+            urllib.request.urlopen(request)
+        # a damaged list is refused and the page can try again
+        bad = urllib.request.Request(url + "save", data=json.dumps([tree[0]]).encode(), method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(bad)
+        self.assertEqual(caught.exception.code, 400)
+        tree.reverse()                                                      # Book B first
+        good = urllib.request.Request(url + "save", data=json.dumps(tree).encode(), method="POST")
+        reply = json.loads(urllib.request.urlopen(good).read())
+        self.assertIn("reorder", reply["command"])
+        self.assertIn("--do", reply["command"])
+        thread.join(10)
+        self.assertEqual(result.get("code"), 0, out.getvalue())
+        self.assertIn("The page sent this command", out.getvalue())
+        with zipfile.ZipFile(merged) as zf:
+            opf, _raw, root = booktools.epub_package(zf)
+            forest, _f = booktools.epub_contents(zf, opf, root)
+        self.assertEqual(forest[0].title, tree[0]["title"])
+        self.assertNotEqual(forest[0].title, "Book A")
+
+    def test_cancel_and_conflicts(self):
+        import re, threading, time, urllib.request
+        book = self.epub("a.epub", "Book A", chapters=3)
+        out, result = io.StringIO(), {}
+
+        def run():
+            with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", io.StringIO()):
+                result["code"] = booktools.main(["reorder", str(book), "--ui", "--no-browser"])
+        before = book.read_bytes()
+        thread = threading.Thread(target=run)
+        thread.start()
+        for _ in range(100):
+            found = re.search(r"http://127\.0\.0\.1:\d+/[\w-]+/", out.getvalue())
+            if found:
+                break
+            time.sleep(0.05)
+        urllib.request.urlopen(urllib.request.Request(found.group(0) + "cancel", data=b"{}", method="POST"))
+        thread.join(10)
+        self.assertEqual(result.get("code"), 1)
+        self.assertEqual(book.read_bytes(), before)
+        code, _o, err = cli("reorder", str(book), "--ui", "--show")
+        self.assertEqual(code, 2)
+        self.assertEqual(booktools.quote_arg("a b") in ("'a b'", '"a b"'), True)

@@ -59,6 +59,7 @@ import mimetypes
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import contextlib
 import copy
@@ -9762,6 +9763,12 @@ def build_reorder_parser():
                         help='one move, e.g. --do "move 7 before 2"; repeat it for more (done in the order given); '
                              "without --do and --plan you are asked for moves one by one")
     parser.add_argument("--plan", metavar="FILE", help="a text file with one move per line (# starts a comment)")
+    parser.add_argument("--ui", action="store_true",
+                        help="arrange the list on a page in your browser (drag, or use the buttons); when you press "
+                             "Save the page sends the matching command to this terminal, which prints and runs it")
+    parser.add_argument("--no-browser", action="store_true", help="with --ui: only print the address, do not open it")
+    parser.add_argument("--port", type=int, default=0, metavar="PORT",
+                        help="with --ui: the port of the page (default: any free one)")
     parser.add_argument("--pages", action="store_true",
                         help="PDF only: move single pages instead of bookmarks (bookmarks follow their pages)")
     parser.add_argument("--toc-only", action="store_true",
@@ -9814,17 +9821,24 @@ def reorder_main(argv=None):
                 warn(f"{pdf_forest.dropped} bookmark(s) point nowhere and are left out")
         original = copy.deepcopy(forest)
         nested = not args.pages
+        if args.ui and (commands or args.show):
+            parser.error("--ui cannot be combined with --do, --plan or --show")
         if args.show:
             print(f"{path}")
             print("\n".join(arrange_lines(forest, show)))
             return 0
+        if args.ui:
+            commands = reorder_in_browser(args, original, show, nested, path)
+            if commands is None:
+                print("Stopped: nothing was changed.", file=sys.stderr)
+                return 1
         if commands:
             for command in commands:
                 try:
                     print(arrange_apply(forest, command, nested))
                 except ArrangeError as exc:
                     raise EditError(f"'{command}': {exc}. Nothing was changed.")
-        else:
+        elif not args.ui:
             if not sys.stdin or not sys.stdin.isatty():
                 parser.error("without a terminal, give the moves with --do or --plan (or use --show to see the numbers)")
             if not arrange_session(forest, show, nested, intro=f"{path}\nMove things until it looks right, then type done."):
@@ -9870,6 +9884,260 @@ def reorder_main(argv=None):
 
 def _shape(forest):
     return [(n.id, _shape(n.children)) for n in forest]
+
+
+# --------------------------------------------------------------------------- the browser page (reorder --ui)
+
+def quote_arg(text):
+    """One word of a command line, quoted so a terminal reads it back the same."""
+    if os.name == "nt":
+        return '"' + text.replace('"', '""') + '"' if re.search(r'[\s"&|<>^]', text) or not text else text
+    return shlex.quote(text)
+
+
+def moves_between(original, final):
+    """The commands ('move 5 before 2', 'rename 3 X' ...) that turn the `original` list into the `final` one."""
+    work = copy.deepcopy(original)
+    commands = []
+    info, siblings = {}, {None: [n.id for n in final]}
+
+    def note(level, parent):
+        for place, node in enumerate(level):
+            info[node.id] = (parent, place)
+            siblings[node.id] = [c.id for c in node.children]
+            note(node.children, node.id)
+    note(final, None)
+    for node in arrange_walk(final):
+        parent_id, place = info[node.id]
+        sibs, here, parent = arrange_find(work, node.id)
+        if parent_id is None:
+            target = work
+        else:
+            holder, at, _gp = arrange_find(work, parent_id)
+            target = holder[at].children
+        wanted = siblings[parent_id]
+        if (parent.id if parent else None) == parent_id and [n.id for n in target[:place + 1]] == wanted[:place + 1]:
+            continue
+        if place < len(target):
+            command = f"move {node.id} before {target[place].id}"
+        elif parent_id is None:
+            command = f"move {node.id} root"
+        else:
+            command = f"move {node.id} into {parent_id}"
+        arrange_apply(work, command)
+        commands.append(command)
+    titles = {n.id: n.title for n in arrange_walk(final)}
+    for node in arrange_walk(work):
+        if node.title != titles[node.id]:
+            command = f"rename {node.id} {titles[node.id]}"
+            arrange_apply(work, command)
+            commands.append(command)
+    if _shape(work) != _shape(final):
+        raise ArrangeError("internal error: the moves do not give the list you made")
+    return commands
+
+
+def forest_from_json(data, original):
+    """The list the browser page sends back, checked against the original (same entries, none lost or doubled)."""
+    known = {n.id: n for n in arrange_walk(original)}
+    seen = set()
+
+    def build(level, depth):
+        if not isinstance(level, list) or depth > 60:
+            raise ArrangeError("the list from the page is not valid")
+        out = []
+        for item in level:
+            if not isinstance(item, dict) or item.get("id") not in known or item["id"] in seen:
+                raise ArrangeError("the list from the page does not match the book")
+            seen.add(item["id"])
+            title = " ".join(str(item.get("title", "")).split())
+            out.append(ArrNode(item["id"], title, known[item["id"]].target, build(item.get("children", []), depth + 1)))
+        return out
+    final = build(data, 0)
+    if seen != set(known):
+        raise ArrangeError("the list from the page lost some entries")
+    return final
+
+
+REORDER_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reorder</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1d1d1b;--mut:#77756d;--line:#dcdacf;--card:#fff;--acc:#2f6f4e;--hi:#e4f1ea;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#181816;--fg:#ecebe4;--mut:#9a988e;--line:#37362f;--card:#22221f;--acc:#6fcf9c;--hi:#20342a;--bad:#f2b8b5}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.35 system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px}
+h1{font-size:17px;margin:0 0 2px}p.sub{margin:0 0 8px;color:var(--mut);font-size:13px}
+.bar{display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:6px 10px;cursor:pointer}
+button:disabled{opacity:.35;cursor:default}button.main{background:var(--acc);color:#fff;border-color:var(--acc)}
+@media(prefers-color-scheme:dark){button.main{color:#111}}
+main{padding:10px 16px 90px;max-width:900px}
+.row{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--card);border-radius:8px;margin:4px 0;padding:4px 6px}
+.row.sel{outline:2px solid var(--acc)}.row.before{box-shadow:0 -3px 0 var(--acc)}.row.after{box-shadow:0 3px 0 var(--acc)}.row.into{background:var(--hi)}
+.grip{cursor:grab;color:var(--mut);padding:0 4px;user-select:none}.tw{width:22px;text-align:center;color:var(--mut);cursor:pointer;user-select:none}
+.t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.t small{color:var(--mut);margin-left:8px}
+.row input{flex:1;font:inherit;min-width:0}
+.mini{padding:2px 8px}.kids{margin-left:0}
+#msg{padding:10px 16px;margin:8px 16px;border-radius:8px;display:none}#msg.ok{display:block;background:var(--hi)}#msg.bad{display:block;color:var(--bad);border:1px solid var(--bad)}
+@media(max-width:640px){.t small{display:none}.mini{padding:2px 6px}.row{gap:3px}}
+code{display:block;white-space:pre-wrap;word-break:break-all;margin-top:6px;font-size:13px}
+</style></head><body>
+<header><h1 id="name"></h1>
+<p class="sub">Drag the grip (top part of a row = before it, middle = inside it, bottom = after it), or use the buttons. Moving an entry moves everything inside it.</p>
+<div class="bar"><button id="undo">Undo</button><button id="reset">Reset</button><button id="open">Expand all</button><button id="shut">Collapse all</button>
+<button id="cancel">Cancel</button><button id="save" class="main">Save</button></div></header>
+<div id="msg"></div><main id="list"></main>
+<script>
+const token=location.pathname.split('/')[1];let tree=[],orig='',nested=true,undo=[],shut=new Set(),sel=null,dragId=null;
+const $=s=>document.querySelector(s);
+function find(list,id,parent){for(let i=0;i<list.length;i++){if(list[i].id===id)return{list,i,parent};const r=find(list[i].children,id,list[i]);if(r)return r}return null}
+function inside(n,id){return n.id===id||n.children.some(c=>inside(c,id))}
+function snap(){undo.push(JSON.stringify(tree));if(undo.length>200)undo.shift()}
+function take(id){const f=find(tree,id);return f.list.splice(f.i,1)[0]}
+function place(id,where,anchor){const a=find(tree,id),t=find(tree,anchor);if(!a||!t||id===anchor)return;
+ const node=a.list[a.i];if(inside(node,anchor))return;if(where==='into'&&!nested)where='after';snap();take(id);const f=find(tree,anchor);
+ if(where==='into'){f.list[f.i].children.push(node);shut.delete(anchor)}else f.list.splice(where==='before'?f.i:f.i+1,0,node);sel=id;draw()}
+function step(id,d){const f=find(tree,id);const j=f.i+d;if(j<0||j>=f.list.length)return;snap();const x=f.list.splice(f.i,1)[0];f.list.splice(j,0,x);draw()}
+function indent(id){const f=find(tree,id);if(!nested||f.i===0)return;snap();const x=f.list.splice(f.i,1)[0];const p=f.list[f.i-1];p.children.push(x);shut.delete(p.id);draw()}
+function outdent(id){const f=find(tree,id);if(!f.parent)return;snap();const x=f.list.splice(f.i,1)[0];const g=find(tree,f.parent.id);g.list.splice(g.i+1,0,x);draw()}
+function rename(id){sel=id;draw(true)}
+function count(l){return l.reduce((n,c)=>n+1+count(c.children),0)}
+function draw(edit){const box=$('#list');box.innerHTML='';
+ (function go(list,depth){list.forEach((n,i)=>{const r=document.createElement('div');r.className='row'+(n.id===sel?' sel':'');r.style.marginLeft=(depth*22)+'px';r.dataset.id=n.id;
+  const g=document.createElement('span');g.className='grip';g.textContent='\u2630';g.draggable=true;g.title='drag';
+  g.addEventListener('dragstart',e=>{dragId=n.id;e.dataTransfer.setData('text/plain',String(n.id));e.dataTransfer.effectAllowed='move'});
+  g.addEventListener('dragend',()=>{dragId=null;document.querySelectorAll('.row').forEach(x=>x.classList.remove('before','after','into'))});
+  r.addEventListener('dragover',e=>{if(dragId===null)return;e.preventDefault();const b=r.getBoundingClientRect(),y=(e.clientY-b.top)/b.height;
+   r.classList.remove('before','after','into');r.classList.add(y<.28?'before':y>.72?'after':(nested?'into':(y<.5?'before':'after')))});
+  r.addEventListener('dragleave',()=>r.classList.remove('before','after','into'));
+  r.addEventListener('drop',e=>{e.preventDefault();const c=r.classList.contains('before')?'before':r.classList.contains('after')?'after':'into';r.classList.remove('before','after','into');if(dragId!==null)place(dragId,c,n.id);dragId=null});
+  const tw=document.createElement('span');tw.className='tw';if(n.children.length){tw.textContent=shut.has(n.id)?'\u25B8':'\u25BE';tw.onclick=()=>{shut.has(n.id)?shut.delete(n.id):shut.add(n.id);draw()}}
+  let t;if(edit&&n.id===sel){t=document.createElement('input');t.value=n.title;const done=()=>{if(t.value.trim()&&t.value!==n.title){snap();n.title=t.value.trim()}sel=n.id;draw()};t.onblur=done;t.onkeydown=e=>{if(e.key==='Enter')done();if(e.key==='Escape'){t.onblur=null;draw()}};setTimeout(()=>t.focus(),0)}
+  else{t=document.createElement('span');t.className='t';t.textContent=n.title||'(no title)';const h=document.createElement('small');h.textContent=n.hint+(n.children.length?'  ('+count(n.children)+' inside)':'');t.appendChild(h);t.onclick=()=>{sel=n.id;draw()};t.ondblclick=()=>rename(n.id)}
+  r.append(g,tw,t);
+  const mk=(s,tip,fn,off)=>{const b=document.createElement('button');b.className='mini';b.textContent=s;b.title=tip;b.disabled=!!off;b.onclick=ev=>{ev.stopPropagation();fn()};r.appendChild(b)};
+  const f=find(tree,n.id);mk('\u2191','up',()=>step(n.id,-1),f.i===0);mk('\u2193','down',()=>step(n.id,1),f.i===f.list.length-1);
+  mk('\u21E5','go inside the entry above',()=>indent(n.id),!nested||f.i===0);mk('\u21E4','go out one level',()=>outdent(n.id),!f.parent);mk('\u270E','rename',()=>rename(n.id));
+  box.appendChild(r);if(n.children.length&&!shut.has(n.id))go(n.children,depth+1)})})(tree,0);
+ $('#undo').disabled=!undo.length;$('#reset').disabled=JSON.stringify(tree)===orig}
+function say(text,cls,code){const m=$('#msg');m.className=cls;m.textContent=text;if(code){const c=document.createElement('code');c.textContent=code;m.appendChild(c)}}
+async function post(what,body){const r=await fetch('/'+token+'/'+what,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});return[r.ok,await r.json()]}
+$('#undo').onclick=()=>{if(undo.length){tree=JSON.parse(undo.pop());draw()}};
+$('#reset').onclick=()=>{snap();tree=JSON.parse(orig);draw()};
+$('#open').onclick=()=>{shut.clear();draw()};
+$('#shut').onclick=()=>{(function go(l){l.forEach(n=>{if(n.children.length){shut.add(n.id);go(n.children)}})})(tree);draw()};
+$('#save').onclick=async()=>{$('#save').disabled=true;const[ok,d]=await post('save',tree);if(ok){say('Saved. This command was sent to your terminal, which is doing the work now. You can close this tab.','ok',d.command)}else{$('#save').disabled=false;say(d.error,'bad')}};
+$('#cancel').onclick=async()=>{await post('cancel');say('Cancelled: nothing was changed. You can close this tab.','ok')};
+fetch('/'+token+'/data').then(r=>r.json()).then(d=>{tree=d.tree;orig=JSON.stringify(tree);nested=d.nested;$('#name').textContent=d.name;if(count(tree)>150)(function go(l){l.forEach(n=>{if(n.children.length){shut.add(n.id);go(n.children)}})})(tree);draw()});
+</script></body></html>
+"""
+
+
+def reorder_in_browser(args, original, show, nested, path):
+    """--ui: let the person arrange the list on a page in the browser. Returns the moves, or None when cancelled."""
+    import http.server
+    import secrets
+    import threading
+    token = secrets.token_urlsafe(16)
+    done = threading.Event()
+    result = {"commands": None}
+
+    def line_for(commands):
+        words = [f"python {PROG}", "reorder", quote_arg(path)]
+        for flag, on in (("--pages", args.pages), ("--toc-only", args.toc_only), ("--no-backup", args.no_backup)):
+            if on:
+                words.append(flag)
+        if args.output:
+            words += ["-o", quote_arg(args.output)]
+        words += ["--do " + quote_arg(c) for c in commands]
+        return " ".join(words)
+
+    def tree_json(level):
+        return [{"id": n.id, "title": n.title, "hint": show(n), "children": tree_json(n.children)} for n in level]
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, kind="application/json"):
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def allowed(self):
+            port = self.server.server_address[1]
+            return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}") \
+                and self.path.split("?")[0].startswith(f"/{token}/")
+
+        def do_GET(self):
+            if not self.allowed():
+                return self.send(404, "{}")
+            what = self.path.split("?")[0][len(token) + 2:]
+            if what == "":
+                return self.send(200, REORDER_PAGE, "text/html")
+            if what == "data":
+                return self.send(200, json.dumps({"tree": tree_json(original), "nested": nested,
+                                                  "name": os.path.basename(path)}))
+            self.send(404, "{}")
+
+        def do_POST(self):
+            if not self.allowed():
+                return self.send(404, "{}")
+            what = self.path.split("?")[0][len(token) + 2:]
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if size > 8_000_000:
+                    return self.send(413, json.dumps({"error": "too big"}))
+                body = json.loads(self.rfile.read(size) or b"{}")
+            except (ValueError, OSError):
+                return self.send(400, json.dumps({"error": "unreadable request"}))
+            if what == "cancel":
+                done.set()
+                return self.send(200, "{}")
+            if what != "save":
+                return self.send(404, "{}")
+            try:
+                commands = moves_between(original, forest_from_json(body, original))
+            except ArrangeError as exc:
+                return self.send(400, json.dumps({"error": str(exc)}))
+            result["commands"] = commands
+            self.send(200, json.dumps({"command": line_for(commands) if commands else "(nothing was moved)"}))
+            done.set()
+
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as exc:
+        raise EditError(f"cannot start the page on port {args.port}: {exc.strerror or exc}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/{token}/"
+    print(f"Open this page in your browser and press Save when it looks right (Ctrl+C here stops):\n  {url}",
+          flush=True)
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        while not done.wait(0.5):
+            pass
+        time.sleep(0.4)                       # let the page get its answer
+    except KeyboardInterrupt:
+        result["commands"] = None
+    finally:
+        server.shutdown()
+        server.server_close()
+    commands = result["commands"]
+    if commands is not None:
+        print("\nThe page sent this command:\n  " + (line_for(commands) if commands else "(nothing was moved)"))
+    return commands
 
 
 # --------------------------------------------------------------------------- choosing the order of files to merge
