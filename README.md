@@ -108,3 +108,25 @@ python booktools.py compress --check-config       (says whether the file is vali
 - Passwords are never read from the file (it is plain text). Use a password file or an environment variable instead (see `--help` of `merge-pdfs` and `unlock-pdfs`).
 - A mistake in the file is explained in plain words ("unknown setting ...", "must be one of ..."). A broken file that was found automatically is skipped with a warning; one you named with `--config` stops the command.
 
+### What `-o` means
+| Command | `-o` is... |
+|---|---|
+| `merge-epubs`, `merge-pdfs` | the **file name** of the merged book (default `merged.epub` / `merged.pdf`). With `--each-folder` it is the **folder** the results go to. |
+| `compress` | the **folder** for the small copies (default: next to each original as `name.small.ext`). With one input file, a file name ending in `.epub` / `.pdf` also works. |
+| `unlock-pdfs` | the **folder** for the unlocked copies (default `./unlocked_pdfs`). |
+| `rename-epubs` | the **folder** to save renamed copies in (default: rename in place). |
+| `validate`, `check-links` | a text **file** that also gets the report. |
+
+### No nesting (`--flat`)
+By default a merged book has one contents entry per book, with that book's chapters inside it. `--flat` (also written `--no-nesting`, `--flat-toc` for EPUBs, `--keep-bookmarks-only` for PDFs) lists all chapters on one level, so an extra single-chapter file is treated exactly like the chapters of the other books. For EPUBs it also leaves out the generated cover, description and details pages, because those belong to a book entry.
+
+### Batch work and ignoring things
+- **`--each-folder`** (`merge-epubs`, `merge-pdfs`): every sub-folder of the folder you name (default: the current folder) is merged into its own file, named after the folder (`Saga/` becomes `Saga.pdf`). Folders with fewer than two files are skipped, one failing folder never stops the others, and you see a plan first (`--dry-run` shows only the plan). `-o FOLDER` chooses where the results go.
+- **`--compress LEVEL`** (`merge-epubs`, `merge-pdfs`): also make a smaller copy of each merged file (`name.small.ext`) right after merging.
+- **`--ignore PATTERN`** (every command that looks for files): leave out files and folders whose name matches. `*` `?` `[abc]` work, capital letters do not matter, and you can repeat it: `--ignore compiled_and_compressed --ignore "*.small.*"`. In `booktools.ini` write `ignore = old; *.tmp`; patterns from the file and the command line are added together.
+
+For example, one command replaces a shell loop that merges each sub-folder and compresses the result:
+```
+python booktools.py merge-pdfs --each-folder --ignore compiled_and_compressed --compress balanced -y
+```
+

@@ -60,6 +60,9 @@ import os
 import posixpath
 import re
 import shutil
+import contextlib
+import copy
+import fnmatch
 import socket
 import stat
 import subprocess
@@ -145,6 +148,65 @@ def same_file(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+class Ignorer:
+    """Names of files and folders to leave out (--ignore). Wildcards * ? [abc] work and capital letters do
+    not matter. A pattern without / is tried on every name along the path below the folder that was given
+    (so --ignore old skips a folder called old and everything in it); a pattern with / is tried on that path."""
+
+    def __init__(self, patterns=None):
+        self.patterns = []
+        for item in patterns or []:
+            for piece in re.split(r"[;\n]", item):
+                piece = piece.strip()
+                if piece:
+                    self.patterns.append(piece.replace("\\", "/").strip("/").casefold())
+        self.skipped = []
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(getattr(args, "ignore", None))
+
+    def __bool__(self):
+        return bool(self.patterns)
+
+    def matches(self, path, root=None):
+        """Should `path` be left out? With `root` (the folder it was found in) every folder name between
+        them counts too; without it only the file's own name does."""
+        if not self.patterns:
+            return False
+        path = os.fspath(path)
+        if root is not None:
+            try:
+                path = os.path.relpath(path, root)
+            except ValueError:
+                pass
+        parts = [p for p in path.replace("\\", "/").split("/") if p and p not in (".", "..")]
+        if root is None:
+            parts = parts[-1:]
+        names = [p.casefold() for p in parts]
+        prefixes = ["/".join(names[:k]) for k in range(1, len(names) + 1)]
+        for pattern in self.patterns:
+            candidates = prefixes if "/" in pattern else names
+            if any(fnmatch.fnmatchcase(c, pattern) for c in candidates):
+                self.skipped.append(path)
+                return True
+        return False
+
+    def report(self):
+        """A one-line note for the end of a command (nothing when nothing was ignored)."""
+        if self.skipped:
+            unique_names = list(dict.fromkeys(self.skipped))
+            shown = ", ".join(unique_names[:3]) + (f", ... ({len(unique_names)} in all)" if len(unique_names) > 3 else "")
+            print(f"(ignored by --ignore: {shown})", file=sys.stderr)
+
+
+def add_ignore_option(parser):
+    parser.add_argument("--ignore", action="append", metavar="PATTERN",
+                        help="leave out files and folders whose name matches PATTERN: wildcards * ? [abc] work, "
+                             "capital letters do not matter; repeat the option for several patterns "
+                             "(--ignore old --ignore '*.small.*'), or separate them with ; in a settings file")
+
+
 SORT_MODES = ("natural", "name")
 
 
@@ -156,7 +218,7 @@ def sort_key(mode):
     return lambda name: (name.casefold(), name)
 
 
-def files_in_folder(folder, extension, sort="natural", reverse=False, skip=None):
+def files_in_folder(folder, extension, sort="natural", reverse=False, skip=None, ignore=None):
     """The files of one type directly inside `folder` (not in its sub-folders), in order.
 
     Hidden files (names that start with a dot, such as the '._x.pdf' copies macOS leaves behind) and the
@@ -170,10 +232,10 @@ def files_in_folder(folder, extension, sort="natural", reverse=False, skip=None)
                     and os.path.isfile(os.path.join(folder, n))),
                    key=sort_key(sort), reverse=reverse)
     paths = [os.path.normpath(os.path.join(folder, n)) for n in found]
-    return [p for p in paths if not (skip and same_file(p, skip))]
+    return [p for p in paths if not (skip and same_file(p, skip)) and not (ignore and ignore.matches(p, folder))]
 
 
-def gather_inputs(arguments, extension, sort="natural", reverse=False, skip=None):
+def gather_inputs(arguments, extension, sort="natural", reverse=False, skip=None, ignore=None):
     """Turn what was typed on the command line into the list of files to merge.
 
     A file stands for itself and keeps the place where it was typed. A folder stands for every file of that
@@ -183,17 +245,18 @@ def gather_inputs(arguments, extension, sort="natural", reverse=False, skip=None
     files, expanded = [], False
     for argument in arguments or ["."]:
         if os.path.isdir(argument):
-            files += files_in_folder(argument, extension, sort, reverse, skip)
+            files += files_in_folder(argument, extension, sort, reverse, skip, ignore)
             expanded = True
         elif not os.path.exists(argument) and any(c in argument for c in "*?["):
             matches = [m for m in glob.glob(argument)
                        if os.path.isfile(m) and m.lower().endswith(extension)
-                       and not os.path.basename(m).startswith(".") and not (skip and same_file(m, skip))]
+                       and not os.path.basename(m).startswith(".") and not (skip and same_file(m, skip))
+                       and not (ignore and ignore.matches(m))]
             if not matches:
                 raise ValueError(f"no {extension} files match: {argument}")
             files += sorted(matches, key=sort_key(sort), reverse=reverse)
             expanded = True
-        else:
+        elif not (ignore and ignore.matches(argument)):
             files.append(argument)
     return files, expanded
 
@@ -244,6 +307,46 @@ def ask_yes_no(question, default, mode=None):
         print("Please answer y or n.", file=sys.stderr)
 
 
+class _Tee:
+    """Writes to the screen and to a file at once (the file does not get the one-line progress updates)."""
+
+    def __init__(self, screen, handle):
+        self.screen, self.handle = screen, handle
+
+    def write(self, text):
+        self.screen.write(text)
+        if "\r" not in text:
+            self.handle.write(text)
+        return len(text)
+
+    def flush(self):
+        self.screen.flush()
+        self.handle.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.screen, name)
+
+
+@contextlib.contextmanager
+def save_report(path):
+    """-o FILE: everything the command prints is also saved in FILE."""
+    if not path:
+        yield
+        return
+    try:
+        handle = open(path, "w", encoding="utf-8")
+    except OSError as exc:
+        sys.exit(f"error: cannot write {path}: {exc.strerror or exc}")
+    screen = sys.stdout
+    sys.stdout = _Tee(screen, handle)
+    try:
+        yield
+    finally:
+        sys.stdout = screen
+        handle.close()
+        print(f"Report saved to {path}")
+
+
 def announce_files(files, expanded, args):
     """Show the order the files will be merged in (when they came from a folder, or with --dry-run).
 
@@ -261,7 +364,7 @@ def announce_files(files, expanded, args):
     if args.dry_run:
         print("(preview only - nothing was merged)")
         return 0
-    if expanded and ask_yes_no("Continue?", True, answer_mode(args)) is False:
+    if expanded and not getattr(args, "no_confirm", False) and ask_yes_no("Continue?", True, answer_mode(args)) is False:
         print("Stopped: nothing was merged.", file=sys.stderr)
         return 1
     return None
@@ -276,6 +379,14 @@ def add_folder_options(parser):
     parser.add_argument("--reverse", action="store_true", help="put the files found in a folder in the opposite order")
     parser.add_argument("--dry-run", action="store_true", help="only show the order the files would be merged in")
     add_answer_options(parser)
+    add_ignore_option(parser)
+    parser.add_argument("--each-folder", action="store_true",
+                        help="batch mode: every sub-folder of the folder you name (or of the current folder) is merged "
+                             "into its own file, named after the folder (Saga/ -> Saga.epub). With this, -o names the "
+                             "FOLDER the results go to (default: the folder you named), and -t/-a/-d cannot be used")
+    parser.add_argument("--compress", metavar="LEVEL", choices=tuple(COMPRESS_LEVELS),
+                        help="after merging, also make a smaller copy with the compress command, at this level "
+                             "(safe, balanced or strong); the copy is saved next to the merged file as name.small.ext")
 
 
 # Words that cannot end the shared start of some titles: "Saga, Vol." gives "Saga", "Harry Potter and the" gives
@@ -1710,6 +1821,92 @@ def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=F
 
 # --------------------------------------------------------------------------- command line
 
+def compress_after(output, args):
+    """--compress LEVEL: make a smaller copy of a merged file (name.small.ext) right after the merge."""
+    level = getattr(args, "compress", None)
+    if not level:
+        return
+    print(f"Making a smaller copy ({level}):", flush=True)
+    try:
+        code = compress_main([output, "--level", level])
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    if code not in (0, None):
+        warn(f"the smaller copy of {output} could not be made")
+
+
+def merge_each_folder(args, parser, extension, run):
+    """--each-folder: merge every sub-folder of one folder into its own file, named after the sub-folder."""
+    kind = extension.lstrip(".").upper()
+    if len(args.inputs) > 1:
+        parser.error("--each-folder takes one folder: the one that holds the sub-folders")
+    root = args.inputs[0] if args.inputs else "."
+    if not os.path.isdir(root):
+        parser.error(f"--each-folder needs a folder, but {root} is not one")
+    for name, flag in (("title", "-t"), ("author", "-a"), ("description", "-d")):
+        if getattr(args, name, None):
+            parser.error(f"{flag} cannot be used with --each-folder: each result is named after its folder")
+    out_dir = args.output or root
+    if out_dir.lower().endswith(extension):
+        parser.error(f"with --each-folder, -o names the folder the results go to, not a file ({out_dir})")
+    ignore = Ignorer.from_args(args)
+    out_real = os.path.realpath(out_dir)
+    try:
+        names = os.listdir(root)
+    except OSError as exc:
+        parser.error(f"cannot read the folder {root}: {exc.strerror or exc}")
+    plan = []
+    for name in sorted(names, key=sort_key(args.sort), reverse=args.reverse):
+        folder = os.path.join(root, name)
+        if name.startswith(".") or not os.path.isdir(folder) or os.path.realpath(folder) == out_real:
+            continue
+        if ignore.matches(folder, root):
+            continue
+        files = files_in_folder(folder, extension, args.sort, args.reverse, ignore=ignore)
+        plan.append((name, folder, os.path.join(out_dir, name + extension), len(files)))
+    ignore.report()
+    if not plan:
+        print(f"No sub-folders found in {root}.", file=sys.stderr)
+        return 2
+    print(f"{len(plan)} sub-folder(s) of {root}, each merged into its own {kind}:")
+    for name, folder, target, count in plan:
+        print(f"  {name}: {count} file(s)  ->  {target}" if count >= 2 else
+              f"  {name}: {count} file(s)  ->  skipped (a merge needs at least two)")
+    if args.dry_run:
+        print("(preview only - nothing was merged)")
+        return 0
+    todo = [p for p in plan if p[3] >= 2]
+    if not todo:
+        print("Nothing to merge.", file=sys.stderr)
+        return 2
+    if ask_yes_no("Continue?", True, answer_mode(args)) is False:
+        print("Stopped: nothing was merged.", file=sys.stderr)
+        return 1
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        print(f"error: cannot create {out_dir}: {exc.strerror or exc}", file=sys.stderr)
+        return 1
+    done = failed = 0
+    for number, (name, folder, target, count) in enumerate(todo, 1):
+        print(f"\n[{number}/{len(todo)}] {name}", flush=True)
+        child = copy.copy(args)
+        child.inputs, child.output, child.each_folder, child.no_confirm = [folder], target, False, True
+        try:
+            code = run(child, parser)
+        except SystemExit as exc:                    # a problem the command reports by stopping (already printed)
+            code = exc.code if isinstance(exc.code, int) else 1
+        if code == 0:
+            done += 1
+        else:
+            failed += 1
+            print(f"Error processing '{name}'", file=sys.stderr)
+    skipped = len(plan) - len(todo)
+    print(f"\nDone: {done} merged" + (f", {failed} failed" if failed else "")
+          + (f", {skipped} skipped" if skipped else "") + ".")
+    return 1 if failed else 0
+
+
 def build_merge_epubs_parser():
     """The command line of merge-epubs (also used to build the settings file)."""
     parser = argparse.ArgumentParser(
@@ -1722,7 +1919,8 @@ def build_merge_epubs_parser():
                         help="the books to merge, in reading order; a folder stands for all the .epub files in it "
                              "(with nothing named, the current folder is used)")
     add_folder_options(parser)
-    parser.add_argument("-o", "--output", default="merged.epub", help="output file (default: merged.epub)")
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="output file (default: merged.epub); with --each-folder, the folder the results go to")
     parser.add_argument("-t", "--title",
                         help="title of the merged book (default: the name all the titles start with, such as "
                              "'Saga' for 'Saga, Vol. 1' ... 'Saga, Vol. 100'; else the folder's name)")
@@ -1731,8 +1929,9 @@ def build_merge_epubs_parser():
                         help="description of the merged book (default: the descriptions of the inputs)")
     parser.add_argument("--cover", type=int, default=1, metavar="N",
                         help="use the cover of the N-th book (default: 1)")
-    parser.add_argument("--flat-toc", action="store_true",
-                        help="list all chapters on one level instead of one entry per book "
+    parser.add_argument("--flat-toc", "--flat", "--no-nesting", dest="flat_toc", action="store_true",
+                        help="no nesting: list all chapters of all books on one level instead of one entry per "
+                             "book, so a single extra chapter sits among the others "
                              "(and leave out the generated cover and description pages)")
     parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
     parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
@@ -1753,13 +1952,24 @@ def merge_epubs_main(argv=None):
     args = parse_with_settings(parser, "merge-epubs", argv)
     if not 1 <= args.jpg_quality <= 95:
         parser.error("--jpg-quality must be between 1 and 95")
-    convert_images = answer_mode(args) or "ask"
+    if args.each_folder:
+        return merge_each_folder(args, parser, ".epub", merge_epubs_run)
+    return merge_epubs_run(args, parser)
 
-    output = args.output if args.output.lower().endswith(".epub") else args.output + ".epub"
+
+def merge_epubs_run(args, parser):
+    """Merge the books named in `args`; returns the exit code."""
+    convert_images = answer_mode(args) or "ask"
+    ignore = Ignorer.from_args(args)
+
+    output = args.output or "merged.epub"
+    if not output.lower().endswith(".epub"):
+        output += ".epub"
     try:
-        inputs, expanded = gather_inputs(args.inputs, ".epub", args.sort, args.reverse, skip=output)
+        inputs, expanded = gather_inputs(args.inputs, ".epub", args.sort, args.reverse, skip=output, ignore=ignore)
     except ValueError as exc:
         parser.error(str(exc))
+    ignore.report()
     if len(inputs) < 2:
         parser.error(f"need at least two EPUB files to merge, but found {len(inputs)}. Name the files, or give "
                      f"the folder they are in (with nothing named, the current folder is used)")
@@ -1797,6 +2007,7 @@ def merge_epubs_main(argv=None):
         for b in books:
             b.zf.close()
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
+    compress_after(output, args)
     return 0
 
 
@@ -2003,7 +2214,8 @@ def build_merge_pdfs_parser():
                         help="the files to merge, in order; 'file.pdf:1-3,7' selects pages; a folder stands for "
                              "all the .pdf files in it (with nothing named, the current folder is used)")
     add_folder_options(parser)
-    parser.add_argument("-o", "--output", default="merged.pdf", help="output file (default: merged.pdf)")
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="output file (default: merged.pdf); with --each-folder, the folder the results go to")
     parser.add_argument("-t", "--title",
                         help="title of the merged PDF (default: the name all the titles start with, such as "
                              "'Saga' for 'Saga 1' ... 'Saga 100'; else the folder's name)")
@@ -2016,8 +2228,10 @@ def build_merge_pdfs_parser():
                         help="text file with one password per line (passwords you already know)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--no-bookmarks", action="store_true", help="leave bookmarks out completely")
-    group.add_argument("--keep-bookmarks-only", action="store_true",
-                       help="keep the files' own bookmarks but add no entry per file")
+    group.add_argument("--keep-bookmarks-only", "--flat", "--no-nesting", dest="keep_bookmarks_only",
+                       action="store_true",
+                       help="no nesting: keep the files' own bookmarks but add no entry per file, so a single "
+                            "extra chapter file sits among the others")
     parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
     add_config_options(parser)
     return parser
@@ -2031,11 +2245,22 @@ def merge_pdfs_main(argv=None):
     parser = build_merge_pdfs_parser()
     args = parse_with_settings(parser, "merge-pdfs", argv)
 
-    output = args.output if args.output.lower().endswith(".pdf") else args.output + ".pdf"
+    if args.each_folder:
+        return merge_each_folder(args, parser, ".pdf", merge_pdfs_run)
+    return merge_pdfs_run(args, parser)
+
+
+def merge_pdfs_run(args, parser):
+    """Merge the PDF files named in `args`; returns the exit code."""
+    ignore = Ignorer.from_args(args)
+    output = args.output or "merged.pdf"
+    if not output.lower().endswith(".pdf"):
+        output += ".pdf"
     try:
-        inputs, expanded = gather_inputs(args.inputs, ".pdf", args.sort, args.reverse, skip=output)
+        inputs, expanded = gather_inputs(args.inputs, ".pdf", args.sort, args.reverse, skip=output, ignore=ignore)
     except ValueError as exc:
         parser.error(str(exc))
+    ignore.report()
     if len(inputs) < 2:
         parser.error(f"need at least two PDF files to merge, but found {len(inputs)}. Name the files, or give "
                      f"the folder they are in (with nothing named, the current folder is used)")
@@ -2065,6 +2290,7 @@ def merge_pdfs_main(argv=None):
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Saved {output} ({total} pages, {os.path.getsize(output) / 1024:.0f} KB)")
+    compress_after(output, args)
     return 0
 
 
@@ -2149,16 +2375,18 @@ def expand_inputs(inputs):
     return out
 
 
-def collect_jobs(inputs, recursive: bool, out_dir: Path):
+def collect_jobs(inputs, recursive: bool, out_dir: Path, ignore=None):
     """Return [(pdf_path, relative_subdir)] with duplicates and output dir removed."""
     jobs, seen = [], set()
 
-    def add(path: Path, rel: Path):
+    def add(path: Path, rel: Path, root=None):
         try:
             rp = path.resolve()
         except OSError:
             return
         if rp in seen or out_dir in rp.parents:
+            return
+        if ignore and ignore.matches(path, root):
             return
         seen.add(rp)
         jobs.append((path, rel))
@@ -2177,11 +2405,12 @@ def collect_jobs(inputs, recursive: bool, out_dir: Path):
                 for root, dirs, files in os.walk(p, onerror=on_error):
                     dirs.sort()
                     # prune the output folder so we never scan our own output
-                    dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != out_dir]
+                    dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != out_dir
+                               and not (ignore and ignore.matches(Path(root) / d, p))]
                     rel = Path(root).relative_to(p)
                     for name in sorted(files):
                         if name.lower().endswith(".pdf"):
-                            add(Path(root) / name, rel)
+                            add(Path(root) / name, rel, p)
             else:
                 try:
                     names = sorted(os.listdir(p))
@@ -2191,7 +2420,7 @@ def collect_jobs(inputs, recursive: bool, out_dir: Path):
                 for name in names:
                     f = p / name
                     if name.lower().endswith(".pdf") and f.is_file():
-                        add(f, Path("."))
+                        add(f, Path("."), p)
         else:
             warn(f"not found: {p}")
     return jobs
@@ -2488,6 +2717,7 @@ def unlock_build_parser():
     ap.add_argument("--dry-run", action="store_true",
                     help="Show what would happen; write nothing")
     ap.add_argument("--log", metavar="CSV", help="Write a per-file CSV report")
+    add_ignore_option(ap)
     add_config_options(ap)
     return ap
 
@@ -2529,7 +2759,9 @@ def unlock_pdfs_main(argv=None) -> int:
               "originals.", file=sys.stderr)
         return 2
 
-    jobs = collect_jobs(args.inputs, args.recursive, out_dir)
+    ignore = Ignorer.from_args(args)
+    jobs = collect_jobs(args.inputs, args.recursive, out_dir, ignore)
+    ignore.report()
     if not jobs:
         print("No PDF files found.", file=sys.stderr)
         return 2
@@ -2736,7 +2968,11 @@ def build_rename_epubs_parser():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--author", action="store_true", help='name files "Title - Author.epub"')
     group.add_argument("--author-first", action="store_true", help='name files "Author - Title.epub"')
+    parser.add_argument("-o", "--output", metavar="FOLDER",
+                        help="do not rename the files: save copies with the new names in this folder (created if "
+                             "needed) and leave the originals as they are")
     parser.add_argument("--dry-run", action="store_true", help="preview only; rename nothing")
+    add_ignore_option(parser)
     add_config_options(parser)
     return parser
 
@@ -2751,13 +2987,24 @@ def rename_epubs_main(argv=None):
     if not folder.is_dir():
         print(f"error: not a folder: {folder}", file=sys.stderr)
         return 2
+    ignore = Ignorer.from_args(args)
     epubs = sorted(p for p in folder.iterdir()
-                   if p.is_file() and p.suffix.lower() == ".epub")
+                   if p.is_file() and p.suffix.lower() == ".epub" and not ignore.matches(p, folder))
+    ignore.report()
     if not epubs:
         print("No .epub files found in", folder)
         return 0
 
-    taken = {p.name.lower() for p in epubs}
+    target_folder = Path(args.output).resolve() if args.output else folder
+    copying = target_folder != folder
+    if copying and not dry_run:
+        try:
+            target_folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"error: cannot create {target_folder}: {e.strerror or e}", file=sys.stderr)
+            return 2
+    taken = {p.name.lower() for p in epubs} if not copying else (
+        {p.name.lower() for p in target_folder.glob("*")} if target_folder.is_dir() else set())
     renamed = failed = 0
     for path in epubs:
         try:
@@ -2770,27 +3017,33 @@ def rename_epubs_main(argv=None):
         if not stem:
             print(f"SKIP  {path.name}: no usable title")
             continue
-        if path.name == f"{stem}.epub":
+        if path.name == f"{stem}.epub" and not copying:
             print(f"OK    {path.name}: already named correctly")
             continue
 
-        taken.discard(path.name.lower())
-        target = unique_path(folder, stem, taken)
+        if not copying:
+            taken.discard(path.name.lower())
+        target = unique_path(target_folder, stem, taken)
         taken.add(target.name.lower())
 
-        print(f"{'WOULD ' if dry_run else ''}RENAME  {path.name}  ->  {target.name}")
+        verb = "COPY" if copying else "RENAME"
+        print(f"{'WOULD ' if dry_run else ''}{verb}  {path.name}  ->  {target.name}")
         if not dry_run:
             try:
-                path.rename(target)
+                if copying:
+                    shutil.copy2(path, target)
+                else:
+                    path.rename(target)
             except OSError as e:
-                print(f"FAIL  {path.name}: cannot rename ({e})")
+                print(f"FAIL  {path.name}: cannot {'copy' if copying else 'rename'} ({e})")
                 taken.discard(target.name.lower())
-                taken.add(path.name.lower())
+                if not copying:
+                    taken.add(path.name.lower())
                 failed += 1
                 continue
         renamed += 1
 
-    print(f"\n{renamed} file(s) {'would be ' if dry_run else ''}renamed.")
+    print(f"\n{renamed} file(s) {'would be ' if dry_run else ''}{'copied to ' + str(target_folder) if copying else 'renamed'}.")
     return 1 if failed else 0
 
 
@@ -5593,7 +5846,7 @@ def settings_options(parser):
         if not action.option_strings or action.dest in CONFIG_SKIP_DESTS:
             continue
         if isinstance(action, (argparse._HelpAction, argparse._VersionAction, argparse._AppendAction,
-                               argparse._CountAction, argparse._AppendConstAction)):
+                               argparse._CountAction, argparse._AppendConstAction)) and action.dest != 'ignore':
             continue
         found[action.dest] = action
     return found
@@ -5606,6 +5859,8 @@ def convert_setting(action, raw, key):
         return NOTHING
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         return action.const if parse_yes_no(text, key) else action.default
+    if isinstance(action, argparse._AppendAction):         # --ignore: several patterns, separated by ; or new lines
+        return [piece.strip() for piece in re.split(r'[;\n]', text) if piece.strip()]
     if action.nargs is not None:
         raise ConfigError(f'"{key}" cannot be set in a settings file')
     value = text
@@ -5744,7 +5999,8 @@ def parse_with_settings(parser, command, argv):
             if names & given:                      # a choice typed on the command line replaces the file's
                 for name in names - given:
                     defaults.pop(name, None)
-        for name in given:
+        adds_up = {a.dest for a in parser._actions if isinstance(a, argparse._AppendAction)}
+        for name in given - adds_up:                # a list option (--ignore): the file's and the typed ones add up
             defaults.pop(name, None)
         if defaults:
             print(f'using settings from {used}', file=sys.stderr)
@@ -6640,7 +6896,7 @@ def check_disk_links(path, root):
     return report
 
 
-def _collect_link_targets(arguments, subfolders):
+def _collect_link_targets(arguments, subfolders, ignore=None):
     """Expand files and folders into [(kind, path, root)]; kind is 'epub', 'html' or 'css'."""
     targets, seen = [], set()
 
@@ -6653,9 +6909,11 @@ def _collect_link_targets(arguments, subfolders):
     for arg in arguments:
         if os.path.isdir(arg):
             for folder, dirs, files in os.walk(arg):
-                dirs[:] = sorted((d for d in dirs if not d.startswith(".")), key=natural_key) if subfolders else []
+                dirs[:] = sorted((d for d in dirs if not d.startswith(".")
+                                  and not (ignore and ignore.matches(os.path.join(folder, d), arg))),
+                                 key=natural_key) if subfolders else []
                 for name in sorted(files, key=natural_key):
-                    if name.startswith("."):
+                    if name.startswith(".") or (ignore and ignore.matches(os.path.join(folder, name), arg)):
                         continue
                     full = os.path.join(folder, name)
                     if name.lower().endswith(".epub"):
@@ -6663,6 +6921,8 @@ def _collect_link_targets(arguments, subfolders):
                     elif _kind_of(name):
                         add(_kind_of(name), full, arg)
         elif os.path.isfile(arg):
+            if ignore and ignore.matches(arg):
+                continue
             if arg.lower().endswith(".epub"):
                 add("epub", arg, None)
             elif _kind_of(arg):
@@ -6685,6 +6945,8 @@ def build_check_links_parser():
                         help="for a folder: look only in the folder itself")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="also list the files that are fine")
+    parser.add_argument("-o", "--output", metavar="FILE", help="also save the report (what is printed) in this text file")
+    add_ignore_option(parser)
     add_config_options(parser)
     return parser
 
@@ -6692,11 +6954,18 @@ def build_check_links_parser():
 def check_links_main(argv=None):
     parser = build_check_links_parser()
     args = parse_with_settings(parser, "check-links", argv)
+    with save_report(args.output):
+        return check_links_run(args, parser)
+
+
+def check_links_run(args, parser):
     paths = []
     for p in args.paths or ["."]:
         expanded = sorted(glob.glob(p), key=natural_key) if glob.has_magic(p) and not os.path.exists(p) else [p]
         paths.extend(expanded or [p])
-    targets = _collect_link_targets(paths, not args.no_subfolders)
+    ignore = Ignorer.from_args(args)
+    targets = _collect_link_targets(paths, not args.no_subfolders, ignore)
+    ignore.report()
     if not targets:
         print("Nothing to check: no .epub, .html, .xhtml, .htm or .css files found.", file=sys.stderr)
         return 2
@@ -7053,15 +7322,17 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
     return done
 
 
-def _compress_targets(arguments):
+def _compress_targets(arguments, ignore=None):
     """[(path, kind)] for the files, folders and patterns typed; kind is 'epub' or 'pdf'."""
     found, seen = [], set()
 
-    def add(path):
+    def add(path, root=None):
         kind = "epub" if path.lower().endswith(".epub") else "pdf" if path.lower().endswith(".pdf") else None
         base = os.path.basename(path)
         if kind is None or base.startswith(".") or base.lower().endswith((".small.epub", ".small.pdf")):
             return False
+        if ignore and ignore.matches(path, root):
+            return True                                 # found, but left out on purpose
         real = os.path.realpath(path)
         if real not in seen:
             seen.add(real)
@@ -7073,7 +7344,7 @@ def _compress_targets(arguments):
             for name in sorted(os.listdir(argument), key=natural_key):
                 full = os.path.join(argument, name)
                 if os.path.isfile(full):
-                    add(full)
+                    add(full, argument)
         elif not os.path.exists(argument) and any(c in argument for c in "*?["):
             matches = sorted(glob.glob(argument), key=natural_key)
             if not any(os.path.isfile(m) and add(m) for m in matches):
@@ -7104,6 +7375,7 @@ def build_compress_parser():
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="password for locked PDFs; repeat it to try several")
     parser.add_argument("--dry-run", action="store_true", help="show the savings but save nothing")
+    add_ignore_option(parser)
     add_config_options(parser)
     return parser
 
@@ -7121,7 +7393,9 @@ def compress_main(argv=None):
             parser.error("--max-side must be at least 100")
         max_side = args.max_side
         quality = 80 if quality is None else quality     # asking for shrinking means pictures are processed
-    targets = _compress_targets(args.paths)
+    ignore = Ignorer.from_args(args)
+    targets = _compress_targets(args.paths, ignore)
+    ignore.report()
     if not targets:
         print("Nothing to compress: no .epub or .pdf files found.", file=sys.stderr)
         return 2
@@ -7812,7 +8086,7 @@ def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
     return rep
 
 
-def validate_collect(paths: Sequence[str], recursive: bool) -> List[Path]:
+def validate_collect(paths: Sequence[str], recursive: bool, ignore: Optional[Ignorer] = None) -> List[Path]:
     files: List[Path] = []
     seen: Set[Path] = set()
 
@@ -7836,6 +8110,7 @@ def validate_collect(paths: Sequence[str], recursive: bool) -> List[Path]:
                     if f.is_file()
                     and not f.name.startswith(".")
                     and f.suffix.lower() in (".epub", ".pdf")
+                    and not (ignore and ignore.matches(f, p))
                 )
             except OSError as exc:
                 print(f"Could not read folder {p}: {exc}", file=sys.stderr)
@@ -7843,7 +8118,8 @@ def validate_collect(paths: Sequence[str], recursive: bool) -> List[Path]:
             for f in found:
                 add(f)
         elif p.is_file():
-            add(p)
+            if not (ignore and ignore.matches(p)):
+                add(p)
         else:
             print(f"Not found: {p}", file=sys.stderr)
     return files
@@ -7899,6 +8175,7 @@ def build_validate_parser():
     add_answer_options(ap, asks=False)
     ap.add_argument("paths", nargs="*", help="files or folders to check (default: the current folder)")
     ap.add_argument("-r", "--recursive", action="store_true", help="include sub-folders")
+    ap.add_argument("-o", "--output", metavar="FILE", help="also save the report (what is printed) in this text file")
     ap.add_argument("--json", metavar="FILE", help="also write full results to a JSON file")
     ap.add_argument(
         "--strict",
@@ -7933,6 +8210,7 @@ def build_validate_parser():
     ap.add_argument(
         "--version", action="store_true", help="print version and tool status, then exit"
     )
+    add_ignore_option(ap)
     add_config_options(ap)
     return ap
 
@@ -7940,12 +8218,19 @@ def build_validate_parser():
 def validate_main(argv=None) -> int:
     ap = build_validate_parser()
     args = parse_with_settings(ap, "validate", argv)
+    with save_report(args.output):
+        return validate_run(args, ap)
+
+
+def validate_run(args, ap) -> int:
 
     if args.version:
         validate_print_version()
         return 0
 
-    files = validate_collect(args.paths or ["."], args.recursive)
+    ignore = Ignorer.from_args(args)
+    files = validate_collect(args.paths or ["."], args.recursive, ignore)
+    ignore.report()
     if not files:
         print("No .epub or .pdf files found.")
         return 2
