@@ -416,7 +416,8 @@ def add_folder_options(parser):
                              "name follow in their usual order); the same as --arrange without the questions")
     parser.add_argument("--compress", metavar="LEVEL", choices=tuple(COMPRESS_LEVELS),
                         help="after merging, also make a smaller copy with the compress command, at this level "
-                             "(safe, balanced or strong); the copy is saved next to the merged file as name.small.ext")
+                             "(safe, balanced or strong; see 'help compress' for what they mean); the copy is saved "
+                             "next to the merged file as name.small.ext")
 
 
 # Words that cannot end the shared start of some titles: "Saga, Vol." gives "Saga", "Harry Potter and the" gives
@@ -7584,7 +7585,13 @@ def build_compress_parser():
                         help='where to save the small copies (default: next to each original, as "name.small.ext"); '
                              "with a single file, a file name ending in .epub / .pdf also works")
     parser.add_argument("--level", choices=list(COMPRESS_LEVELS), default="balanced",
-                        help="safe = lossless; balanced = lighter pictures (default); strong = smallest")
+                        help="how much to squeeze. safe: nothing visible changes (packs the file tighter, drops junk "
+                             "files, re-saves PNGs without losing a pixel; JPEG photos are left alone). balanced "
+                             "(default): also re-saves photos as JPEG quality 80 and shrinks pictures bigger than "
+                             "2000 pixels to 2000; looks the same on a screen. strong: the smallest file: photo "
+                             "quality 60, pictures shrunk to 1400 pixels, and in PDFs photo-like lossless pictures "
+                             "become JPEG; fine for reading, not for printing. (There is no level called "
+                             "aggressive: strong is the top one.)")
     parser.add_argument("--quality", type=int, metavar="1-95", help="JPEG quality of pictures (replaces the level's)")
     parser.add_argument("--max-side", type=int, metavar="PIXELS",
                         help="shrink pictures whose longest side is bigger than this (replaces the level's)")
@@ -10406,16 +10413,22 @@ def usage():
     width = max(map(len, COMMANDS))
     lines = [f"usage: {PROG} COMMAND [options]", "", "commands:"]
     lines += [f"  {name:<{width}}  {text}" for name, (_, text) in COMMANDS.items()]
-    lines += ["", f"Run '{PROG} COMMAND --help' for the options of one command."]
+    lines += ["", f"Run '{PROG} help COMMAND' (or '{PROG} COMMAND --help') for what one command does, all its",
+              "options and examples, for instance:  python booktools.py help compress"]
     return "\n".join(lines)
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     make_console_safe()
-    if not argv or argv[0] in ("-h", "--help", "help"):
+    if not argv or argv[0] in ("-h", "--help"):
         print(usage())
         return 0
+    if argv[0] == "help":                       # "help" alone lists the commands; "help compress" explains one
+        if len(argv) == 1:
+            print(usage())
+            return 0
+        argv = [argv[1], "--help"]
     name, rest = argv[0], argv[1:]
     if name not in COMMANDS:
         close = difflib.get_close_matches(name, COMMANDS, n=1)
