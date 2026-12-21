@@ -127,6 +127,19 @@ def require_pikepdf():
 
 # --------------------------------------------------------------------------- small helpers
 
+# Everything a damaged, password-protected or oddly compressed zip entry can raise while it is read.
+# Catch this (not just BadZipFile) wherever a book is opened, so one bad file is reported, not a crash.
+ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError, OSError)
+
+
+def sha1_for_labels(data):
+    """SHA-1 where the EPUB standard (font keys) or a cache label needs it, never for security."""
+    try:
+        return hashlib.sha1(data, usedforsecurity=False)    # Python 3.9+
+    except TypeError:
+        return hashlib.sha1(data)    # nosec B324 - Python 3.8 has no usedforsecurity flag; not used for security
+
+
 def local(tag):
     """'{namespace}name' -> 'name'."""
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
@@ -664,7 +677,7 @@ def block_text(el):
 
 
 def parse_xml(data):
-    return ET.fromstring(data.lstrip())
+    return parse_untrusted_xml(data.lstrip())
 
 
 def is_external(href):
@@ -727,7 +740,7 @@ def deobfuscate(data, algorithm, identifier):
     The obfuscation key is derived from the book's identifier. A merged book gets a new identifier,
     so the fonts are stored de-obfuscated (which every reader accepts)."""
     if algorithm == FONT_IDPF:
-        key = hashlib.sha1(re.sub(r"[ \t\r\n]", "", identifier).encode("utf-8")).digest()
+        key = sha1_for_labels(re.sub(r"[ \t\r\n]", "", identifier).encode("utf-8")).digest()
         size = 1040
     else:  # Adobe scheme: the key is the book's UUID
         try:
@@ -875,7 +888,7 @@ class Book:
         self._toc = None
         try:
             self.zf = zipfile.ZipFile(file)
-        except (zipfile.BadZipFile, OSError) as exc:
+        except ZIP_READ_ERRORS as exc:
             raise EpubError(f"{file}: cannot be opened as an EPUB ({exc})")
         self.names = {i.filename for i in self.zf.infolist() if not i.filename.endswith("/")}
         self.guide_cover = None             # path of the image/page named by <guide><reference type="cover">
@@ -912,6 +925,8 @@ class Book:
             raise EpubError(f"{self.file}: '{name}' is missing, so this is not a valid EPUB")
         except ET.ParseError as exc:
             raise EpubError(f"{self.file}: cannot parse '{name}' ({exc})")
+        except ZIP_READ_ERRORS as exc:
+            raise EpubError(f"{self.file}: cannot read '{name}' ({exc})")
 
     def resolve(self, base, href):
         """Turn a link found inside file `base` into (path inside the archive, fragment without '#')."""
@@ -1101,7 +1116,7 @@ class Book:
         name = posixpath.basename(cover_item.path)
         try:
             text = self.zf.read(first.path).decode("utf-8", "ignore")
-        except (KeyError, zipfile.BadZipFile, NotImplementedError, RuntimeError):
+        except (KeyError, *ZIP_READ_ERRORS):
             return False
         return name in text or quote(name) in text
 
@@ -2023,7 +2038,7 @@ def merge_epubs_run(args, parser):
                 print(f"     warning: {warning}", file=sys.stderr, flush=True)
         merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description,
                     folder_name_of(inputs, expanded), convert_images, args.cover_format, args.jpg_quality)
-    except (EpubError, zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as exc:
+    except (EpubError, *ZIP_READ_ERRORS) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -2941,7 +2956,7 @@ def pick_author(opf):
 def get_metadata(epub_path):
     """Return (title, author) from the book's OPF; either may be None."""
     with zipfile.ZipFile(epub_path) as z:
-        container = ET.fromstring(z.read("META-INF/container.xml"))
+        container = parse_untrusted_xml(z.read("META-INF/container.xml"))
         opf_path = None
         for el in container.iter():
             if local(el.tag) == "rootfile":
@@ -2949,7 +2964,7 @@ def get_metadata(epub_path):
                 break
         if not opf_path:
             return None, None
-        opf = ET.fromstring(z.read(opf_path))
+        opf = parse_untrusted_xml(z.read(opf_path))
     return pick_title(opf), pick_author(opf)
 
 
@@ -3036,7 +3051,7 @@ def rename_epubs_main(argv=None):
     for path in epubs:
         try:
             title, author = get_metadata(path)
-        except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as e:
+        except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as e:
             print(f"SKIP  {path.name}: unreadable ({e})")
             continue
 
@@ -3651,7 +3666,7 @@ def parse_untrusted_xml(data):
     books don't declare entities - a DOCTYPE that merely points at the XHTML DTD is fine."""
     if _has_entity_declaration(data):
         raise ET.ParseError('entity declarations (<!ENTITY ...>) are not allowed')
-    return ET.fromstring(data)
+    return ET.fromstring(data)  # nosec B314 - entity declarations were refused just above
 
 
 def _find_child(el, name, ns_uri):
@@ -3671,7 +3686,7 @@ def _find_descendants(el, name, ns_uri):
 
 def _idpf_font_key(identifier):
     cleaned = ''.join(c for c in identifier if c not in ' \t\r\n')
-    return hashlib.sha1(cleaned.encode('utf-8')).digest()
+    return sha1_for_labels(cleaned.encode('utf-8')).digest()
 
 
 def _adobe_font_key(identifier):
@@ -3741,7 +3756,7 @@ class ServedBook:
         # chapter sits in this book's spine. Part of the ETag of every page, so a browser that
         # kept a page of one book is never told it is still good for a different book.
         spine_text = '\0'.join(self._spine_keys).encode('utf-8', 'replace')
-        self.page_token = hashlib.sha1(spine_text).hexdigest()[:10]
+        self.page_token = sha1_for_labels(spine_text).hexdigest()[:10]
         try:
             self.toc = self._build_toc()
         except Exception as exc:
@@ -4453,7 +4468,7 @@ def is_wellformed_xhtml(text):
     entities don't cause a false "not well-formed"."""
     if _has_entity_declaration(text):
         return False
-    parser = ET.XMLParser(target=_RootTagProbe())
+    parser = ET.XMLParser(target=_RootTagProbe())  # nosec B314 - the probe only reads the root tag's name
     try:
         parser.feed(text.encode('utf-8'))
         root_tag = parser.close()
@@ -4696,7 +4711,7 @@ class ReaderHandler(BaseHTTPRequestHandler):
             self._send_opened(lower, *fetched)
 
     def _send_buffered(self, epub_path, lower, is_text, raw):
-        digest = hashlib.sha1(raw).hexdigest()[:20]
+        digest = sha1_for_labels(raw).hexdigest()[:20]
         # A page carries this book's nav bar, so its ETag must tell books apart. A stylesheet
         # or font is the same bytes whichever book it is in, and keeps the plain form.
         is_page = lower.endswith(TEXT_DOC_EXTS)
@@ -5255,7 +5270,7 @@ class PdfLibrary:
             if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
                 continue
             rel = p.relative_to(base).as_posix()
-            entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+            entry_id = sha1_for_labels(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
             # `rel` stays as is for the id; what is shown is made safe for a page.
             entries.append(
                 PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
@@ -8784,7 +8799,7 @@ def edit_epub(src, dst, changes, cover_file=None, mode=None):
     notes = []
     try:
         zf = zipfile.ZipFile(src)
-    except (zipfile.BadZipFile, OSError) as exc:
+    except ZIP_READ_ERRORS as exc:
         raise EditError(f"not a readable EPUB ({exc})")
     with zf:
         opf_path, raw, root = epub_package(zf)
@@ -9089,7 +9104,7 @@ def metadata_one(path, kind, changes, args, mode, count):
             with zipfile.ZipFile(path) as zf:
                 _opf, _raw, root = epub_package(zf)
                 info = epub_details(root)
-        except (zipfile.BadZipFile, OSError) as exc:
+        except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
             raise EditError(f"not a readable EPUB ({exc})")
         rows = epub_rows(info)
     else:

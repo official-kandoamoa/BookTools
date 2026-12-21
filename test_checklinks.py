@@ -1,6 +1,11 @@
 import contextlib, io, os, tempfile, unittest, zipfile
 import booktools
 
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
 CONTAINER = ('<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">'
              '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
              '</rootfiles></container>')
@@ -86,10 +91,10 @@ class CheckLinksTest(unittest.TestCase):
     def test_disk_page_and_folder_scan(self):
         os.makedirs(os.path.join(self.dir, "site", "sub"))
         site = os.path.join(self.dir, "site")
-        open(os.path.join(site, "style.css"), "w").write("a{background:url(missing.png)}")
-        open(os.path.join(site, "index.html"), "w").write(
+        write_text(os.path.join(site, "style.css"), "a{background:url(missing.png)}")
+        write_text(os.path.join(site, "index.html"),
             '<link href="style.css" rel="stylesheet"><script src="/app.js"></script><a href="sub/p.html#a">p</a>')
-        open(os.path.join(site, "sub", "p.html"), "w").write('<p id="a"><a href="../index.html">i</a>')
+        write_text(os.path.join(site, "sub", "p.html"), '<p id="a"><a href="../index.html">i</a>')
         code, out = run(site)
         self.assertEqual(code, 1)
         self.assertIn("missing.png", out)

@@ -1,6 +1,11 @@
 import contextlib, io, json, os, tempfile, unittest, zipfile
 import booktools
 
+
+def read_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
 try:
     import pikepdf
 except ImportError:           # pragma: no cover
@@ -95,7 +100,7 @@ class ValidateEpubTest(unittest.TestCase):
         code, out = run(self.dir, "-r", "--quiet", "--json", self.p("r.json"), *NO_JAR)
         self.assertEqual(code, 1)
         self.assertNotIn("a.epub", out)
-        data = json.load(open(self.p("r.json"), encoding="utf-8"))
+        data = read_json(self.p("r.json"))
         self.assertEqual(sorted(d["status"] for d in data), ["FAIL", "PASS"])
 
     def test_strict_counts_extra_files_as_failure(self):
@@ -130,14 +135,15 @@ class ValidatePdfTest(unittest.TestCase):
         pdf.save(self.good)
 
     def test_good_truncated_and_locked(self):
-        data = open(self.good, "rb").read()
+        with open(self.good, "rb") as fh:
+            data = fh.read()
         with open(os.path.join(self.dir, "cut.pdf"), "wb") as fh:
             fh.write(data[: len(data) // 2])
         with pikepdf.open(self.good) as pdf:
             pdf.save(os.path.join(self.dir, "locked.pdf"), encryption=pikepdf.Encryption(user="u", owner="o"))
         code, out = run(self.dir, "--json", os.path.join(self.dir, "r.json"))
         self.assertEqual(code, 1)
-        status = {os.path.basename(d["file"]): d["status"] for d in json.load(open(os.path.join(self.dir, "r.json")))}
+        status = {os.path.basename(d["file"]): d["status"] for d in read_json(os.path.join(self.dir, "r.json"))}
         self.assertEqual(status, {"cut.pdf": "FAIL", "good.pdf": "PASS", "locked.pdf": "UNCHECKED"})
         code, out = run(os.path.join(self.dir, "locked.pdf"), "-p", "u")
         self.assertEqual(code, 0, out)

@@ -70,7 +70,7 @@ Every command explains all its options: `python booktools.py merge-pdfs --help`.
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit` (needs `pypdf`, `pikepdf` and `pillow`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged` (needs `pypdf`, `pikepdf` and `pillow`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### WebP and AVIF covers
 Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge-epubs` can convert such a cover, but only with your say-so:
