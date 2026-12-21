@@ -1,11 +1,10 @@
 # booktools
 
-Ten small tools for ebooks and PDFs, all in one file (`booktools.py`).
+Nine small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
-| `merge-epubs` | Joins several EPUB books into one, with a table of contents that has one entry per book (plus cover, description and details pages when the book has them). |
-| `merge-pdfs` | Joins several PDFs into one, with a bookmark per file. You can take only some pages of a file. |
+| `merge` | Joins several EPUB books into one, or several PDFs into one. It sees which kind you gave it. An EPUB gets a table of contents with one entry per book (plus cover, description and details pages when the book has them); a PDF gets a bookmark per file, and you can take only some pages of a file. (`merge-epubs` and `merge-pdfs` still work as older names.) |
 | `unlock-pdfs` | Makes unlocked copies of PDFs (removes printing/copying restrictions, or the open password if you give it). Your originals are never changed. |
 | `rename-epubs` | Renames EPUB files to their real title (and author). |
 | `validate` | Checks EPUBs and PDFs for problems and says PASS, FAIL or UNCHECKED for each. EPUBs use the official EPUBCheck when available (otherwise a basic built-in check); PDFs get a strict structure check and a page-by-page read. Works on files, a folder, or a folder with sub-folders (`-r`); `--json` saves a full report. |
@@ -21,22 +20,22 @@ Python 3.8 or newer. Each command needs only what it uses:
 
 | Command | Install first |
 |---|---|
-| `merge-epubs`, `rename-epubs`, `check-links`, `serve` | nothing |
+| `merge` (EPUBs), `rename-epubs`, `check-links`, `serve` | nothing |
 | `metadata`, `reorder` | nothing for EPUBs; `pip install pypdf` for PDFs (`pillow` only to convert a new cover picture) |
 | `validate` | nothing for the basic EPUB check; `pip install epubcheck` (+ Java) for the full one; `pip install pikepdf pypdf` for PDFs |
 | `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
-| `merge-pdfs` | `pip install pypdf` |
+| `merge` (PDFs) | `pip install pypdf` |
 | `unlock-pdfs` | `pip install pikepdf` |
 
-(`pip install pillow` is optional: it lets `merge-epubs` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
+(`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
 
 ## How to use it
 
 Type these in a terminal, in the folder that holds `booktools.py`:
 
 ```
-python booktools.py merge-epubs "ebook 1.epub" "ebook 2.epub"
-python booktools.py merge-pdfs "part 1.pdf" "part 2.pdf" -o book.pdf
+python booktools.py merge "ebook 1.epub" "ebook 2.epub"
+python booktools.py merge "part 1.pdf" "part 2.pdf" -o book.pdf
 python booktools.py unlock-pdfs "locked.pdf" -p yourpassword
 python booktools.py rename-epubs --author
 python booktools.py validate my_folder -r
@@ -54,9 +53,11 @@ python booktools.py serve book.epub
 Name a folder instead of single files, or name nothing to use the folder you are in:
 
 ```
-python booktools.py merge-pdfs "C:\path\to\folder"
-python booktools.py merge-epubs
+python booktools.py merge "C:\path\to\folder"
+python booktools.py merge
 ```
+
+If the folder holds both EPUBs and PDFs, `merge` stops and asks you to choose: add `--type epub` or `--type pdf`. EPUBs and PDFs are never mixed in one result. Options that belong to one kind only (EPUB: `-d`, `--cover`, `--cover-format`, `--jpg-quality`; PDF: `-p`, `--password`, `--password-env`, `--password-file`, `--no-bookmarks`) are refused for the other kind.
 
 - The files are put in order by name, with numbers counted as numbers: `Chapter 1`, `Chapter 2`, `Chapter 10`.
 - `--sort name` gives plain alphabetical order instead (`Chapter 1`, `Chapter 10`, `Chapter 2`).
@@ -64,16 +65,16 @@ python booktools.py merge-epubs
 
 - The merged file gets a short title, however many files there are: the name they all start with (`Saga, Vol. 1` ... `Saga, Vol. 100` becomes `Saga`), otherwise the folder's name. `-t "My title"` sets your own.
 
-Every command explains all its options: `python booktools.py merge-pdfs --help`.
+Every command explains all its options: `python booktools.py merge --help`.
 
 ## Good to know
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged` (needs `pypdf`, `pikepdf` and `pillow`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge` (needs `pypdf`, `pikepdf` and `pillow`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### WebP and AVIF covers
-Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge-epubs` can convert such a cover, but only with your say-so:
+Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge` can convert such a cover, but only with your say-so:
 
 - It asks once: `Convert it to PNG? [Y/n, or type png / jpg]`. Press Enter for yes, `n` for no, or type `jpg` to get a JPG instead.
 - `-y` always answers yes (no question). `-n` always answers no (the cover stays as it is). Where nobody can answer (no terminal, for example in a script) the answer is no.
@@ -98,21 +99,22 @@ Every command accepts `-y` ("yes") and `-n` ("no"). They answer every yes/no que
 Almost every option of every command can be saved in one settings file (not file names given on the command line, passwords, or options that take a list such as `--author` or `--do`; `--ignore` can be a list), so you do not have to type it each time. It works the same way for all commands (it is the settings file `serve` always had, made universal).
 
 ```
-python booktools.py merge-epubs --init-config     (writes booktools.ini here, with every setting explained)
+python booktools.py merge --init-config     (writes booktools.ini here, with every setting explained)
 python booktools.py compress --check-config       (says whether the file is valid)
 ```
-- Open `booktools.ini` in any text editor. Each command has its own section named after it (`[merge-epubs]`, `[compress]`, `[serve]` ...), and `[general]` is for everything. To use a setting, remove the `#` in front of it and change the value.
+- Open `booktools.ini` in any text editor. Each command has its own section named after it (`[merge]`, `[compress]`, `[serve]` ...), and `[general]` is for everything. To use a setting, remove the `#` in front of it and change the value.
 - A setting is the name of the command-line option, with `_` instead of `-`: `--cover-format jpg` is `cover_format = jpg`, `--dry-run` is `dry_run = yes`.
 - **What you type on the command line always wins over the file**, and the file wins over the built-in defaults. `--no-config` ignores the file for one run; `--config FILE` uses another file.
 - `[general]` has two settings of its own: `auto_apply_custom_settings` (yes = the file is used automatically, no = only with `--config`) and `answer` (ask, yes or no: the same as always typing `-y` or `-n`).
 - Where the file is looked for (the first one found is used): `booktools.ini` in the current folder, next to the script, then in your user config folder. The old name `epub_server.ini` still works for `serve`. The list is `DEFAULT_CONFIG_LOCATIONS` near the top of the settings code in `booktools.py`.
-- Passwords are never read from the file (it is plain text). Use a password file or an environment variable instead (see `--help` of `merge-pdfs` and `unlock-pdfs`).
+- `merge` has the section `[merge]`. The older names `merge-epubs` and `merge-pdfs` keep their own sections, which only they read.
+- Passwords are never read from the file (it is plain text). Use a password file or an environment variable instead (see `--help` of `merge` and `unlock-pdfs`).
 - A mistake in the file is explained in plain words ("unknown setting ...", "must be one of ..."). A broken file that was found automatically is skipped with a warning; one you named with `--config` stops the command.
 
 ### What `-o` means
 | Command | `-o` is... |
 |---|---|
-| `merge-epubs`, `merge-pdfs` | the **file name** of the merged book (default `merged.epub` / `merged.pdf`). With `--each-folder` it is the **folder** the results go to. |
+| `merge` (also `merge-epubs`, `merge-pdfs`) | the **file name** of the merged book (default `merged.epub` / `merged.pdf`). With `--each-folder` it is the **folder** the results go to. |
 | `compress` | the **folder** for the small copies (default: next to each original as `name.small.ext`). With one input file, a file name ending in `.epub` / `.pdf` also works. |
 | `unlock-pdfs` | the **folder** for the unlocked copies (default `./unlocked_pdfs`). |
 | `rename-epubs` | the **folder** to save renamed copies in (default: rename in place). |
@@ -123,13 +125,13 @@ python booktools.py compress --check-config       (says whether the file is vali
 By default a merged book has one contents entry per book, with that book's chapters inside it. `--flat` (also written `--no-nesting`, `--flat-toc` for EPUBs, `--keep-bookmarks-only` for PDFs) lists all chapters on one level, so an extra single-chapter file is treated exactly like the chapters of the other books. For EPUBs it also leaves out the generated cover, description and details pages, because those belong to a book entry.
 
 ### Batch work and ignoring things
-- **`--each-folder`** (`merge-epubs`, `merge-pdfs`): every sub-folder of the folder you name (default: the current folder) is merged into its own file, named after the folder (`Saga/` becomes `Saga.pdf`). Folders with fewer than two files are skipped, one failing folder never stops the others, and you see a plan first (`--dry-run` shows only the plan). `-o FOLDER` chooses where the results go.
-- **`--compress LEVEL`** (`merge-epubs`, `merge-pdfs`): also make a smaller copy of each merged file (`name.small.ext`) right after merging.
+- **`--each-folder`** (`merge`): every sub-folder of the folder you name (default: the current folder) is merged into its own file, named after the folder (`Saga/` becomes `Saga.pdf`). Folders with fewer than two files are skipped, one failing folder never stops the others, and you see a plan first (`--dry-run` shows only the plan). `-o FOLDER` chooses where the results go.
+- **`--compress LEVEL`** (`merge`): also make a smaller copy of each merged file (`name.small.ext`) right after merging.
 - **`--ignore PATTERN`** (every command that looks for files): leave out files and folders whose name matches. `*` `?` `[abc]` work, capital letters do not matter, and you can repeat it: `--ignore compiled_and_compressed --ignore "*.small.*"`. In `booktools.ini` write `ignore = old; *.tmp`; patterns from the file and the command line are added together.
 
 For example, one command replaces a shell loop that merges each sub-folder and compresses the result:
 ```
-python booktools.py merge-pdfs --each-folder --ignore compiled_and_compressed --compress balanced -y
+python booktools.py merge --each-folder --ignore compiled_and_compressed --compress balanced -y
 ```
 
 ### Seeing and changing a book's details (`metadata`)
@@ -159,7 +161,7 @@ Every entry has a fixed number that does not change while you move things. The m
 - A safety copy `name.bak` is made before the file changes (`--no-backup`, `-o` and `--dry-run` work as in `metadata`).
 
 ### Choosing the order of the files before a merge
-`merge-epubs` and `merge-pdfs` accept `--arrange` (move the files around yourself, or `drop 3` to leave one out) and `--order-file order.txt` (file names, one per line, in the order you want; names it does not list follow in their usual order). To put books under a common parent or group, merge them and use `reorder` afterwards.
+`merge` accepts `--arrange` (move the files around yourself, or `drop 3` to leave one out) and `--order-file order.txt` (file names, one per line, in the order you want; names it does not list follow in their usual order). To put books under a common parent or group, merge them and use `reorder` afterwards.
 
 ## License
 

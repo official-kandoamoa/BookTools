@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-booktools.py - ten small tools for ebooks and PDFs in one file.
+booktools.py - nine small tools for ebooks and PDFs in one file.
 
-    python booktools.py merge-epubs  a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...
-    python booktools.py merge-epubs  [folder] [--sort natural|name]   (a whole folder; none = current folder)
-    python booktools.py merge-pdfs   a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
-    python booktools.py merge-pdfs   [folder] [--sort natural|name]   (a whole folder; none = current folder)
+    python booktools.py merge        a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...   (EPUBs or PDFs)
+    python booktools.py merge        a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
+    python booktools.py merge        [folder] [--sort natural|name]   (a whole folder; none = current folder)
+    (merge-epubs and merge-pdfs are the older names of the same thing)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
     python booktools.py COMMAND --init-config      (write booktools.ini: every setting of every command)
@@ -17,11 +17,11 @@ booktools.py - ten small tools for ebooks and PDFs in one file.
     python booktools.py serve        book.epub | file.pdf | folder  [--share] [--port N] ...
 
 Every command has its own help, with all options and examples:
-    python booktools.py merge-epubs --help
+    python booktools.py merge --help
 
 Needs Python 3.8+. A command needs only what it uses:
-    merge-epubs    nothing (standard library); Pillow is optional, to convert WebP/AVIF covers (asks first)
-    merge-pdfs     pip install pypdf
+    merge          EPUBs: nothing (standard library; Pillow is optional, to convert WebP/AVIF covers, asks first)
+                   PDFs:  pip install pypdf
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
     validate       nothing for a basic EPUB check; pip install epubcheck (+ Java) for the full one; pikepdf / pypdf for PDF
@@ -604,6 +604,9 @@ TEXT_TYPES = (XHTML_TYPE, "text/html", "text/css", "image/svg+xml")
 ABSOLUTE_LINK = re.compile(
     r"""(?P<pre>\b(?:href|src|poster|data|xlink:href)\s*=\s*["']|url\(\s*["']?|@import\s+["'])"""
     r"""/(?!/)(?P<path>[^"'()\s#?<>]+)""", re.I)
+# Every ABSOLUTE_LINK match has a quote or "(" (and maybe spaces) right before its "/", so a file without one of
+# those cannot contain a match. This cheap search lets most files skip the much slower full pattern.
+ABSOLUTE_LINK_HINT = re.compile(r"""["'(]\s*/(?!/)""")
 
 
 CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
@@ -1761,9 +1764,11 @@ class Merger:
                 return match.group(0)
             return match.group("pre") + "/OEBPS/" + quote(new)
 
-        new_text = ABSOLUTE_LINK.sub(absolute, text)
+        new_text = ABSOLUTE_LINK.sub(absolute, text) if ABSOLUTE_LINK_HINT.search(text) else text
         for old, new in self.renames.get(b.index, []):
             for spelling in unique([old, quote(old)]):
+                if spelling not in new_text:                # the pattern below needs the name itself to be there
+                    continue
                 new_text = re.sub(r"(?<![\w%.\-])" + re.escape(spelling) + r"(?![\w\-])",
                                   quote(new) if spelling != old else new, new_text)
         return new_text.encode("utf-8") if new_text != text else data
@@ -2334,6 +2339,168 @@ def merge_pdfs_run(args, parser):
     print(f"Saved {output} ({total} pages, {os.path.getsize(output) / 1024:.0f} KB)")
     compress_after(output, args)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# merge (EPUBs and PDFs in one command)
+# ---------------------------------------------------------------------------
+
+MERGE_HELP = r"""
+merge: merge two or more EPUB files, or two or more PDF files, into a single file.
+
+You do not say which kind: it is read from the files you name (or from the folder you name). EPUBs and PDFs
+cannot be mixed in one result; if a folder holds both, say which with --type epub or --type pdf.
+
+Examples:
+    python booktools.py merge "ebook 1.epub" "ebook 2.epub"
+    python booktools.py merge part1.pdf part2.pdf -o book.pdf -t "The Complete Book"
+    python booktools.py merge "a.pdf:1-3,7" "b.pdf:5-"      # PDF only: some pages of each file
+    python booktools.py merge Saga --sort name              # every book in the folder Saga
+    python booktools.py merge Saga --type pdf               # only the PDFs of a folder that has both kinds
+    python booktools.py merge --each-folder Library -y      # every sub-folder becomes its own file
+
+Options that belong to one kind only (EPUB: -d, --cover, --cover-format, --jpg-quality; PDF: -p, --password,
+--password-env, --password-file, --no-bookmarks) are refused when the files are of the other kind.
+--flat means "no nesting" for both kinds (a contents list or bookmarks without one entry per file).
+
+The older commands merge-epubs and merge-pdfs still work exactly as before.
+"""
+
+MERGE_KINDS = {".epub": "epub", ".pdf": "pdf"}
+MERGE_EPUB_ONLY = {"description": "-d/--description", "cover": "--cover", "cover_format": "--cover-format",
+                   "jpg_quality": "--jpg-quality"}
+MERGE_PDF_ONLY = {"password": "-p/--password", "password_env": "--password-env",
+                  "password_file": "--password-file", "no_bookmarks": "--no-bookmarks"}
+
+
+def build_merge_parser():
+    """The command line of merge (also used to build the settings file): every option of both kinds."""
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} merge", description=MERGE_HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="With nothing named, the .epub or .pdf files of the current folder are merged. Files from a folder "
+               "are put in order by name, with numbers counted as numbers ('part 2' comes before 'part 10'); "
+               "--sort name gives plain alphabetical order.")
+    parser.add_argument("inputs", nargs="*", metavar="FILE_OR_FOLDER",
+                        help="the files to merge, in order (all EPUBs or all PDFs); 'file.pdf:1-3,7' selects pages "
+                             "of a PDF; a folder stands for all the .epub or .pdf files in it (with nothing named, "
+                             "the current folder is used)")
+    parser.add_argument("--type", dest="kind", choices=("auto", "epub", "pdf"), default="auto",
+                        help="what to merge: auto (default) reads it from the files; epub or pdf is needed only "
+                             "when a folder holds both kinds")
+    add_folder_options(parser)
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="output file (default: merged.epub or merged.pdf); with --each-folder, the folder the "
+                             "results go to")
+    parser.add_argument("-t", "--title",
+                        help="title of the merged file (default: the name all the titles start with, such as "
+                             "'Saga' for 'Saga 1' ... 'Saga 100'; else the folder's name)")
+    parser.add_argument("-a", "--author", help="author of the merged file (default: the authors of the inputs)")
+    parser.add_argument("-d", "--description",
+                        help="EPUB only: description of the merged book (default: the descriptions of the inputs)")
+    parser.add_argument("--cover", type=int, default=1, metavar="N",
+                        help="EPUB only: use the cover of the N-th book (default: 1)")
+    parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
+                        help="EPUB only: what WebP/AVIF covers are converted to (default: png)")
+    parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
+                        help="EPUB only: quality when converting to jpg (default: 90)")
+    parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
+                        help="PDF only: password for encrypted input files; repeat it to try several in order")
+    parser.add_argument("--password-env", metavar="VAR",
+                        help="PDF only: read a password from this environment variable")
+    parser.add_argument("--password-file", metavar="FILE",
+                        help="PDF only: text file with one password per line (passwords you already know)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--no-bookmarks", action="store_true", help="PDF only: leave bookmarks out completely")
+    group.add_argument("--flat", "--flat-toc", "--no-nesting", "--keep-bookmarks-only", dest="flat_toc",
+                       action="store_true",
+                       help="no nesting: list all chapters on one level instead of one entry per file, so a single "
+                            "extra chapter file sits among the others (EPUB: also leaves out the generated cover "
+                            "and description pages)")
+    parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
+    add_config_options(parser)
+    return parser
+
+
+def detect_merge_kind(args, ignore=None):
+    """'epub' or 'pdf', read from the files (or the folders) that `args` names. Raises ValueError when it
+    cannot be told: nothing to merge, or both kinds present."""
+    seen = {}                                   # kind -> one example file
+
+    def look_at(path):
+        extension = os.path.splitext(path)[1].lower()
+        kind = MERGE_KINDS.get(extension)
+        if kind is None and os.path.isfile(path):
+            try:
+                kind = {"pdf": "pdf", "zip": "epub"}.get(validate_sniff(path))
+            except OSError:
+                kind = None
+        if kind:
+            seen.setdefault(kind, path)
+
+    def look_in(folder):
+        for extension, kind in MERGE_KINDS.items():
+            found = files_in_folder(folder, extension, ignore=ignore)
+            if found:
+                seen.setdefault(kind, found[0])
+
+    arguments = args.inputs or ["."]
+    if args.each_folder:
+        root = arguments[0]
+        if os.path.isdir(root):
+            for name in sorted(os.listdir(root)):
+                folder = os.path.join(root, name)
+                if not name.startswith(".") and os.path.isdir(folder):
+                    look_in(folder)
+    else:
+        for argument in arguments:
+            path = split_selection(argument)[0]
+            if os.path.isdir(path):
+                look_in(path)
+            elif not os.path.exists(path) and any(c in path for c in "*?["):
+                for match in glob.glob(path):
+                    look_at(match)
+            else:
+                look_at(path)
+    if len(seen) == 2:
+        raise ValueError(f"these are both EPUB and PDF files ({seen['epub']} and {seen['pdf']}), and the two kinds "
+                         f"cannot be merged into one file. Merge them separately: name only one kind, or add "
+                         f"--type epub or --type pdf")
+    if not seen:
+        raise ValueError("no .epub or .pdf files to merge were found. Name the files, or give the folder they are "
+                         "in (with nothing named, the current folder is used)")
+    return next(iter(seen))
+
+
+def merge_main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")      # odd characters in titles must never crash the script
+
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser = build_merge_parser()
+    args = parse_with_settings(parser, "merge", argv)
+    kind = args.kind
+    if kind == "auto":
+        try:
+            kind = detect_merge_kind(args, Ignorer.from_args(args))
+        except ValueError as exc:
+            parser.error(str(exc))
+    typed = options_given(parser, argv)
+    wrong = MERGE_PDF_ONLY if kind == "epub" else MERGE_EPUB_ONLY
+    for dest, flag in wrong.items():
+        if dest in typed:
+            parser.error(f"{flag} only works when merging {'PDF' if kind == 'epub' else 'EPUB'} files, "
+                         f"and these are {kind.upper()} files")
+    if kind == "epub":
+        if not 1 <= args.jpg_quality <= 95:
+            parser.error("--jpg-quality must be between 1 and 95")
+        run, extension = merge_epubs_run, ".epub"
+    else:
+        args.keep_bookmarks_only = args.flat_toc        # the one --flat option, as the PDF code names it
+        run, extension = merge_pdfs_run, ".pdf"
+    if args.each_folder:
+        return merge_each_folder(args, parser, extension, run)
+    return run(args, parser)
 
 
 # ---------------------------------------------------------------------------
@@ -5732,7 +5899,7 @@ def find_config_file():
 GENERAL_KEYS = ('auto_apply_custom_settings', 'answer')
 
 # Names accepted for a section (after lower-casing and '_' -> '-').
-SECTION_NAMES = ('general', 'merge-epubs', 'merge-pdfs', 'unlock-pdfs', 'rename-epubs', 'compress',
+SECTION_NAMES = ('general', 'merge', 'merge-epubs', 'merge-pdfs', 'unlock-pdfs', 'rename-epubs', 'compress',
                  'check-links', 'validate', 'metadata', 'reorder', 'serve')
 SECTION_ALIASES = {'server': 'serve'}
 
@@ -5995,7 +6162,7 @@ def add_config_options(parser):
 
 def settings_parsers():
     """{command: parser} of every command whose settings are made from its command-line options."""
-    return {'merge-epubs': build_merge_epubs_parser(), 'merge-pdfs': build_merge_pdfs_parser(),
+    return {'merge': build_merge_parser(), 'merge-epubs': build_merge_epubs_parser(), 'merge-pdfs': build_merge_pdfs_parser(),
             'unlock-pdfs': unlock_build_parser(), 'rename-epubs': build_rename_epubs_parser(),
             'compress': build_compress_parser(), 'check-links': build_check_links_parser(),
             'validate': build_validate_parser(), 'metadata': build_metadata_parser(),
@@ -7196,7 +7363,9 @@ def compress_epub(src, dst, quality, max_side):
                 member.external_attr = 0o644 << 16
                 member.compress_type = zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED
                 out.writestr(member, data, compresslevel=9)
-        _verify_epub(src, tmp)
+        # Pictures keep their names and everything else is copied as it was, so the links can only change when
+        # junk files were left out: the (slow) link check is only needed then.
+        _verify_epub(src, tmp, check_links=done["junk"] > 0)
         os.replace(tmp, dst)
     finally:
         if os.path.exists(tmp):
@@ -7204,7 +7373,7 @@ def compress_epub(src, dst, quality, max_side):
     return done
 
 
-def _verify_epub(src, result):
+def _verify_epub(src, result, check_links=True):
     """The rebuilt book must be a sound zip and must not have more broken links than the original."""
     try:
         with zipfile.ZipFile(result) as zf:
@@ -7218,6 +7387,8 @@ def _verify_epub(src, result):
         had_mimetype = "mimetype" in zf.namelist()
     if had_mimetype and first != "mimetype":
         raise CompressError("the small copy does not start with the mimetype file")
+    if not check_links:
+        return
     after = check_epub_links(result)
     if after.problems or after.hidden_problems:
         before = check_epub_links(src)
@@ -10217,8 +10388,9 @@ def arrange_files(files, args, path_of=lambda f: f):
 # ---------------------------------------------------------------------------
 
 COMMANDS = {
-    "merge-epubs": (merge_epubs_main, "merge two or more EPUB files into one"),
-    "merge-pdfs": (merge_pdfs_main, "merge two or more PDF files into one (page selection, bookmarks)"),
+    "merge": (merge_main, "merge two or more EPUB files, or two or more PDF files, into one (the kind is detected)"),
+    "merge-epubs": (merge_epubs_main, "merge EPUBs into one (older name: the same as merge, for EPUBs only)"),
+    "merge-pdfs": (merge_pdfs_main, "merge PDFs into one (older name: the same as merge, for PDFs only)"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
     "validate": (validate_main, "check EPUBs and PDFs for problems (EPUBCheck, qpdf, page by page)"),
