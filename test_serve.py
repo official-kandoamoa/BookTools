@@ -2677,6 +2677,29 @@ class ReviewFindingsTests(TempDirCase):
         struct.pack_into('<I', raw, raw.find(b'PK\x01\x02') + 24, 100)  # directory: file_size
         Path(path).write_bytes(bytes(raw))
 
+    def test_streamed_entries_read_under_the_source_lock(self):
+        # Python 3.8's zipfile read a wrong shared file position while other entries were still streaming,
+        # and called a good file a zip bomb; every read of an open entry must therefore take the lock.
+        path = self.tmp / 'locked.zip'
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as z:
+            z.writestr('a.txt', b'hello world')
+        src = es.ZipSource(path)
+        f, size, _validator = src.open('a.txt')
+        self.assertEqual(size, 11)
+        with f:
+            self.assertTrue(src._lock.acquire(blocking=False))     # not held while idle
+            try:
+                reader = threading.Thread(target=lambda: results.append(f.read(5)))
+                results = []
+                reader.start()
+                reader.join(0.3)
+                self.assertTrue(reader.is_alive())                 # blocked: the read waits for the lock
+            finally:
+                src._lock.release()
+            reader.join(5)
+            self.assertEqual(results, [b'hello'])
+            self.assertEqual(f.read(), b' world')
+
     # 1. the in-memory cap must hold even when the zip directory lies about sizes
 
     def test_zip_read_cap_holds_when_the_directory_understates_the_size(self):

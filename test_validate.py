@@ -1,4 +1,4 @@
-import contextlib, io, json, os, tempfile, unittest, zipfile
+import contextlib, io, json, os, random, tempfile, unittest, zipfile
 import booktools
 
 
@@ -111,7 +111,12 @@ class ValidateEpubTest(unittest.TestCase):
     def test_nothing_to_check_and_compress_output_still_valid(self):
         empty = tempfile.mkdtemp(dir=self.dir)
         self.assertEqual(run(empty)[0], 2)
-        write_epub(self.p("b.epub"), extra={"OEBPS/ch.xhtml": "<html>" + "<p>x</p>" * 3000 + "</html>"})
+        # A junk file that compress drops (its content is varied, so it cannot shrink on its own): this makes the
+        # result smaller on every Python version, whatever the zip library's own compression does.
+        rng = random.Random(1)
+        junk = "".join(rng.choice("abcdefghij klmnop") for _ in range(6000))
+        write_epub(self.p("b.epub"), extra={"OEBPS/ch.xhtml": "<html>" + "<p>x</p>" * 3000 + "</html>",
+                                            ".DS_Store": junk})
         self.assertEqual(booktools.main(["compress", self.p("b.epub")]), 0)
         self.assertTrue(os.path.exists(self.p("b.small.epub")))
         code, out = run(self.p("b.small.epub"), *NO_JAR)

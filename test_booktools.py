@@ -49,8 +49,9 @@ def make_epub(path, title, *, version="2.0", lang="en", cover=None, description=
         meta += f"<dc:description>{description}</dc:description>"
     meta += extra_meta
     if cover:
+        cover_properties = ' properties="cover-image"' if version.startswith("3") else ""
         items.append(f'<item id="cover-image" href="images/{cover_name}" media-type="{cover_media}"'
-                     f'{" properties=\"cover-image\"" if version.startswith("3") else ""}/>')
+                     f'{cover_properties}/>')
         files[f"OEBPS/images/{cover_name}"] = cover_bytes
         if not version.startswith("3"):
             meta += '<meta name="cover" content="cover-image"/>'
@@ -80,10 +81,11 @@ def make_epub(path, title, *, version="2.0", lang="en", cover=None, description=
             + "</ol></nav></body></html>")
         if not nav_orphan:
             spine.insert(0, '<itemref idref="nav" linear="no"/>')
+    toc_attribute = ' toc="ncx"' if with_toc else ""
     opf = (f'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="{version}" '
            'unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" '
            f'xmlns:opf="http://www.idpf.org/2007/opf">{meta}</metadata><manifest>{"".join(items)}</manifest>'
-           f'<spine{" toc=\"ncx\"" if with_toc else ""}>{"".join(spine)}</spine></package>')
+           f'<spine{toc_attribute}>{"".join(spine)}</spine></package>')
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
         zf.writestr("META-INF/container.xml",

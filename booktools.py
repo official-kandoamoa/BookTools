@@ -3486,6 +3486,48 @@ def _check_size(name, size):
         raise ResourceTooLargeError(name, size, MAX_INMEMORY_BYTES)
 
 
+class _LockedReader:
+    """An open zip entry whose reads wait for the ZipSource lock.
+
+    Python 3.8's zipfile checks "does this entry overlap the next one?" with the position of the one file
+    shared by every open entry. While another thread was still streaming from the same book, that position was
+    wrong, and a good file was reported as a zip bomb (a 500 error, about one run in five under 60 simultaneous
+    requests). Taking the same lock for every read, not just for opening, keeps the position consistent."""
+
+    def __init__(self, entry, lock):
+        self._entry = entry
+        self._lock = lock
+
+    def read(self, *args):
+        with self._lock:
+            return self._entry.read(*args)
+
+    def read1(self, *args):
+        with self._lock:
+            return self._entry.read1(*args)
+
+    def readinto(self, buffer):
+        with self._lock:
+            return self._entry.readinto(buffer)
+
+    def seek(self, *args):
+        with self._lock:
+            return self._entry.seek(*args)
+
+    def close(self):
+        with self._lock:
+            self._entry.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def __getattr__(self, name):                # anything else (readable, closed, name, ...) is passed on
+        return getattr(self._entry, name)
+
+
 class ZipSource:
     """Reads epub content directly from the .epub zip - no extraction."""
 
@@ -3556,7 +3598,7 @@ class ZipSource:
                 f = self._zf.open(info)
             except (NotImplementedError, RuntimeError) as exc:
                 raise self._unsupported(name, exc) from exc
-        return f, info.file_size, f'{info.CRC:08x}-{info.file_size:x}'
+        return _LockedReader(f, self._lock), info.file_size, f'{info.CRC:08x}-{info.file_size:x}'
 
     def canonical(self, name):
         """The name `name` is really stored under (reads tolerate Unicode-normalization and
@@ -6152,7 +6194,7 @@ def add_config_options(parser):
     group = parser.add_argument_group('settings file (booktools.ini)')
     group.add_argument('--config', metavar='FILE',
                        help='read default settings from this file (otherwise the first file that exists in '
-                            'DEFAULT_CONFIG_LOCATIONS, a list near the top of this script, is used)')
+                            'DEFAULT_CONFIG_LOCATIONS, a list in the settings part of this script, is used)')
     group.add_argument('--no-config', action='store_true', help='ignore any settings file this time')
     group.add_argument('--init-config', action='store_true',
                        help='write a commented settings file with every setting of every command (to --config '
@@ -6482,7 +6524,7 @@ def serve_main(argv=None):
         '--config',
         metavar='FILE',
         help='read default settings from this file (otherwise the first file that exists in '
-        'DEFAULT_CONFIG_LOCATIONS, a list near the top of this script, is used)',
+        'DEFAULT_CONFIG_LOCATIONS, a list in the settings part of this script, is used)',
     )
     configuration.add_argument(
         '--no-config', action='store_true', help='ignore any settings file this time'
