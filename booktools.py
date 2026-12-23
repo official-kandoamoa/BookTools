@@ -46,6 +46,13 @@ if sys.version_info < (3, 8):  # checked before anything newer is imported or us
         'it with that, e.g. "python3.11 booktools.py serve book.epub".'
     )
 
+if __name__ == "__main__":
+    # Ctrl+C while Python is still loading this file would print a long error; nothing exists yet that needs
+    # cleaning up, so just leave. (Replaced by the normal handling right before the command starts.)
+    import os as _early_os
+    import signal as _early_signal
+    _early_signal.signal(_early_signal.SIGINT, lambda *_: _early_os._exit(130))
+
 import argparse
 import bisect
 import configparser
@@ -68,6 +75,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import contextlib
 import copy
 import fnmatch
@@ -622,6 +630,46 @@ CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
   </rootfiles>
 </container>
 """
+
+
+def explain_os_error(exc):
+    """A file-system error in plain words (and say that the original file was not touched)."""
+    code = getattr(exc, "errno", None)
+    reasons = {errno.ENOSPC: "the disk is full", errno.EFBIG: "the file would be too large for this disk or folder",
+               errno.EACCES: "no permission to write there", errno.EPERM: "no permission to write there",
+               errno.EROFS: "that place is read-only"}
+    if getattr(errno, "EDQUOT", None):
+        reasons[errno.EDQUOT] = "the disk quota is used up"
+    return reasons.get(code) or getattr(exc, "strerror", None) or str(exc)
+
+
+_leftover_folders_checked = set()
+
+
+def note_old_leftovers(folder):
+    """Say so (once per folder) when files from an earlier run that was killed are lying around: a run that is
+    stopped with Ctrl+C or a normal close cleans up after itself, but one that is killed outright (power cut,
+    "End task", kill -9) cannot. Nothing is deleted; only old files of the kinds this tool makes are listed."""
+    folder = os.path.abspath(folder or ".")
+    if folder in _leftover_folders_checked:
+        return
+    _leftover_folders_checked.add(folder)
+    old = []
+    try:
+        base = glob.escape(folder)
+        for pattern in ("*.epub.part", "*.pdf.part", ".unlock_*.tmp", ".booktools_*.tmp"):
+            for path in glob.glob(os.path.join(base, pattern)):
+                try:
+                    if time.time() - os.path.getmtime(path) > 600:      # younger ones may belong to a run in progress
+                        old.append(os.path.basename(path))
+                except OSError:
+                    pass
+    except Exception:
+        return
+    if old:
+        shown = ", ".join(sorted(old)[:5]) + (f" and {len(old) - 5} more" if len(old) > 5 else "")
+        print(f"note: {len(old)} unfinished file(s) from an earlier run that was killed are in {folder}: {shown}. "
+              f"They are incomplete and safe to delete.", file=sys.stderr)
 
 
 class EpubError(Exception):
@@ -1981,6 +2029,7 @@ class Merger:
     # 9) Write the EPUB (to a temporary file first, so a failure never leaves a half-written book behind).
     def write_epub(self, output, opf, toc, meta):
         os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+        note_old_leftovers(os.path.dirname(os.path.abspath(output)))
         tmp = output + ".part"
         try:
             with zipfile.ZipFile(tmp, "w") as zf:
@@ -2249,6 +2298,8 @@ def merge_epubs_run(args, parser):
         merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description,
                     folder_name_of(inputs, expanded), convert_images, args.cover_format, args.jpg_quality)
     except (EpubError, *ZIP_READ_ERRORS) as exc:
+        if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+            exc = f"could not save the merged book: {explain_os_error(exc)}. Nothing was changed"
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -2436,6 +2487,7 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", fold
     writer.add_metadata(combined_info(sources, title, author, folder_name))
     total = len(writer.pages)
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    note_old_leftovers(os.path.dirname(os.path.abspath(output)))
     tmp = output + ".part"
     try:
         with open(tmp, "wb") as fh:
@@ -2539,6 +2591,8 @@ def merge_pdfs_run(args, parser):
             print(f"  {s.index}. {s.title}  ({len(s.pages)} of {len(s.reader.pages)} pages{part})", flush=True)
         total = merge_pdfs(sources, output, args.title, args.author, bookmarks, folder_name_of(inputs, expanded))
     except (PdfMergeError, OSError) as exc:
+        if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+            exc = f"could not save the merged PDF: {explain_os_error(exc)}. Nothing was changed"
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Saved {output} ({total} pages, {os.path.getsize(output) / 1024:.0f} KB)")
@@ -2985,6 +3039,7 @@ def choose_output(dst: Path, policy: str) -> Path | None:
 def save_verified(pdf, final: Path, expected_pages: int) -> None:
     """Write to a temp file, verify it, then atomically move it into place."""
     final.parent.mkdir(parents=True, exist_ok=True)
+    note_old_leftovers(str(final.parent))
     fd, tmp_name = tempfile.mkstemp(prefix=".unlock_", suffix=".tmp", dir=final.parent)
     os.close(fd)
     # mkstemp creates the file with mode 0600; apply the usual default
@@ -7615,6 +7670,7 @@ def compress_epub(src, dst, quality, max_side):
         raise CompressError(f"not a readable EPUB ({exc})")
     tmp = dst + ".part"
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    note_old_leftovers(os.path.dirname(os.path.abspath(dst)))
     try:
         with zf, zipfile.ZipFile(tmp, "w") as out:
             infos = [i for i in zf.infolist() if not i.filename.endswith("/")]
@@ -7790,6 +7846,7 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
     done = {"pictures": 0}
     tmp = dst + ".part"
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    note_old_leftovers(os.path.dirname(os.path.abspath(dst)))
     try:
         with pdf:
             if pdf.is_encrypted:
@@ -7945,7 +8002,7 @@ def compress_main(argv=None):
                 failed += 1
                 continue
             except OSError as exc:
-                print(f"{path}: {exc.strerror or exc}")
+                print(f"{path}: {explain_os_error(exc)}. The original was not changed")
                 failed += 1
                 continue
             after = os.path.getsize(target)
@@ -8882,6 +8939,8 @@ def rewrite_zip(src, dst, changes=None, additions=None, drop=()):
                     member.external_attr = 0o644 << 16
                     member.compress_type = zipfile.ZIP_DEFLATED
                     out.writestr(member, data)
+    except OSError as exc:
+        raise EditError(f"cannot save the new file: {explain_os_error(exc)}. Nothing was changed")
     except ZIP_PROBLEMS as exc:
         raise EditError(f"cannot read the book ({exc})")
 
@@ -9440,6 +9499,8 @@ def edit_pdf(src, dst, reader, changes):
     """Write a copy of a PDF with new details; returns notes about what was done."""
     from pypdf.generic import NameObject, TextStringObject
     writer = PdfWriter(clone_from=reader)
+    if writer._info is None:                        # a PDF that has no details block at all yet
+        writer.add_metadata({})
     info = writer._info
     for field_name, key in PDF_KEYS.items():
         if field_name not in changes:
@@ -9699,6 +9760,7 @@ def metadata_one(path, kind, changes, args, mode, count):
         print("  Stopped: the existing file was left as it is.", file=sys.stderr)
         return False
     tmp = (path if in_place else final) + ".part"
+    note_old_leftovers(os.path.dirname(os.path.abspath(tmp)))
     try:
         if kind == "epub":
             done = edit_epub(path, tmp, todo, cover, mode)
@@ -10450,6 +10512,7 @@ def reorder_main(argv=None):
             print("Stopped: the existing file was left as it is.", file=sys.stderr)
             return 1
         tmp = (path if in_place else final) + ".part"
+        note_old_leftovers(os.path.dirname(os.path.abspath(tmp)))
         try:
             notes = []
             if kind == "epub":
@@ -10827,14 +10890,33 @@ def main(argv=None):
     return COMMANDS[name][0](rest)
 
 
+def _stop_like_ctrl_c(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def _install_stop_handlers():
+    """Closing the terminal window or `kill` (not kill -9) should clean up like Ctrl+C does."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):          # SIGHUP: terminal closed; SIGBREAK: Windows
+        number = getattr(signal, name, None)
+        if number is not None:
+            try:
+                signal.signal(number, _stop_like_ctrl_c)
+            except (ValueError, OSError):
+                pass
+
+
 if __name__ == "__main__":
     try:
+        _install_stop_handlers()
         code = main()
         sys.stdout.flush()
         # Double-clicked / run with no arguments on Windows: keep the window open.
         if len(sys.argv) == 1 and os.name == "nt" and sys.stdin and sys.stdin.isatty():
             input("\nPress Enter to close...")
     except KeyboardInterrupt:
+        print("\nStopped. A file is only replaced once its new version is complete, so nothing is left half-written; "
+              "files finished before this point are kept.", file=sys.stderr)
         code = 130
     except BrokenPipeError:
         # Output was piped into something that closed early (e.g. `| head`).

@@ -80,7 +80,7 @@ Every command explains itself, with all its options and examples: `python bookto
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover test_interrupt` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### How the cover of an EPUB is found
 Books describe their cover in several different ways, and some of them disagree with themselves. `merge`, `metadata` and `serve` all use the same rules, in this order, so they always agree about which picture is the cover:
@@ -94,6 +94,12 @@ Books describe their cover in several different ways, and some of them disagree 
 A pointer to a file that is not really in the book is ignored. If a book points at **several different pictures**, the one its cover page actually shows wins, and the other pictures are reported. When the book does not say which picture is its cover and one of the last two rules had to be used, a `note:` line says so. `merge` also reports a cover whose declared type does not match its bytes (it corrects the type and renames the file, e.g. `cover.jpg` that is really a PNG becomes `cover.png`).
 
 `merge` keeps the cover of the **first** book. It adds a cover page only when the book has none of its own within its first three pages, so the cover is not shown twice. `metadata --cover` replaces that picture and then makes every pointer (property, `<meta>`, guide) name the same single picture, so no old cover is left behind in the cover page or the details.
+
+### If a run is stopped, killed or fails
+- Every new file is first written under a temporary name (`something.epub.part`) and only moved to its real name when it is complete and checked. Your original is never touched until then, so a stop at any moment leaves either the old file or the finished new one.
+- **Ctrl+C**, closing the terminal window and `kill` (not `kill -9`) all stop cleanly: the unfinished file is removed and a short "Stopped" message says so. Files a batch had already finished stay finished.
+- **Killed outright** (power cut, "End task", `kill -9`): nothing can clean up after that, so an unfinished `.epub.part` / `.pdf.part` (or `.unlock_*.tmp`) may be left. Your original is still safe. The next time a tool writes in that folder it lists such old leftovers with a `note:` (it never deletes them for you); they are incomplete and safe to delete.
+- A full disk, a missing permission or a file that vanished or was damaged while running gives one plain message ("the disk is full ... Nothing was changed") instead of a crash, and the other files of a batch carry on.
 
 ### Links, contents pages and reordering
 - A link that climbs out of the book's own folder and back in (for example `../OEBPS/ch2.xhtml`) still works after `merge`; the tool rewrites it for the new place of the file.
