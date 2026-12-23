@@ -136,5 +136,71 @@ class CoverTest(unittest.TestCase):
                         self.assertEqual(before[key], after[key])
 
 
+@unittest.skipIf(fx is None, "Pillow is not installed")
+class OtherReferenceTest(unittest.TestCase):
+    """The same kinds of trouble as with covers, in other places: links that leave the folder, an unlabelled
+    contents page, and a reordered book that no longer opens with its cover."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.dir = cls._tmp.name
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def test_merge_keeps_a_link_that_climbs_out_of_the_folder_and_back(self):
+        pages = {"ch1.xhtml": fx.page('<a href="../OEBPS/ch2.xhtml">two</a>'),
+                 "ch2.xhtml": fx.page('<a href="../OEBPS/ch1.xhtml">one</a>')}
+        for name in ("a", "b"):
+            fx.simple_epub(self.path(name + ".epub"), name, pages, [("c1", "ch1.xhtml"), ("c2", "ch2.xhtml")])
+        out = self.path("climb.epub")
+        self.assertEqual(run("merge", self.path("a.epub"), self.path("b.epub"), "-o", out, "-y").returncode, 0)
+        checked = run("check-links", out)
+        self.assertIn("everything is fine", checked.stdout, checked.stdout)
+
+    def build_unlabelled(self, name):
+        pages = {"ch1.xhtml": fx.page("<p>x</p>"), "ch2.xhtml": fx.page("<p>y</p>")}
+        fx.simple_epub(self.path(name), name, pages, [("c1", "ch1.xhtml"), ("c2", "ch2.xhtml")], nav_property=False)
+        return self.path(name)
+
+    def test_a_contents_page_without_its_label_is_still_found(self):
+        book = self.build_unlabelled("unlabelled.epub")
+        out = self.path("unlabelled-merged.epub")
+        result = run("merge", book, book, "-o", out, "-y")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not label its contents page", result.stderr)
+        with zipfile.ZipFile(out) as zf:
+            nav = zf.read("OEBPS/nav.xhtml").decode()
+        self.assertIn(">C1<", nav)
+        self.assertNotIn("Section 1", nav)
+        with contextlib.redirect_stderr(io.StringIO()):
+            served = booktools.ServedBook(booktools.ZipSource(book))
+        self.assertEqual(served._toc_ref, ("nav", "OEBPS/nav.xhtml"))
+
+    def test_reorder_works_on_an_unlabelled_contents_page(self):
+        book = self.build_unlabelled("unlabelled2.epub")
+        result = run("reorder", book, "--do", "move 2 before 1", "--no-backup", "-y")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rearranged", result.stdout)
+
+    def test_reorder_says_when_the_book_no_longer_opens_with_its_cover(self):
+        first, partner = self.path("first.epub"), self.path("partner.epub")
+        fx.make(first, title="First", version="2.0", meta_cover="img0", images={"images/cover.jpg": ("red", "JPEG")})
+        fx.make(partner, title="Partner", version="2.0", meta_cover="img0",
+                images={"images/cover.jpg": ("green", "JPEG")})
+        merged = self.path("two.epub")
+        self.assertEqual(run("merge", first, partner, "-o", merged, "-y").returncode, 0)
+        listing = run("reorder", merged, "--show").stdout
+        second = next(int(line.split(".")[0]) for line in listing.splitlines() if "Partner" in line)
+        result = run("reorder", merged, "--do", f"move {second} before 1", "--no-backup", "-y")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no longer does", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

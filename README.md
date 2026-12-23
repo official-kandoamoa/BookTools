@@ -95,6 +95,11 @@ A pointer to a file that is not really in the book is ignored. If a book points 
 
 `merge` keeps the cover of the **first** book. It adds a cover page only when the book has none of its own within its first three pages, so the cover is not shown twice. `metadata --cover` replaces that picture and then makes every pointer (property, `<meta>`, guide) name the same single picture, so no old cover is left behind in the cover page or the details.
 
+### Links, contents pages and reordering
+- A link that climbs out of the book's own folder and back in (for example `../OEBPS/ch2.xhtml`) still works after `merge`; the tool rewrites it for the new place of the file.
+- An EPUB 3 book whose contents page exists but was never labelled as the contents page (no `properties="nav"` in its file list) is recognised by what it contains, in `merge`, `reorder` and `serve`. `merge` prints a `note:` when it had to do this. Only files whose name looks like a contents page (nav, toc, contents) are opened for that.
+- `reorder` leaves the book's cover (library thumbnail) as it was. If the book used to open on its cover and no longer does after your moves, it says so and tells you how to change the cover (`metadata --cover`).
+
 ### WebP and AVIF covers
 Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge` can convert such a cover, but only with your say-so:
 

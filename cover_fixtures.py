@@ -198,3 +198,27 @@ def build(dirpath):
     os.makedirs(dirpath, exist_ok=True)
     for name, (_description, kwargs) in VARIANTS.items():
         make(os.path.join(dirpath, name + ".epub"), title=name, **kwargs)
+
+
+def simple_epub(path, title, files, items, nav_property=True):
+    """A small EPUB 3 with the given pages. files: {name: text}; items: [(id, name)] of its (x)html pages in reading order.
+    With nav_property=False the contents page nav.xhtml exists but is not labelled as the contents page."""
+    names = dict(items)
+    entries = [(i, n) for i, n in items]
+    nav_body = "".join(f'<li><a href="{n}">{i.upper()}</a></li>' for i, n in entries)
+    all_files = dict(files)
+    all_files["nav.xhtml"] = page(f'<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>{nav_body}</ol></nav>')
+    manifest = "".join(f'<item id="{i}" href="{n}" media-type="application/xhtml+xml"/>' for i, n in names.items())
+    manifest += f'<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml"{" properties=" + chr(34) + "nav" + chr(34) if nav_property else ""}/>'
+    spine = "".join(f'<itemref idref="{i}"/>' for i, _n in entries)
+    opf = ('<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="i">'
+           '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+           f'<dc:title>{title}</dc:title><dc:creator>A</dc:creator><dc:identifier id="i">id-{title}</dc:identifier>'
+           '<dc:language>en</dc:language><meta property="dcterms:modified">2020-01-01T00:00:00Z</meta></metadata>'
+           f'<manifest>{manifest}</manifest><spine>{spine}</spine></package>')
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", CONTAINER)
+        z.writestr("OEBPS/content.opf", opf)
+        for name, data in all_files.items():
+            z.writestr("OEBPS/" + name, data)

@@ -608,6 +608,11 @@ ABSOLUTE_LINK = re.compile(
 # Every ABSOLUTE_LINK match has a quote or "(" (and maybe spaces) right before its "/", so a file without one of
 # those cannot contain a match. This cheap search lets most files skip the much slower full pattern.
 ABSOLUTE_LINK_HINT = re.compile(r"""["'(]\s*/(?!/)""")
+# A relative link that starts by climbing out of its folder ("../x"). When it climbs out of the whole book (for
+# example "../OEBPS/ch2.xhtml" from OEBPS/ch1.xhtml) it cannot stay as written once the book lives in a folder.
+CLIMBING_LINK = re.compile(
+    r"""(?P<pre>\b(?:href|src|poster|data|xlink:href)\s*=\s*["']|url\(\s*["']?|@import\s+["'])"""
+    r"""(?P<path>\.\./[^"'()\s#?<>]*)""", re.I)
 
 
 CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
@@ -1011,6 +1016,22 @@ def find_cover(items, meta_values, guide_path, spine_pages, read_page, exists):
     return None
 
 
+_TOC_PAGE_NAME = re.compile(r"nav|toc|content", re.I)
+_TOC_MARK = re.compile(r"""<nav\b[^>]*\b(?:epub:)?type\s*=\s*["'][^"']*\btoc\b""", re.I)
+
+
+def find_toc_page(pages, read_page):
+    """The contents page of an EPUB 3 book that forgot the properties="nav" label: pages is [(id, path)] of the
+    book's (x)html files. Only pages whose name looks like a contents page are opened, so no chapter is read."""
+    for page_id, path in pages:
+        name = posixpath.splitext(posixpath.basename(path))[0]
+        if _TOC_PAGE_NAME.search(name) or _TOC_PAGE_NAME.search(page_id or ""):
+            markup = read_page(path)
+            if markup and _TOC_MARK.search(markup):
+                return page_id, path
+    return None
+
+
 def read_cover_markup(read_bytes, path):
     """Markup of a page for find_cover: text, read only as far as needed; None when it cannot be read."""
     try:
@@ -1283,6 +1304,17 @@ class Book:
                 if nodes:
                     self._toc = nodes
                     break
+            if not self._toc and nav is None:               # a contents page that was never labelled as one
+                found = find_toc_page([(i.id, i.path) for i in self.items.values() if i.media_type in HTML_PAGE_TYPES],
+                                      lambda path: read_cover_markup(self.zf.read, path))
+                if found:
+                    try:
+                        self._toc = self._parse_nav(self.items[found[0]])
+                    except EpubError:
+                        pass
+                    if self._toc:
+                        print(f"note: book {self.index} does not label its contents page ({found[1]}); "
+                              f"it was found by its content", file=sys.stderr)
         return self._toc
 
     def _parse_ncx(self, item):
@@ -1923,6 +1955,21 @@ class Merger:
             return match.group("pre") + "/OEBPS/" + quote(new)
 
         new_text = ABSOLUTE_LINK.sub(absolute, text) if ABSOLUTE_LINK_HINT.search(text) else text
+
+        def climbing(match):
+            """Keep a link that leaves the book's folder pointing at the same file in the new layout."""
+            here = self.path_map.get((b.index, item.path))
+            written = unquote(match.group("path"))
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(item.path), written))
+            new_target = self.path_map.get((b.index, target))
+            if here is None or new_target is None:
+                return match.group(0)
+            if posixpath.normpath(posixpath.join(posixpath.dirname(here), written)) == new_target:
+                return match.group(0)                       # still lands on the right file
+            return match.group("pre") + quote(posixpath.relpath(new_target, posixpath.dirname(here)))
+
+        if "../" in new_text:
+            new_text = CLIMBING_LINK.sub(climbing, new_text)
         for old, new in self.renames.get(b.index, []):
             for spelling in unique([old, quote(old)]):
                 if spelling not in new_text:                # the pattern below needs the name itself to be there
@@ -4287,6 +4334,12 @@ class ServedBook:
             )
             if ncx_item:
                 toc_ref = ('ncx', ncx_item.href)
+        if toc_ref is None:             # a contents page that was never labelled as one
+            found = find_toc_page(
+                [(mi.id, mi.href) for mi in manifest.values() if mi.media_type in HTML_PAGE_TYPES],
+                lambda path: read_cover_markup(self.source.read, path))
+            if found:
+                toc_ref = ('nav', found[1])
         cover_item = next((mi for mi in manifest.values() if 'cover-image' in mi.properties), None)
         cover = cover_item.href if cover_item else None
         if cover is None:
@@ -9989,6 +10042,12 @@ def epub_contents(zf, opf_path, root):
         return (joined, unquote(frag))
 
     nav = next((i for i in items if "nav" in (i.get("properties") or "").split() and full(i) in names), None)
+    if nav is None:                                 # a contents page that was never labelled as one
+        found = find_toc_page(
+            [(i.get("id"), full(i)) for i in items
+             if (i.get("media-type") or "") in HTML_PAGE_TYPES and full(i) in names],
+            lambda path: read_cover_markup(zf.read, path))
+        nav = next((i for i in items if found and i.get("id") == found[0]), None)
     spine = next((c for c in root if local(c.tag) == "spine"), None)
     ncx_id = spine.get("toc") if spine is not None else None
     ncx = next((i for i in items if (i.get("media-type") == "application/x-dtbncx+xml" or i.get("id") == ncx_id)
@@ -10065,6 +10124,26 @@ def _out_nodes(nodes, toc_file):
     return out
 
 
+def opens_with_its_cover(path):
+    """(cover picture path or None, True when the book's first page shows that picture)."""
+    with zipfile.ZipFile(path) as zf:
+        opf_path, _raw, root = epub_package(zf)
+        choice, _item = package_cover(root, opf_path, zf)
+        if choice is None:
+            return None, False
+        folder = posixpath.dirname(opf_path)
+        ids = {i.get("id"): i for m in root if local(m.tag) == "manifest" for i in m if local(i.tag) == "item"}
+        spine = next((c for c in root if local(c.tag) == "spine"), None)
+        for ref in (spine if spine is not None else []):
+            item = ids.get(ref.get("idref"))
+            if item is None or (item.get("media-type") or "") not in HTML_PAGE_TYPES:
+                continue
+            page = resolve_href(item.get("href") or "", folder)[0]
+            markup = read_cover_markup(zf.read, page)
+            return choice.path, bool(markup) and choice.path in pictures_on_page(page, markup)
+        return choice.path, False
+
+
 def edit_epub_contents(src, dst, forest, files, toc_only=False):
     """Write a copy of an EPUB whose contents list (and, unless toc_only, reading order) follows `forest`."""
     with zipfile.ZipFile(src) as zf:
@@ -10107,6 +10186,15 @@ def edit_epub_contents(src, dst, forest, files, toc_only=False):
             except ET.ParseError as exc:
                 raise EditError(f"the changed file {name} would be broken ({exc}); nothing was saved")
     rewrite_zip(src, dst, changes)
+    if not toc_only and any(n.startswith("reading order") for n in notes):
+        try:
+            _cover, was = opens_with_its_cover(src)
+            _cover, now = opens_with_its_cover(dst)
+        except (KeyError, ET.ParseError, *ZIP_READ_ERRORS):
+            was = now = False
+        if was and not now:
+            notes.append(f"the book used to open with its cover ({_cover}) but no longer does; the cover itself "
+                         f"(library thumbnail) was left as it was. To change it use: metadata --cover PICTURE")
     return notes
 
 
