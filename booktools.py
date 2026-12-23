@@ -1653,6 +1653,8 @@ class Merger:
         self.path_map = {}          # (book index, path in source) -> path below OEBPS in the merged book
         self.fixed_images = {}      # (book index, manifest id) -> (bytes, media type) for repaired covers
         self.renames = {}           # book index -> [(old file name, new file name)] inside that book
+        self.portable = {}          # book index -> {old inner path: new inner path} for names that were not portable
+        self._book_maps = {}
         self.own_cover = set()      # books whose first section already is their cover
         self.cover_pages = {}       # book index -> (id, path, page text)
         self.desc_pages = {}        # book index -> (id, path, page text)
@@ -1674,6 +1676,24 @@ class Merger:
                 self.id_map[(b.index, item.id)] = reserve_id(self.used, make_id(f"b{b.index}", item.id))
                 inner = posixpath.relpath(item.path, root) if root else item.path
                 self.path_map[(b.index, item.path)] = f"{b.prefix}/{inner}"
+            self.make_names_portable(b, root)
+
+    def make_names_portable(self, b, root):
+        """Give files whose names some systems cannot store (CON.xhtml, pic?.jpg, a name ending in a dot, two
+        names that differ only in capitals ...) a name that every system can; their links are fixed in rewrite()."""
+        keys = [k for k in self.path_map if k[0] == b.index]
+        inner = {k: self.path_map[k][len(b.prefix) + 1:] for k in keys}
+        plan = plan_portable_names(inner.values())
+        if not plan:
+            return
+        for key in keys:
+            if inner[key] in plan:
+                self.path_map[key] = f"{b.prefix}/{plan[inner[key]]}"
+        self.portable[b.index] = plan
+        examples = ", ".join(f"{old} -> {new}" for old, new in list(plan.items())[:3])
+        print(f"note: book {b.index} has {len(plan)} file name(s) that some systems cannot store; they were "
+              f"renamed and every link to them was updated ({examples}{', ...' if len(plan) > 3 else ''})",
+              file=sys.stderr)
 
     # 2) Cover repair: look at the real bytes of every cover image. A wrongly declared type is corrected. WebP/AVIF
     #    covers are converted to PNG or JPG (needs Pillow, or dwebp for WebP -> PNG) and the file gets the new
@@ -1993,6 +2013,14 @@ class Merger:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return data
+        if self.portable.get(b.index):                      # links to files that were renamed for portability
+            if b.index not in self._book_maps:
+                self._book_maps[b.index] = {k[1]: v for k, v in self.path_map.items() if k[0] == b.index}
+            here = self.path_map.get((b.index, item.path))
+            if here is not None:
+                relinked = relink_text(text, item.path, here, self._book_maps[b.index])
+                if relinked != text:
+                    text, data = relinked, relinked.encode("utf-8")
 
         def absolute(match):
             target = posixpath.normpath(unquote(match.group("path")))
@@ -3318,6 +3346,7 @@ RESERVED = {"CON", "PRN", "AUX", "NUL",
 
 
 MAX_LEN = 150      # leaves room for ".epub" and " (n)" suffixes
+MAX_FILE_BYTES = 200   # file names are limited in BYTES (usually 255), and 150 Chinese characters are 450 bytes
 
 
 MAX_AUTHORS = 3    # more than this becomes "First Author et al."
@@ -3398,12 +3427,139 @@ def get_metadata(epub_path):
 def sanitize(name):
     name = name.replace(":", " -")        # "Title: Sub" -> "Title - Sub"
     name = ILLEGAL.sub("", name)          # drop everything else illegal
+    name = BAD_NAME_CHARS.sub("", name)   # and invisible controls (a right-to-left override can fake an extension)
+    name = unicodedata.normalize("NFC", name)
     name = re.sub(r"\s+", " ", name)      # collapse whitespace/newlines
     name = name.strip(" .")               # Windows disallows trailing dot/space
-    name = name[:MAX_LEN].rstrip(" .")
+    name = fit_bytes(name[:MAX_LEN], MAX_FILE_BYTES).rstrip(" .")
     if name.split(".")[0].upper() in RESERVED:
         name = "_" + name
     return name
+
+
+# ---- file names inside a book: the ones that only some systems can store ---------------------------------------
+# A zip file will hold any name at all. Names that are fine on one system can be impossible on another: Windows
+# cannot store  < > : " | ? *  or a name ending in a dot or space, or CON / NUL / COM1 ...; a Mac treats "e" +
+# accent and "é" as the same name; a name may not be longer than 255 bytes; two names that differ only in capital
+# letters become one file on Windows and Mac. Worst are names that climb out of the folder a book is unpacked
+# into ("../x", "/x", "C:/x"). The helpers below find such names and give them a portable spelling.
+
+BAD_NAME_CHARS = re.compile(
+    "[<>:\"|?*\\\\\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+MAX_PART_BYTES = 150        # one file or folder name; far below the 255 most systems allow, so suffixes fit
+
+
+def unsafe_member_name(name):
+    """True for a zip member name that could write outside the folder it is unpacked into."""
+    plain = name.replace("\\", "/")
+    return (plain.startswith("/") or ".." in plain.split("/") or "\x00" in name
+            or re.match(r"^[A-Za-z]:", plain) is not None)
+
+
+def fit_bytes(text, limit):
+    """`text` cut (by whole characters, keeping a file extension) to at most `limit` bytes of UTF-8."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    stem, ext = posixpath.splitext(text)
+    if len(ext.encode("utf-8")) > 20:
+        stem, ext = text, ""
+    while stem and len((stem + ext).encode("utf-8")) > limit:
+        stem = stem[:-1]
+    return (stem.rstrip(" .") or "_") + ext
+
+
+def portable_part(part):
+    """One file or folder name, spelled so that every system can store it."""
+    part = BAD_NAME_CHARS.sub("_", part).rstrip(" .")
+    if part.split(".")[0].strip().upper() in RESERVED:
+        part = "_" + part
+    return fit_bytes(part, MAX_PART_BYTES) if part else "_"
+
+
+def portable_path(path):
+    return "/".join(portable_part(piece) for piece in path.split("/"))
+
+
+def fold_name(name):
+    """What a Windows or Mac file system sees: the same name whatever the capitals or accent spelling."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def plan_portable_names(paths):
+    """{old path: new path} for every path that has to change. Names that are fine keep their spelling; of two
+    names that would become one file, the later one gets a number (name-2.ext)."""
+    paths = list(paths)
+    taken, plan = set(), {}
+    for old in sorted(paths, key=lambda path: portable_path(path) != path):      # untouched names first
+        new = portable_path(old)
+        if fold_name(new) in taken:
+            stem, ext = posixpath.splitext(new)
+            number = 2
+            while fold_name(f"{stem}-{number}{ext}") in taken:
+                number += 1
+            new = f"{stem}-{number}{ext}"
+        taken.add(fold_name(new))
+        if new != old:
+            plan[old] = new
+    return plan
+
+
+_REF_ATTR = re.compile(r"""(?P<pre>\b(?:href|src|poster|data|xlink:href)\s*=\s*)(?P<q>["'])(?P<val>[^"']*)(?P=q)""", re.I)
+_REF_URL = re.compile(r"""(?P<pre>\burl\(\s*)(?P<q>["']?)(?P<val>[^"')]*)(?P=q)""", re.I)
+_REF_IMPORT = re.compile(r"""(?P<pre>@import\s+)(?P<q>["'])(?P<val>[^"']*)(?P=q)""", re.I)
+_REF_SRCSET = re.compile(r"""(?P<pre>\bsrcset\s*=\s*)(?P<q>["'])(?P<val>[^"']*)(?P=q)""", re.I)
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def relink_text(text, old_here, new_here, mapping):
+    """`text` (a page, style sheet, svg or package file that was at `old_here`) with every link to a file that
+    moved written for the new place: `mapping` is {old path: new path} for all the files of the book."""
+    folder_now = posixpath.dirname(new_here)
+    folder_was = posixpath.dirname(old_here)
+
+    def one(value):
+        raw = value.strip()
+        if not raw or raw.startswith(("#", "/", "data:")) or _SCHEME.match(raw):
+            return None
+        path, tail = re.match(r"([^?#]*)(.*)", raw, re.S).groups()
+        if not path:
+            return None
+        written = unquote(path).replace("\\", "/")
+        target = posixpath.normpath(posixpath.join(folder_was, written))
+        new_target = mapping.get(target)
+        if new_target is None or posixpath.normpath(posixpath.join(folder_now, written)) == new_target:
+            return None                                     # not a file of this book, or still lands right
+        return value.replace(raw, quote(posixpath.relpath(new_target, folder_now or ".")) + tail, 1)
+
+    def plain(match):
+        fixed = one(match.group("val"))
+        return match.group(0) if fixed is None else f'{match.group("pre")}{match.group("q")}{fixed}{match.group("q")}'
+
+    def several(match):
+        pieces, changed = [], False
+        for candidate in match.group("val").split(","):
+            words = candidate.strip().split(None, 1)
+            fixed = one(words[0]) if words else None
+            if fixed is None:
+                pieces.append(candidate)
+            else:
+                changed = True
+                pieces.append(" ".join([fixed.strip()] + words[1:]))
+        return (f'{match.group("pre")}{match.group("q")}{", ".join(pieces)}{match.group("q")}'
+                if changed else match.group(0))
+
+    for pattern in (_REF_ATTR, _REF_URL, _REF_IMPORT):
+        text = pattern.sub(plain, text)
+    return _REF_SRCSET.sub(several, text)
+
+
+def epub_name_plan(names, opf_path):
+    """{old member name: new member name} for a book's files. The mimetype file, META-INF and the package file are
+    never renamed (readers look for them by name), and names that climb out of the book are not kept at all."""
+    keep = {"mimetype", opf_path}
+    names = [n for n in names if not n.endswith("/") and not unsafe_member_name(n)]
+    plan = plan_portable_names(names)
+    return {old: new for old, new in plan.items() if old not in keep and not old.startswith("META-INF/")}
 
 
 def build_stem(title, author, mode):
@@ -3421,7 +3577,7 @@ def build_stem(title, author, mode):
 def unique_path(folder, stem, taken):
     """Pick a name that doesn't clash (case-insensitively, for Windows)."""
     candidate, n = f"{stem}.epub", 2
-    while candidate.lower() in taken:
+    while fold_name(candidate) in taken:
         candidate = f"{stem} ({n}).epub"
         n += 1
     return folder / candidate
@@ -3472,8 +3628,8 @@ def rename_epubs_main(argv=None):
         except OSError as e:
             print(f"error: cannot create {target_folder}: {e.strerror or e}", file=sys.stderr)
             return 2
-    taken = {p.name.lower() for p in epubs} if not copying else (
-        {p.name.lower() for p in target_folder.glob("*")} if target_folder.is_dir() else set())
+    taken = {fold_name(p.name) for p in epubs} if not copying else (
+        {fold_name(p.name) for p in target_folder.glob("*")} if target_folder.is_dir() else set())
     renamed = failed = 0
     for path in epubs:
         try:
@@ -3491,9 +3647,9 @@ def rename_epubs_main(argv=None):
             continue
 
         if not copying:
-            taken.discard(path.name.lower())
+            taken.discard(fold_name(path.name))
         target = unique_path(target_folder, stem, taken)
-        taken.add(target.name.lower())
+        taken.add(fold_name(target.name))
 
         verb = "COPY" if copying else "RENAME"
         print(f"{'WOULD ' if dry_run else ''}{verb}  {path.name}  ->  {target.name}")
@@ -3505,9 +3661,9 @@ def rename_epubs_main(argv=None):
                     path.rename(target)
             except OSError as e:
                 print(f"FAIL  {path.name}: cannot {'copy' if copying else 'rename'} ({e})")
-                taken.discard(target.name.lower())
+                taken.discard(fold_name(target.name))
                 if not copying:
-                    taken.add(path.name.lower())
+                    taken.add(fold_name(path.name))
                 failed += 1
                 continue
         renamed += 1
@@ -7663,7 +7819,7 @@ def rebuild_picture(data, suffix, quality, max_side):
 
 def compress_epub(src, dst, quality, max_side):
     """Write a smaller copy of an EPUB. Returns a dict of what was done."""
-    done = {"pictures": 0, "junk": 0}
+    done = {"pictures": 0, "junk": 0, "unsafe": 0}
     try:
         zf = zipfile.ZipFile(src)
     except (zipfile.BadZipFile, OSError) as exc:
@@ -7681,6 +7837,10 @@ def compress_epub(src, dst, quality, max_side):
                 base = posixpath.basename(name).lower()
                 if (name.startswith("__MACOSX/") or base in COMPRESS_JUNK_NAMES or base.startswith("._")) \
                         and name != "mimetype":
+                    done["junk"] += 1
+                    continue
+                if unsafe_member_name(name):                # a path that climbs out of the folder the book is unpacked in
+                    done["unsafe"] += 1
                     done["junk"] += 1
                     continue
                 if name in written:
@@ -8015,7 +8175,10 @@ def compress_main(argv=None):
             total_after += after
             made += 1
             extra = f", {done['pictures']} picture{'s' if done['pictures'] != 1 else ''} lightened" if done["pictures"] else ""
-            extra += f", {done['junk']} junk file{'s' if done['junk'] != 1 else ''} dropped" if done.get("junk") else ""
+            extra += (f", {done['junk'] - done.get('unsafe', 0)} junk file{'s' if done['junk'] - done.get('unsafe', 0) != 1 else ''} dropped"
+                      if done.get("junk", 0) - done.get("unsafe", 0) else "")
+            extra += (f", {done['unsafe']} entr{'y' if done['unsafe'] == 1 else 'ies'} with a path that climbs out of "
+                      f"the book left out" if done.get("unsafe") else "")
             percent = round(100 * (before - after) / before)
             where = "would be saved as" if args.dry_run else "->"
             print(f"{path}: {human_size(before)} -> {human_size(after)} (-{percent}%){extra}\n    {where} {final}")
@@ -8310,9 +8473,17 @@ def validate_basic_epub_checks(path: Path, rep: ValidateReport) -> None:
         if len(set(names)) != len(names):
             rep.errors.append("The archive contains duplicate file names.")
         for n in names:
-            # Reject absolute paths, parent traversal, and Windows-style separators.
-            if n.startswith("/") or n.startswith("\\") or ".." in n.split("/") or "\\" in n:
+            # Reject absolute paths, parent traversal, drive letters; a backslash is a separator on Windows.
+            if unsafe_member_name(n) or "\\" in n:
                 rep.errors.append(f"Unsafe file name in archive: {n}")
+        awkward = plan_portable_names([n for n in names if not n.endswith("/") and not unsafe_member_name(n)
+                                       and "\\" not in n])
+        if awkward:
+            shown = ", ".join(f"{old!r}" for old in list(awkward)[:4])
+            rep.warnings.append(
+                f"{len(awkward)} file name(s) cannot be stored on every system (Windows or a Mac may refuse or "
+                f"merge them): {shown}{', ...' if len(awkward) > 4 else ''}. "
+                f"'metadata --clean-names' renames them and fixes the links.")
 
         if "mimetype" not in names:
             rep.errors.append("Missing 'mimetype' file.")
@@ -8543,6 +8714,22 @@ def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
                 )
                 if page_count == 0:
                     rep.errors.append("The PDF has no pages.")
+                try:                                # attached files carry names that a viewer may save under
+                    attached = list(pdf.attachments.keys())
+                except Exception:
+                    attached = []
+                if attached:
+                    rep.notes.append(f"{len(attached)} attached file(s) inside the PDF")
+                    escaping = [n for n in attached if unsafe_member_name(n)]
+                    awkward = [n for n in attached if n not in escaping and plan_portable_names([n])]
+                    if escaping:
+                        rep.errors.append(
+                            f"{len(escaping)} attached file(s) have a name that climbs out of the folder it is saved "
+                            f"into: {', '.join(repr(n) for n in escaping[:4])}")
+                    if awkward:
+                        rep.warnings.append(
+                            f"{len(awkward)} attached file(s) have a name that cannot be stored on every system: "
+                            f"{', '.join(repr(n) for n in awkward[:4])}")
 
                 problems: List[Any] = []
                 try:
@@ -8915,11 +9102,13 @@ EDIT_FIELDS_PDF = (("title", "Title"), ("author", "Author"), ("description", "Su
 LIST_FIELDS = ("author", "subject")
 
 
-def rewrite_zip(src, dst, changes=None, additions=None, drop=()):
-    """Copy a zip file to `dst`, with some members replaced (`changes`: {name: bytes}), added (`additions`) or
-    left out (`drop`). The mimetype member stays first and every other member keeps its date and storage."""
-    changes, additions = changes or {}, additions or {}
-    seen = set()
+def rewrite_zip(src, dst, changes=None, additions=None, drop=(), renames=None):
+    """Copy a zip file to `dst`, with some members replaced (`changes`: {name: bytes}), added (`additions`),
+    left out (`drop`) or stored under another name (`renames`: {old: new}; `changes` and `drop` use the old
+    names). The mimetype member stays first and every other member keeps its date and storage. Members whose
+    names climb out of the folder the book is unpacked into ("../x", "/x") are never copied; returns their names."""
+    changes, additions, renames = changes or {}, additions or {}, renames or {}
+    seen, unsafe = set(), []
     try:
         with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as out:
             infos = sorted(zin.infolist(), key=lambda i: i.filename != "mimetype")
@@ -8928,8 +9117,11 @@ def rewrite_zip(src, dst, changes=None, additions=None, drop=()):
                 if name in seen or name in drop:
                     continue
                 seen.add(name)
+                if unsafe_member_name(name):
+                    unsafe.append(name)
+                    continue
                 data = changes[name] if name in changes else zin.read(info)
-                member = zipfile.ZipInfo(name, date_time=info.date_time)
+                member = zipfile.ZipInfo(renames.get(name, name), date_time=info.date_time)
                 member.external_attr = info.external_attr
                 member.compress_type = zipfile.ZIP_STORED if name == "mimetype" else info.compress_type
                 out.writestr(member, data)
@@ -8939,6 +9131,7 @@ def rewrite_zip(src, dst, changes=None, additions=None, drop=()):
                     member.external_attr = 0o644 << 16
                     member.compress_type = zipfile.ZIP_DEFLATED
                     out.writestr(member, data)
+        return unsafe
     except OSError as exc:
         raise EditError(f"cannot save the new file: {explain_os_error(exc)}. Nothing was changed")
     except ZIP_PROBLEMS as exc:
@@ -9379,7 +9572,34 @@ def point_cover_at(text, root, item_id, href, zf_names, opf_path):
     return text, changed
 
 
-def edit_epub(src, dst, changes, cover_file=None, mode=None):
+def clean_epub_names(zf, opf_path, replace, add):
+    """Rename the files of the book whose names some systems cannot store, and rewrite every link to them (in
+    `replace`, the changed members so far, by their old names). Returns (renames, notes)."""
+    plan = epub_name_plan(zf.namelist() + list(add), opf_path)
+    if not plan:
+        return {}, []
+    names = [n for n in zf.namelist() if not n.endswith("/") and not unsafe_member_name(n)] + list(add)
+    mapping = {n: plan.get(n, n) for n in names}
+    text_ends = (".xhtml", ".html", ".htm", ".css", ".svg", ".opf", ".ncx", ".xml")
+    for name in names:
+        if not name.lower().endswith(text_ends) or name.startswith("META-INF/"):
+            continue
+        try:
+            data = replace[name] if name in replace else (add[name] if name in add else zf.read(name))
+            text = data.decode("utf-8")
+        except (UnicodeDecodeError, KeyError):
+            continue
+        relinked = relink_text(text, name, mapping[name], mapping)
+        if relinked != text:
+            replace[name] = relinked.encode("utf-8")
+    for old in [n for n in add if n in plan]:               # a member added in this run keeps to the same rule
+        add[plan[old]] = add.pop(old)
+    shown = ", ".join(f"{old} -> {new}" for old, new in list(plan.items())[:3])
+    return plan, [f"{len(plan)} file name(s) that some systems cannot store were renamed and every link to them "
+                  f"was updated ({shown}{', ...' if len(plan) > 3 else ''})"]
+
+
+def edit_epub(src, dst, changes, cover_file=None, mode=None, clean_names=False):
     """Write a copy of an EPUB with new details; returns notes about what was done."""
     notes = []
     try:
@@ -9438,7 +9658,19 @@ def edit_epub(src, dst, changes, cover_file=None, mode=None):
             parse_xml(replace[opf_path])
         except ET.ParseError as exc:
             raise EditError(f"the changed package file would be broken ({exc}); nothing was saved")
-    rewrite_zip(src, dst, replace, add)
+        renames = {}
+        if clean_names:
+            renames, more = clean_epub_names(zf, opf_path, replace, add)
+            notes += more
+            if renames:
+                try:
+                    parse_xml(replace[opf_path])
+                except ET.ParseError as exc:
+                    raise EditError(f"the changed package file would be broken ({exc}); nothing was saved")
+    unsafe = rewrite_zip(src, dst, replace, add, renames=renames)
+    if unsafe:
+        notes.append(f"{len(unsafe)} entr{'y' if len(unsafe) == 1 else 'ies'} with a path that climbs out of the "
+                     f"book (for example {unsafe[0]}) {'was' if len(unsafe) == 1 else 'were'} not copied")
     return notes
 
 
@@ -9562,6 +9794,10 @@ def build_metadata_parser():
     parser.add_argument("--series", help="series the book belongs to (EPUB)")
     parser.add_argument("--series-index", metavar="NUMBER", help="number of the book in its series (EPUB)")
     parser.add_argument("--isbn", help="ISBN of the book (EPUB)")
+    parser.add_argument("--clean-names", action="store_true",
+                        help="EPUB: rename files inside the book whose names some systems cannot store (CON.xhtml, "
+                             "pic?.jpg, a name ending in a dot, names that differ only in capitals ...) and fix every "
+                             "link to them")
     parser.add_argument("--cover", metavar="PICTURE", help="a JPG or PNG that becomes the cover (EPUB); one is added "
                                                            "when the book has none")
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
@@ -9657,7 +9893,7 @@ def metadata_main(argv=None):
     if not targets:
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
-    changing = bool(changes or args.cover or args.edit)
+    changing = bool(changes or args.cover or args.edit or args.clean_names)
     if args.cover and not os.path.isfile(args.cover):
         parser.error(f"the cover file {args.cover} was not found")
     if args.output and not changing:
@@ -9665,7 +9901,7 @@ def metadata_main(argv=None):
     if args.edit and (not sys.stdin or not sys.stdin.isatty()):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
-        names = ", ".join(sorted(set(changes) | ({"cover"} if args.cover else set())))
+        names = ", ".join(sorted(set(changes) | ({"cover"} if args.cover else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -9690,7 +9926,7 @@ def metadata_main(argv=None):
 def metadata_one(path, kind, changes, args, mode, count):
     """Show, or change, the details of one file. True when the file was (or would be) changed."""
     passwords = args.password or []
-    changing = bool(changes or args.cover or args.edit)
+    changing = bool(changes or args.cover or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -9731,6 +9967,8 @@ def metadata_one(path, kind, changes, args, mode, count):
         notes.append(f"not available for {kind.upper()}s, skipped: {', '.join(skipped)}")
     if args.cover and kind == "pdf":
         notes.append("a cover cannot be set in a PDF, skipped")
+    if args.clean_names and kind == "pdf":
+        notes.append("--clean-names renames files inside an EPUB; skipped for a PDF")
     lines, real = [], {}
     for name, new in todo.items():
         old = current_value(info, kind, name)
@@ -9740,6 +9978,15 @@ def metadata_one(path, kind, changes, args, mode, count):
     todo = real
     if cover:
         lines.append(f"  cover: {info['cover'] or '(none)'}  ->  {cover}")
+    clean = bool(args.clean_names and kind == "epub")
+    if clean:
+        with zipfile.ZipFile(path) as names_zf:
+            plan = epub_name_plan(names_zf.namelist(), opf_path)
+        if plan:
+            sample = ", ".join(f"{old} -> {new}" for old, new in list(plan.items())[:3])
+            lines.append(f"  file names: {len(plan)} to rename ({sample}{', ...' if len(plan) > 3 else ''})")
+        else:
+            notes.append("every file name inside the book is already portable")
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
@@ -9763,7 +10010,7 @@ def metadata_one(path, kind, changes, args, mode, count):
     note_old_leftovers(os.path.dirname(os.path.abspath(tmp)))
     try:
         if kind == "epub":
-            done = edit_epub(path, tmp, todo, cover, mode)
+            done = edit_epub(path, tmp, todo, cover, mode, clean_names=clean)
             try:
                 _verify_epub(path, tmp)
             except CompressError as exc:
@@ -10247,7 +10494,10 @@ def edit_epub_contents(src, dst, forest, files, toc_only=False):
                 parse_xml(data)
             except ET.ParseError as exc:
                 raise EditError(f"the changed file {name} would be broken ({exc}); nothing was saved")
-    rewrite_zip(src, dst, changes)
+    unsafe = rewrite_zip(src, dst, changes)
+    if unsafe:
+        notes.append(f"{len(unsafe)} entr{'y' if len(unsafe) == 1 else 'ies'} with a path that climbs out of the "
+                     f"book (for example {unsafe[0]}) {'was' if len(unsafe) == 1 else 'were'} not copied")
     if not toc_only and any(n.startswith("reading order") for n in notes):
         try:
             _cover, was = opens_with_its_cover(src)

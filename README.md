@@ -80,7 +80,7 @@ Every command explains itself, with all its options and examples: `python bookto
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover test_interrupt` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover test_interrupt test_names` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### How the cover of an EPUB is found
 Books describe their cover in several different ways, and some of them disagree with themselves. `merge`, `metadata` and `serve` all use the same rules, in this order, so they always agree about which picture is the cover:
@@ -94,6 +94,15 @@ Books describe their cover in several different ways, and some of them disagree 
 A pointer to a file that is not really in the book is ignored. If a book points at **several different pictures**, the one its cover page actually shows wins, and the other pictures are reported. When the book does not say which picture is its cover and one of the last two rules had to be used, a `note:` line says so. `merge` also reports a cover whose declared type does not match its bytes (it corrects the type and renames the file, e.g. `cover.jpg` that is really a PNG becomes `cover.png`).
 
 `merge` keeps the cover of the **first** book. It adds a cover page only when the book has none of its own within its first three pages, so the cover is not shown twice. `metadata --cover` replaces that picture and then makes every pointer (property, `<meta>`, guide) name the same single picture, so no old cover is left behind in the cover page or the details.
+
+### File names that only some systems can store
+A zip file will hold any name at all, so a book can contain names that are fine on one system and impossible on another: `CON.xhtml` or `NUL.css` (reserved on Windows), `pic?.jpg` or `a:b.jpg` (characters Windows forbids), a name ending in a dot or space, names longer than 255 bytes, two names that differ only in capitals (they become one file on Windows and Mac), and hidden control characters. Worse are names that climb out of the folder a book is unpacked into (`../x`, `/x`, `C:/x`): a program that unpacks the book carelessly could write outside the folder.
+- `validate` reports both kinds (path-climbing names are an error, the others a warning). For PDFs it checks the names of attached files the same way.
+- `merge` renames such files in each book (`CON.xhtml` becomes `_CON.xhtml`, `pic?.jpg` becomes `pic_.jpg`, a second `chapter.xhtml` becomes `chapter-2.xhtml`) and rewrites every link to them (pages, style sheets, SVG, `srcset`); it prints a `note:` saying so.
+- `metadata --clean-names` does the same for one book, and `--dry-run` shows what would be renamed. The `mimetype` file, `META-INF` and the package file keep their names because readers look for them by name.
+- `metadata`, `reorder` and `compress` never copy path-climbing entries into the new file; they say how many were left out.
+- File names the tools create themselves (`rename-epubs`) never use reserved or forbidden names, hidden direction-changing characters or more than 200 bytes (150 Chinese characters would be 450 bytes), and two names that differ only in capitals or accents are numbered.
+- `serve` only ever reads names from inside the book, never from your disk, so no request can reach a file outside it.
 
 ### If a run is stopped, killed or fails
 - Every new file is first written under a temporary name (`something.epub.part`) and only moved to its real name when it is complete and checked. Your original is never touched until then, so a stop at any moment leaves either the old file or the finished new one.
