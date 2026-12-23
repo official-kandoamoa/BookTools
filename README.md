@@ -80,7 +80,20 @@ Every command explains itself, with all its options and examples: `python bookto
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+
+### How the cover of an EPUB is found
+Books describe their cover in several different ways, and some of them disagree with themselves. `merge`, `metadata` and `serve` all use the same rules, in this order, so they always agree about which picture is the cover:
+
+1. the manifest item marked `cover-image` (EPUB 3);
+2. the `<meta name="cover">` entry (EPUB 2). It may name an item id, or (some books do this) a file name;
+3. the cover entry of the `<guide>`: either the picture itself, or a cover page (then the picture on that page);
+4. a picture whose file name or id looks like a cover (`cover.jpg`, `front-cover.png`, ...);
+5. the single picture on the book's first page, when that page has almost no text.
+
+A pointer to a file that is not really in the book is ignored. If a book points at **several different pictures**, the one its cover page actually shows wins, and the other pictures are reported. When the book does not say which picture is its cover and one of the last two rules had to be used, a `note:` line says so. `merge` also reports a cover whose declared type does not match its bytes (it corrects the type and renames the file, e.g. `cover.jpg` that is really a PNG becomes `cover.png`).
+
+`merge` keeps the cover of the **first** book. It adds a cover page only when the book has none of its own within its first three pages, so the cover is not shown twice. `metadata --cover` replaces that picture and then makes every pointer (property, `<meta>`, guide) name the same single picture, so no old cover is left behind in the cover page or the details.
 
 ### WebP and AVIF covers
 Some readers cannot show a WebP or AVIF cover (they print "[image]"). `merge` can convert such a cover, but only with your say-so:

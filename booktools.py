@@ -881,6 +881,145 @@ class Person:
     file_as: str = ""
 
 
+# --------------------------------------------------------------------------- finding the cover
+# ONE finder is used by merge, metadata and serve, so they always agree on which picture is the cover.
+# Books point at their cover in several ways, and real books mix them up, so every way is read, pointers to files
+# that are not in the book are ignored, and when the pointers disagree the picture the book's own cover page shows
+# wins. In order of trust:
+#   1. an item marked properties="cover-image" (EPUB 3)
+#   2. <meta name="cover" content="..."> (EPUB 2): the content is an item id, or (as some programs write it) a file name
+#   3. <guide><reference type="cover">: it names the picture, or the cover page (then the picture on that page)
+#   4. no pointer at all: a picture whose file name or id looks like a cover ("cover", "cover-image", "coverpage"...)
+#   5. no name either: the picture on the first page, if that page looks like a cover page
+
+PICTURE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".bmp", ".svg")
+HTML_PAGE_TYPES = ("application/xhtml+xml", "text/html", "application/x-dtbook+xml")
+_PAGE_PICTURE = re.compile(r"""<(?:img|image)\b[^>]*?\b(?:src|(?:xlink:)?href)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+                           re.I | re.S)
+_CSS_PICTURE = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)""", re.I)
+_COVER_MARK = re.compile(r"""epub:type\s*=\s*["'][^"']*\bcover\b|\b(?:id|class)\s*=\s*["'][^"']*\bcover\b""", re.I)
+COVER_MARKUP_BYTES = 300_000          # a page is only read this far when looking for its pictures
+
+
+@dataclass
+class CoverChoice:
+    id: str                 # manifest id of the cover picture
+    path: str               # where it is inside the zip
+    how: str                # how it was found, in plain words
+    pointed: bool           # True when the book itself names it (cover-image, <meta>, guide); False for a guess
+    others: list            # manifest ids of OTHER pictures the book's own pointers name (a disagreement)
+
+
+def looks_like_cover_name(name):
+    """'cover', 'cover-image', 'cover_1' ... but not 'discover', 'covers-of-x' or 'cover-back'."""
+    name = name.lower()
+    return re.match(r"cover(image|page)?([^a-z]|$)", name) is not None and "back" not in name
+
+
+def pictures_on_page(page_path, markup):
+    """Paths (inside the zip) of the pictures a page shows, in the order they appear."""
+    found = []
+    for pattern in (_PAGE_PICTURE, _CSS_PICTURE):
+        for m in pattern.finditer(markup):
+            ref = html.unescape(next((g for g in m.groups() if g), "")).strip()
+            ref = ref.split("#")[0].split("?")[0]
+            if not ref or is_external(ref) or ref.startswith("data:"):
+                continue
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(page_path), unquote(ref).replace("\\", "/")))
+            found.append((m.start(), path.lstrip("/")))
+    return [path for _pos, path in sorted(found)]
+
+
+def page_text_length(markup):
+    """How many visible characters (not counting spaces) a page has: a cover page has hardly any."""
+    body = re.sub(r"(?is)<(script|style|head)\b.*?</\1\s*>", "", markup)
+    return len(re.sub(r"\s+", "", html.unescape(re.sub(r"(?s)<[^>]*>", "", body))))
+
+
+def find_cover(items, meta_values, guide_path, spine_pages, read_page, exists):
+    """The cover picture of a book as a CoverChoice, or None.
+
+    items        [(id, path, media_type, properties)] of the whole manifest
+    meta_values  the content="..." of every <meta name="cover">
+    guide_path   the path named by <guide><reference type="cover"> (a picture or a page), or None
+    spine_pages  paths of the book's (x)html pages in reading order
+    read_page    function(path) -> the page's markup as text, or None when it cannot be read
+    exists       function(path) -> True when the file is really in the book"""
+    pictures, by_id = {}, {}                        # only pictures whose file is really there can be covers
+    for item_id, path, media_type, _props in items:
+        if (media_type or "").lower().startswith("image/") or path.lower().endswith(PICTURE_EXTENSIONS):
+            if exists(path):
+                pictures.setdefault(path, item_id)
+                by_id[item_id] = path
+
+    pointers = []                                   # (picture id, how) in order of trust
+    for item_id, path, _media, props in items:
+        if "cover-image" in props and item_id in by_id:
+            pointers.append((item_id, 'its "cover-image" property'))
+    for value in meta_values:
+        value = (value or "").strip()
+        if value in by_id:
+            pointers.append((value, 'its <meta name="cover">'))
+            continue
+        name = unquote(value).replace("\\", "/").lstrip("./")
+        named = [i for p, i in pictures.items() if name and (p == name or p.endswith("/" + name))]
+        if len(named) == 1:                         # the content is a file name, not an item id
+            pointers.append((named[0], 'its <meta name="cover"> (which names a file instead of an item id)'))
+
+    page_picture = None                             # the picture its cover page shows, to settle disagreements
+    if guide_path:
+        if guide_path in pictures:
+            pointers.append((pictures[guide_path], "its guide entry"))
+            page_picture = guide_path
+        else:
+            markup = read_page(guide_path)
+            shown = [p for p in pictures_on_page(guide_path, markup) if p in pictures] if markup else []
+            if shown:
+                page_picture = shown[0]
+                pointers.append((pictures[shown[0]], "the picture on its cover page (guide entry)"))
+
+    first_page_picture = None                       # the first page counts only when it looks like a cover page
+    if spine_pages:
+        first = spine_pages[0]
+        markup = read_page(first)
+        shown = [p for p in pictures_on_page(first, markup) if p in pictures] if markup else []
+        if shown:
+            stem = posixpath.splitext(posixpath.basename(first))[0]
+            if (looks_like_cover_name(stem) or _COVER_MARK.search(markup)
+                    or (len(shown) == 1 and page_text_length(markup) <= 40)):
+                first_page_picture = shown[0]
+    visible = page_picture or first_page_picture
+
+    ordered = []
+    for item_id, how in pointers:
+        if item_id not in [i for i, _h in ordered]:
+            ordered.append((item_id, how))
+    if ordered:
+        chosen = ordered[0]
+        if len(ordered) > 1 and visible in pictures:
+            chosen = next((o for o in ordered if o[0] == pictures[visible]), chosen)
+        return CoverChoice(chosen[0], by_id[chosen[0]], chosen[1], True, [i for i, _h in ordered if i != chosen[0]])
+
+    for item_id, path, _media, _props in items:     # no pointer: a file named like a cover
+        if item_id in by_id:
+            stem = posixpath.splitext(posixpath.basename(path))[0]
+            if looks_like_cover_name(stem) or looks_like_cover_name(item_id):
+                return CoverChoice(item_id, path, "a picture named like a cover", False, [])
+    if first_page_picture:
+        return CoverChoice(pictures[first_page_picture], first_page_picture, "the picture on its first page",
+                           False, [])
+    return None
+
+
+def read_cover_markup(read_bytes, path):
+    """Markup of a page for find_cover: text, read only as far as needed; None when it cannot be read."""
+    try:
+        data = read_bytes(path)
+    except (KeyError, *ZIP_READ_ERRORS):
+        return None
+    return data[:COVER_MARKUP_BYTES].decode("utf-8", "ignore") if data else None
+
+
 # --------------------------------------------------------------------------- reading a book
 
 class Book:
@@ -958,7 +1097,8 @@ class Book:
         self.people = {"creator": [], "contributor": []}
         self._raw_people = []       # (kind, id, name, role, file-as) as written in the package
         self._refines = {}          # element id -> {"role": ..., "file-as": ...} (EPUB 3 <meta refines="#id">)
-        self.cover_meta = None      # EPUB 2 style <meta name="cover" content="item id">
+        self.cover_metas = []       # the content of every <meta name="cover"> (an item id, or a file name)
+        self._cover = False         # the cover found by cover_choice(), once looked for
         self.items = {}             # manifest id -> Item
         self.spine = []
         self.spine_toc = None
@@ -1010,8 +1150,8 @@ class Book:
                 refines = el.get("refines") or ""
                 if refines.startswith("#") and el.get("property") in ("role", "file-as"):
                     self._refines.setdefault(refines[1:], {})[el.get("property")] = text_of(el)
-                if el.get("name") == "cover":
-                    self.cover_meta = el.get("content")
+                if el.get("name") == "cover" and el.get("content"):
+                    self.cover_metas.append(el.get("content"))
                 if (el.get("property") in DROPPED_META_PROPERTIES or el.get("name") in DROPPED_META_NAMES) \
                         and not self._dropped_meta:
                     self._dropped_meta = True
@@ -1080,49 +1220,47 @@ class Book:
         algorithm = self.obfuscated.get(item.path)
         return deobfuscate(blob, algorithm, self.unique_id) if algorithm else blob
 
+    def cover_choice(self):
+        """The book's cover as a CoverChoice (see find_cover), or None."""
+        if self._cover is False:
+            pages = [self.items[r.idref].path for r in self.spine
+                     if self.items[r.idref].media_type in HTML_PAGE_TYPES]
+            self._cover = find_cover(
+                [(i.id, i.path, i.media_type, i.properties) for i in self.items.values()],
+                self.cover_metas, self.guide_cover, pages,
+                lambda path: read_cover_markup(self.zf.read, path), lambda path: path in self.names)
+        return self._cover
+
     def cover_id(self):
         """Manifest id of this book's cover image, or None."""
-        for item in self.items.values():
-            if "cover-image" in item.properties:
-                return item.id
-        item = self.items.get(self.cover_meta)
-        if item is not None and item.media_type.startswith("image/"):
-            return item.id
-        if self.guide_cover:
-            for item in self.items.values():
-                if item.path == self.guide_cover and item.media_type.startswith("image/"):
-                    return item.id
+        choice = self.cover_choice()
+        return choice.id if choice else None
 
-        def looks_like_cover(name):
-            # 'cover', 'cover-image', 'cover_1' ... but not 'discover', 'covers-of-x' or 'cover-back'
-            name = name.lower()
-            return re.match(r"cover(image|page)?([^a-z]|$)", name) is not None and "back" not in name
-
-        for item in self.items.values():
-            stem = posixpath.splitext(posixpath.basename(item.path))[0]
-            if item.media_type.startswith("image/") and (looks_like_cover(stem) or looks_like_cover(item.id)):
-                return item.id
+    def cover_page_position(self, cover_item, look=3):
+        """Where the book's own cover page is: 0 when its first section already shows the cover (so none needs to
+        be generated), 1 or 2 when a later section among the first few does, None when there is none."""
+        sections = [self.items[r.idref] for r in self.spine if self.items[r.idref].media_type != NCX_TYPE]
+        for position, section in enumerate(sections[:look]):
+            if section.id == cover_item.id:
+                return position
+            if section.media_type != XHTML_TYPE:
+                continue
+            try:
+                markup = self.zf.read(section.path)[:COVER_MARKUP_BYTES].decode("utf-8", "ignore")
+            except (KeyError, *ZIP_READ_ERRORS):
+                continue
+            stem = posixpath.splitext(posixpath.basename(section.path))[0].lower()
+            if position == 0 and re.match(r"cover(page)?([^a-z]|$)", stem):
+                return 0
+            if cover_item.path in pictures_on_page(section.path, markup) and (
+                    position == 0 or (page_text_length(markup) <= 300      # a chapter that merely reuses the picture
+                                      and (looks_like_cover_name(stem) or _COVER_MARK.search(markup)))):
+                return position                                            # is no cover page; a marked one is
         return None
 
     def opens_with_cover(self, cover_item):
         """True if the book's first section already is a cover page (so none needs to be generated)."""
-        first = next((self.items[r.idref] for r in self.spine
-                      if self.items[r.idref].media_type != NCX_TYPE), None)
-        if first is None:
-            return False
-        if first.id == cover_item.id:
-            return True
-        if first.media_type != XHTML_TYPE:
-            return False
-        stem = posixpath.splitext(posixpath.basename(first.path))[0].lower()
-        if re.match(r"cover(page)?([^a-z]|$)", stem):
-            return True
-        name = posixpath.basename(cover_item.path)
-        try:
-            text = self.zf.read(first.path).decode("utf-8", "ignore")
-        except (KeyError, *ZIP_READ_ERRORS):
-            return False
-        return name in text or quote(name) in text
+        return self.cover_page_position(cover_item, look=1) == 0
 
     # -- table of contents ------------------------------------------------------------------------
     def toc(self):
@@ -1460,7 +1598,22 @@ class Merger:
     # 2) Cover repair: look at the real bytes of every cover image. A wrongly declared type is corrected. WebP/AVIF
     #    covers are converted to PNG or JPG (needs Pillow, or dwebp for WebP -> PNG) and the file gets the new
     #    extension - but only after the person agreed (or -y was given); with -n they stay as they are.
+    def report_cover_pointers(self):
+        """Say so when a book's cover is not simply named by the book, or its own pointers disagree."""
+        for b in self.books:
+            choice = b.cover_choice()
+            if choice is None:
+                print(f"note: book {b.index} has no cover picture that could be found", file=sys.stderr)
+            elif choice.others:
+                names = ", ".join(b.items[i].path for i in choice.others)
+                print(f"note: book {b.index} points at more than one cover picture; used {choice.path} "
+                      f"({choice.how}), not {names}", file=sys.stderr)
+            elif not choice.pointed:
+                print(f"note: book {b.index} does not say which picture is its cover; {choice.path} was taken "
+                      f"as the cover ({choice.how})", file=sys.stderr)
+
     def repair_covers(self):
+        self.report_cover_pointers()
         found = []
         for b in self.books:
             cid = b.cover_id()
@@ -1508,8 +1661,9 @@ class Merger:
                 print(f"note: the cover of book {b.index} ({item.path}) was {kind.upper()} data; converted to "
                       f"{target.upper()}{' and renamed to ' + renamed if renamed else ''}", file=sys.stderr)
             elif media != item.media_type:
+                renamed = self._rename_cover(b, item, {"png": ".png", "jpeg": ".jpg", "gif": ".gif"}.get(kind, ""))
                 print(f"note: the cover of book {b.index} ({item.path}) is declared as {item.media_type} but is "
-                      f"really {media}; corrected", file=sys.stderr)
+                      f"really {media}; corrected{' and renamed to ' + renamed if renamed else ''}", file=sys.stderr)
             else:
                 continue
             self.fixed_images[(b.index, item.id)] = (data, media)
@@ -1553,6 +1707,8 @@ class Merger:
     def _rename_cover(self, b, item, new_ext):
         """Give a converted cover the extension of its new format (readers that go by the extension need it).
         Returns the new file name, or None when nothing had to change or the name is already taken."""
+        if not new_ext:
+            return None
         old = self.path_map[(b.index, item.path)]
         stem, ext = posixpath.splitext(old)
         new = stem + new_ext
@@ -1579,11 +1735,12 @@ class Merger:
     def build_generated_pages(self):
         for b in self.books:
             cid = b.cover_id()
-            if cid and b.opens_with_cover(b.items[cid]):
+            position = b.cover_page_position(b.items[cid]) if cid else None
+            if position == 0:
                 self.own_cover.add(b.index)
             if self.flat_toc:
                 continue
-            if cid and b.index not in self.own_cover:
+            if cid and position is None:            # the book has no cover page of its own near its front
                 img_path = self.path_map[(b.index, b.items[cid].path)]
                 page_id = reserve_id(self.used, make_id(f"b{b.index}", "coverpage"))
                 self.cover_pages[b.index] = (
@@ -3958,7 +4115,9 @@ class ServedBook:
         self.obfuscated_fonts = {self._key(p): alg for p, alg in obfuscated.items()}
         self.drm_paths = {self._key(p): alg for p, alg in drm.items()}
         self.has_drm = bool(self.drm_paths)
-        self.cover = self._resolve_cover()
+        self._cover_value = False           # worked out on first use: finding it may read a page or two
+        if self._cover_candidate and not self.source.exists(self._cover_candidate):
+            serve_warn(f'the book declares a cover image that is missing: {self._cover_candidate}')
         self._titles = {}  # chapter path -> title, filled in on demand by title_for()
         # Precompute once: make_nav_bar used to re-canonicalize the whole spine on every chapter.
         self._spine_keys = [self._key(p) for p in self.spine]
@@ -4136,6 +4295,22 @@ class ServedBook:
                 mi = manifest.get(meta_cover.get('content', ''))
                 if mi:
                     cover = mi.href
+        meta_values = [
+            el.get('content') for el in root.findall(".//opf:metadata/opf:meta[@name='cover']", OPF_NS)
+            if el.get('content')
+        ]
+        guide_ref = next(
+            (r.get('href') for r in root.findall('.//opf:guide/opf:reference', OPF_NS)
+             if (r.get('type') or '').lower() == 'cover' and r.get('href')), None)
+        pages = [path for path in spine
+                 if next((mi.media_type for mi in manifest.values() if mi.href == path), '') in HTML_PAGE_TYPES]
+
+        def read_page(path):
+            return read_cover_markup(self.source.read, path)
+        manifest_rows = [(mi.id, mi.href, mi.media_type, mi.properties) for mi in manifest.values()]
+        guide_path = resolve_href(guide_ref, self.opf_dir)[0] if guide_ref else None
+        self._find_cover = lambda: find_cover(            # one answer, shared with merge and metadata
+            manifest_rows, meta_values, guide_path, pages, read_page, self.source.exists)
         self._check_package_compatibility(root, manifest, spine)
         self.title = titles[0] if titles else 'Untitled'
         self.authors, self.language, self.identifier = (
@@ -4150,12 +4325,22 @@ class ServedBook:
             cover,
         )
 
+    @property
+    def cover(self):
+        """Path of the cover picture inside the book, or None (looked for the first time it is asked for)."""
+        if self._cover_value is False:
+            self._cover_value = self._resolve_cover()
+        return self._cover_value
+
     def _resolve_cover(self):
+        finder = getattr(self, '_find_cover', None)
+        found = finder() if finder else None
+        if found is not None:
+            return found.path
         if not self._cover_candidate:
             return None
         if not self.source.exists(self._cover_candidate):
-            serve_warn(f'the book declares a cover image that is missing: {self._cover_candidate}')
-            return None
+            return None                     # (already warned about when the book was opened)
         return self._cover_candidate
 
     def _parse_encryption(self):
@@ -8720,7 +8905,41 @@ def _plain(el):
     return " ".join("".join(el.itertext()).split())
 
 
-def epub_details(root):
+def package_cover(root, opf_path="", zf=None):
+    """The cover of an EPUB, read from its package element: (CoverChoice or None, manifest <item> or None).
+    With the open zip `zf` the files are checked and the cover pages read; without it the manifest is trusted."""
+    folder = posixpath.dirname(opf_path)
+    manifest = next((c for c in root if local(c.tag) == "manifest"), None)
+    meta = next((c for c in root if local(c.tag) == "metadata"), None)
+    elements = {}
+    for el in (manifest if manifest is not None else []):
+        if local(el.tag) == "item" and el.get("id") and el.get("href") is not None:
+            elements[el.get("id")] = el
+
+    def full(href):
+        return resolve_href(href or "", folder)[0]
+    items = [(i, full(el.get("href")), el.get("media-type"), (el.get("properties") or "").split())
+             for i, el in elements.items()]
+    paths = {i: path for i, path, _m, _p in items}
+    metas = [el.get("content") for el in (meta if meta is not None else [])
+             if local(el.tag) == "meta" and el.get("name") == "cover" and el.get("content")]
+    guide = next((c for c in root if local(c.tag) == "guide"), None)
+    guide_path = next((full(r.get("href")) for r in (guide if guide is not None else [])
+                       if local(r.tag) == "reference" and (r.get("type") or "").lower() == "cover" and r.get("href")), None)
+    spine = next((c for c in root if local(c.tag) == "spine"), None)
+    pages = [paths[r.get("idref")] for r in (spine if spine is not None else [])
+             if local(r.tag) == "itemref" and r.get("idref") in elements
+             and (elements[r.get("idref")].get("media-type") or "") in HTML_PAGE_TYPES]
+    if zf is not None:
+        names = set(zf.namelist())
+        exists, read = names.__contains__, (lambda path: read_cover_markup(zf.read, path))
+    else:
+        exists, read = (lambda path: True), (lambda path: None)
+    choice = find_cover(items, metas, guide_path, pages, read, exists)
+    return choice, (elements.get(choice.id) if choice else None)
+
+
+def epub_details(root, zf=None, opf_path=""):
     """The details of a book from its package element, as a dict."""
     meta = next((c for c in root if local(c.tag) == "metadata"), None)
     if meta is None:
@@ -8766,27 +8985,9 @@ def epub_details(root):
         wanted = [i for i in collections if types.get(i, "series") == "series"] or list(collections)
         info["series"] = collections[wanted[0]]
         info["series_index"] = positions.get(wanted[0], "")
-    cover = epub_cover_item(root)
+    _choice, cover = package_cover(root, opf_path, zf)
     info["cover"] = cover.get("href", "") if cover is not None else ""
     return info
-
-
-def epub_cover_item(root):
-    """The manifest <item> of the cover picture, or None."""
-    manifest = next((c for c in root if local(c.tag) == "manifest"), None)
-    if manifest is None:
-        return None
-    items = [i for i in manifest if local(i.tag) == "item"]
-    for item in items:
-        if "cover-image" in (item.get("properties") or "").split():
-            return item
-    meta = next((c for c in root if local(c.tag) == "metadata"), None)
-    for el in (meta if meta is not None else []):
-        if local(el.tag) == "meta" and el.get("name") == "cover" and el.get("content"):
-            for item in items:
-                if item.get("id") == el.get("content") and (item.get("media-type") or "").startswith("image/"):
-                    return item
-    return None
 
 
 def show_text(values, limit=300):
@@ -9014,6 +9215,58 @@ def _image_for(old_media, data, mode):
     return new, "jpeg" if media == "image/jpeg" else "png"
 
 
+_COVER_META = re.compile(r"""[ \t]*<(?:[\w.-]+:)?meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*?(?:/>|>\s*</(?:[\w.-]+:)?meta\s*>)[ \t]*\n?""")
+
+
+def point_cover_at(text, root, item_id, href, zf_names, opf_path):
+    """The package text with every cover pointer (cover-image property, <meta name="cover">, guide entry that
+    names a picture) made to name the one cover item `item_id`; returns (new text, number of pointers changed)."""
+    changed = 0
+    epub3 = (root.get("version") or "2").startswith("3")
+
+    def fix_item(match):
+        nonlocal changed
+        tag = match.group(0)
+        mine = re.search(r"""\bid\s*=\s*["']%s["']""" % re.escape(item_id), tag) is not None
+        props = re.search(r"""(\s)properties\s*=\s*(["'])(.*?)\2""", tag)
+        words = props.group(3).split() if props else []
+        if mine and epub3 and "cover-image" not in words:
+            changed += 1
+            if props:
+                return tag.replace(props.group(0), f'{props.group(1)}properties={props.group(2)}'
+                                   f'{" ".join(words + ["cover-image"])}{props.group(2)}', 1)
+            return re.sub(r"\s*/?>$", lambda m: ' properties="cover-image"' + m.group(0).lstrip(), tag, count=1)
+        if not mine and "cover-image" in words:
+            changed += 1
+            rest = " ".join(w for w in words if w != "cover-image")
+            return tag.replace(props.group(0), f'{props.group(1)}properties={props.group(2)}{rest}{props.group(2)}'
+                               if rest else "", 1)
+        return tag
+    text = re.sub(r"<(?:[\w.-]+:)?item\b[^>]*>", fix_item, text)
+
+    existing = _COVER_META.findall(text)
+    right = [m for m in existing if re.search(r"""content\s*=\s*["']%s["']""" % re.escape(item_id), m)]
+    if not (len(existing) == 1 and len(right) == 1):
+        if existing:
+            changed += len(existing) - len(right) if right else len(existing)
+        text = _COVER_META.sub("", text)
+        text, count = re.subn(r"(</(?:[\w.-]+:)?metadata\s*>)",
+                              lambda m: f'  <meta name="cover" content={quoteattr(item_id)}/>\n  ' + m.group(1), text, count=1)
+        if not count:
+            raise EditError("the book's package file has no <metadata> section")
+
+    guide = re.search(r"""(<(?:[\w.-]+:)?reference\b[^>]*\btype\s*=\s*["']cover["'][^>]*>)""", text)
+    if guide:
+        ref = re.search(r"""\bhref\s*=\s*(["'])(.*?)\1""", guide.group(1))
+        if ref:
+            where = resolve_href(html_unescape(ref.group(2)), posixpath.dirname(opf_path))[0]
+            if where.lower().endswith(PICTURE_EXTENSIONS) and where != href[0]:
+                new = f'href={quoteattr(quote(posixpath.relpath(href[0], posixpath.dirname(opf_path) or ".")))}'
+                text = text.replace(guide.group(1), guide.group(1).replace(ref.group(0), new, 1), 1)
+                changed += 1
+    return text, changed
+
+
 def edit_epub(src, dst, changes, cover_file=None, mode=None):
     """Write a copy of an EPUB with new details; returns notes about what was done."""
     notes = []
@@ -9032,13 +9285,18 @@ def edit_epub(src, dst, changes, cover_file=None, mode=None):
                     picture = fh.read()
             except OSError as exc:
                 raise EditError(f"cannot read the cover file {cover_file} ({exc.strerror or exc})")
-            old = epub_cover_item(root)
+            choice, old = package_cover(root, opf_path, zf)
             folder = posixpath.dirname(opf_path)
             if old is not None:
                 data, _kind = _image_for(old.get("media-type"), picture, mode)
-                target = posixpath.normpath(posixpath.join(folder, unquote(old.get("href", ""))))
+                target = choice.path
                 replace[target] = data
                 notes.append("cover picture replaced")
+                text, fixed = point_cover_at(text, root, choice.id, (target,), None, opf_path)
+                if choice.others or not choice.pointed or fixed:
+                    notes.append("every cover pointer in the book now names the same picture"
+                                 + ("" if choice.pointed else " (the book did not say which picture was its cover; "
+                                    f"{choice.path} was taken as the cover, {choice.how})"))
             else:
                 data, kind = _image_for(None, picture, mode)
                 extension = {"jpeg": "jpg"}.get(kind, kind)
@@ -9058,6 +9316,7 @@ def edit_epub(src, dst, changes, cover_file=None, mode=None):
                                       text, count=1)
                 if not count:
                     raise EditError("the book's package file has no <manifest> section")
+                text = _COVER_META.sub("", text)        # a pointer to a picture that is not there
                 text = re.sub(r"(</(?:[\w.-]+:)?metadata\s*>)",
                               lambda m: f'  <meta name="cover" content="{item_id}"/>\n  ' + m.group(1), text, count=1)
                 add[target] = data
@@ -9322,8 +9581,8 @@ def metadata_one(path, kind, changes, args, mode, count):
     if kind == "epub":
         try:
             with zipfile.ZipFile(path) as zf:
-                _opf, _raw, root = epub_package(zf)
-                info = epub_details(root)
+                opf_path, _raw, root = epub_package(zf)
+                info = epub_details(root, zf, opf_path)
         except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
             raise EditError(f"not a readable EPUB ({exc})")
         rows = epub_rows(info)
