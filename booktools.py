@@ -6,9 +6,9 @@ booktools.py - thirteen small tools for ebooks and PDFs in one file.
     python booktools.py merge        a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
     python booktools.py merge        [folder] [--sort natural|name]   (a whole folder; none = current folder)
     (merge-epubs and merge-pdfs are the older names of the same thing)
-    python booktools.py convert      book.pdf -t epub            (--batch for folders; --fix, --ocr)
+    python booktools.py convert      book.pdf -t epub            (one file; --batch for many; --fix, --ocr)
     python booktools.py fast-epub    huge.pdf [--volume 500]   (no Calibre, text only)
-    python booktools.py install      [calibre | latest | fixers]
+    python booktools.py install      [calibre | latest | fixers | check]
     python booktools.py pdf2epub     big.pdf [--pages 500]   (Calibre; splits only with --pages)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
@@ -28,7 +28,8 @@ Needs Python 3.8+. A command needs only what it uses:
                    PDFs:  pip install pypdf
     convert        Calibre (install); repair and OCR tools for --fix / --ocr (install fixers)
     fast-epub      nothing for TXT; pdftotext (poppler) for PDF
-    pdf2epub       Calibre, and pip install pypdf
+    pdf2epub       Calibre; pip install pypdf only for --pages
+    install        nothing (it installs the others; "install check" shows what is missing)
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
     validate       nothing for a basic EPUB check; pip install epubcheck (+ Java) for the full one; pikepdf / pypdf for PDF
@@ -61,6 +62,7 @@ if __name__ == "__main__":
     _early_signal.signal(_early_signal.SIGINT, lambda *_: _early_os._exit(130))
 
 import argparse
+import importlib.util
 from itertools import groupby
 from collections import Counter
 import urllib.request
@@ -2808,6 +2810,97 @@ def merge_main(argv=None):
 HEARTBEAT_SECONDS = 60          # how often a long conversion says it is still working
 
 
+def install_hint(tool):
+    """How to get a missing program on this system."""
+    termux = "com.termux" in os.environ.get("PREFIX", "")
+    if tool == "calibre":
+        if termux:
+            return "Calibre does not run in plain Termux; use Debian (pkg install proot-distro)"
+        return "run: python booktools.py install"
+    if tool == "pdftotext" and termux:
+        return "run: pkg install poppler"
+    if shutil.which("apt-get") and not termux:
+        return "run: python booktools.py install fixers"
+    return f"install {tool} with your system's package manager"
+
+
+def program_output(command):
+    """(worked, what it printed) of a quick question to a program, such as --version."""
+    with tempfile.TemporaryDirectory() as temp:
+        log = os.path.join(temp, "out.log")
+        try:
+            reason = run_tool(command, log, 120)
+        except OSError as exc:
+            return False, str(exc)
+        with open(log, encoding="utf-8", errors="replace") as handle:
+            return reason is None, handle.read().strip()
+
+
+def calibre_problem(tool):
+    """None when Calibre is there and starts, otherwise what is wrong."""
+    if not tool:
+        return f"Calibre (ebook-convert) was not found - {install_hint('calibre')}"
+    worked, output = program_output([tool, "--version"])
+    if worked:
+        return None
+    last = output.splitlines()[-1] if output else "no message"
+    return (f"Calibre was found at {tool} but does not start ({last}). "
+            f"Reinstall it - {install_hint('calibre')}")
+
+
+def ocr_languages():
+    """The languages Tesseract has, or None when they cannot be listed."""
+    worked, output = program_output(["tesseract", "--list-langs"])
+    if not worked:
+        return None
+    return {line.strip() for line in output.splitlines() if line.strip() and " " not in line.strip()}
+
+
+def ocr_problems(languages):
+    """What stops OCR in these languages ('eng' or 'hin+eng'); an empty list when nothing does."""
+    problems = [f"{name} was not found - {install_hint(name)}"
+                for name in ("ocrmypdf", "tesseract", "pdftotext") if not shutil.which(name)]
+    if shutil.which("tesseract"):
+        have = ocr_languages()
+        if have is None:
+            problems.append("tesseract was found but does not start")
+        else:
+            for code in languages.split("+"):
+                if code not in have:
+                    problems.append(f"OCR language '{code}' is not installed (you have: {', '.join(sorted(have))}). "
+                                    f"On Debian: apt-get install tesseract-ocr-{code.replace('_', '-')}")
+    return problems
+
+
+def check_tools():
+    """'install check': what is here and what is missing."""
+    rows, missing = [], 0
+    tool = find_ebook_convert()
+    problem = calibre_problem(tool)
+    rows.append(("Calibre", problem or f"ok ({tool})", "convert, pdf2epub"))
+    missing += bool(problem)
+    for label, names, used in (("pdftotext", ("pdftotext",), "fast-epub (PDF), convert --ocr"),
+                               ("Ghostscript", ("gs", "gswin64c"), "convert --fix"),
+                               ("qpdf", ("qpdf",), "convert --fix, validate"),
+                               ("OCRmyPDF", ("ocrmypdf",), "convert --ocr"),
+                               ("Tesseract", ("tesseract",), "convert --ocr")):
+        found = next((shutil.which(n) for n in names if shutil.which(n)), None)
+        rows.append((label, f"ok ({found})" if found else f"missing - {install_hint(names[0])}", used))
+        missing += not found
+    if shutil.which("tesseract"):
+        rows.append(("OCR languages", ", ".join(sorted(ocr_languages() or [])) or "could not list", "convert --ocr"))
+    for module, used in (("pypdf", "merge, metadata, pdf2epub --pages"), ("pikepdf", "unlock-pdfs, compress"),
+                         ("PIL", "pictures: merge, compress")):
+        package = "Pillow" if module == "PIL" else module
+        found = importlib.util.find_spec(module) is not None
+        rows.append((package, "ok" if found else f"missing - run: pip install {package}", used))
+        missing += not found
+    for label, state, used in rows:
+        print(f"{label:<14} {state}\n{'':<14} used by: {used}")
+    print(f"\n{missing} missing or broken." if missing else "\nEverything is there.")
+    return 1 if missing else 0
+
+
 def is_root():
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
@@ -2907,10 +3000,12 @@ INSTALL_HELP = """Install or update the programs that convert, pdf2epub and fast
   calibre   Calibre from your system's package manager (the default)
   latest    the newest Calibre from calibre-ebook.com (64-bit Linux)
   fixers    Ghostscript, qpdf, OCRmyPDF, Tesseract and pdftotext (Debian, Ubuntu)
+  check     install nothing; list what is found, missing or broken
 
 sudo is used only if you are not root and it exists; without it the commands to run are shown.
 
 examples:
+  python booktools.py install check
   python booktools.py install
   python booktools.py install latest
   python booktools.py install fixers
@@ -3123,17 +3218,23 @@ def convert_prepare(book, work, timeout, args):
     return current, None
 
 
-def convert_missing_tools(args, books):
-    """Name the tools that are needed for these books but not installed."""
+def convert_tool_problems(args, books):
+    """What stops these books from being converted, found before any work starts."""
     endings = {book.suffix.lower() for book, _ in books}
-    missing = []
+    problems = []
     if ".pdf" in endings:
         if args.fix and not any(map(shutil.which, ("gs", "gswin64c", "qpdf"))):
-            missing.append("ghostscript or qpdf")
+            problems.append(f"ghostscript or qpdf was not found - {install_hint('ghostscript')}")
         if args.ocr:
-            missing += [name for name in ("ocrmypdf", "pdftotext")
-                        if not shutil.which(name)]
-    return missing
+            problems += ocr_problems(args.ocr_lang)
+    # Repairing a PDF or TXT without changing its format does not use Calibre
+    repair_only = ((args.fix or args.ocr) and not args.extra and args.to in ("pdf", "txt")
+                   and endings == {"." + args.to})
+    if not repair_only:
+        problem = calibre_problem(find_ebook_convert())
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 def convert_shorten(text, limit):
@@ -3476,14 +3577,12 @@ def convert_single(args, parser):
             if not overwrite:
                 print("Stopped: the existing file was left as it is. Use --force to overwrite.", file=sys.stderr)
                 return 1
-    missing = convert_missing_tools(args, [(book, Path())])
-    if missing:
-        print(f"error: missing {', '.join(missing)}. Run: python booktools.py install fixers", file=sys.stderr)
+    problems = convert_tool_problems(args, [(book, Path())])
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
         return 1
     tool = find_ebook_convert()
-    if not tool:
-        print("error: ebook-convert not found. Run: python booktools.py install", file=sys.stderr)
-        return 1
     if not book.stat().st_size:
         print("error: the file is empty", file=sys.stderr)
         return 1
@@ -3542,17 +3641,12 @@ def convert_run(args):
         print(f"{len(plan)} book(s). Nothing was changed.")
         return 0
 
-    missing = convert_missing_tools(args, books)
-    if missing:
-        print(f"Error: missing {', '.join(missing)}. "
-              "Run: python booktools.py install fixers", file=sys.stderr)
+    problems = convert_tool_problems(args, books)
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
         return 1
-
     tool = find_ebook_convert()
-    if not tool:
-        print("Error: ebook-convert not found. "
-              "Run: python booktools.py install", file=sys.stderr)
-        return 1
 
     out_folder.mkdir(parents=True, exist_ok=True)
     (out_folder / CONVERT_MARKER).touch()
@@ -3630,7 +3724,8 @@ def build_convert_parser():
                         help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
                         help="stop an attempt after this long (default: no limit)")
-    parser.add_argument("--log", metavar="FILE", help="log file, ending in .log (default: in the output folder)")
+    parser.add_argument("--log", metavar="FILE", help="log file, ending in .log (with --batch the default is errors.log in the output folder; "
+                             "for one file no log is written without this)")
     parser.add_argument("--log-level", choices=("errors", "all", "off"), default="errors", help="what to record")
     parser.add_argument("--log-lines", type=int, default=20, metavar="N",
                         help="lines of program output kept per book (0 = all)")
@@ -3696,8 +3791,8 @@ def convert_main(argv=None):
 def build_install_parser():
     parser = argparse.ArgumentParser(prog=f"{PROG} install", description=INSTALL_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", nargs="?", default="calibre", choices=("calibre", "latest", "fixers"),
-                        help="what to install (default: calibre)")
+    parser.add_argument("what", nargs="?", default="calibre", choices=("calibre", "latest", "fixers", "check"),
+                        help="what to install, or check (default: calibre)")
     add_answer_options(parser, asks=False)
     add_config_options(parser)
     return parser
@@ -3705,7 +3800,8 @@ def build_install_parser():
 
 def install_main(argv=None):
     args = parse_with_settings(build_install_parser(), "install", argv)
-    run = {"calibre": install_calibre_package, "latest": install_calibre_latest, "fixers": install_fixers}
+    run = {"calibre": install_calibre_package, "latest": install_calibre_latest, "fixers": install_fixers,
+           "check": check_tools}
     return run[args.what]()
 
 
@@ -3900,8 +3996,7 @@ def fast_epub_run(args, parser):
         text = book
         if kind == ".pdf":
             if not shutil.which("pdftotext"):
-                print("Install pdftotext first. Termux: pkg install poppler\n"
-                      "Debian: apt-get install poppler-utils")
+                print(f"error: pdftotext was not found - {install_hint('pdftotext')}", file=sys.stderr)
                 return 1
             text = Path(temp) / "book.txt"
             print("Step 1/2: reading the PDF...", flush=True)
@@ -4016,8 +4111,9 @@ def pdf2epub_main(argv=None):
             print("Stopped: the existing file was left as it is.", file=sys.stderr)
             return 1
     calibre = find_ebook_convert()
-    if not calibre:
-        print("error: Calibre's ebook-convert was not found. Install Calibre first.", file=sys.stderr)
+    problem = calibre_problem(calibre)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
         return 1
     if args.pages:
         require_pypdf()
@@ -12467,7 +12563,7 @@ COMMANDS = {
     "merge-pdfs": (merge_pdfs_main, "merge PDFs into one (older name: the same as merge, for PDFs only)"),
     "convert": (convert_main, "convert between PDF, EPUB, TXT, HTML, MOBI ... (Calibre), with repair and OCR"),
     "fast-epub": (fast_epub_main, "huge PDF or TXT to EPUB in seconds, text only, no Calibre"),
-    "install": (install_main, "install or update Calibre and the repair and OCR tools"),
+    "install": (install_main, "install or update Calibre and the repair and OCR tools, or check what is missing"),
     "pdf2epub": (pdf2epub_main, "PDF to EPUB with Calibre; --pages splits a big one and merges the pieces"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),

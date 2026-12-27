@@ -9,7 +9,7 @@ from pypdf import PdfReader, PdfWriter
 
 from test_damaged import make_epub
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # the main folder
 SCRIPT = os.path.join(HERE, "booktools.py")
 
 

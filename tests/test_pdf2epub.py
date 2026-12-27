@@ -12,10 +12,12 @@ try:
 except ImportError:
     PdfWriter = None
 
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "booktools.py")
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "booktools.py")
 
 STUB = r'''#!{python}
 import os, sys, zipfile
+if sys.argv[1] == "--version":
+    sys.exit(0)
 source, target = sys.argv[1], sys.argv[2]
 title = sys.argv[sys.argv.index("--title") + 1]
 if os.path.exists(os.environ["STUB_FAIL"]) and title.startswith("pages 0000003"):

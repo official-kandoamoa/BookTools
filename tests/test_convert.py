@@ -6,10 +6,12 @@ import tempfile
 import unittest
 import zipfile
 
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "booktools.py")
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "booktools.py")
 
 STUB = r'''#!{python}
 import sys, zipfile
+if sys.argv[1] == "--version":
+    sys.exit(0)
 source, target = sys.argv[1], sys.argv[2]
 if "bad" in source:
     open(target, "w").write("partial")
@@ -89,6 +91,20 @@ class Convert(Base):
         self.assertEqual(self.run_it("convert", "good.txt", "-t", "epub", "-n").returncode, 1)
         with open(self.path("good.epub"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "mine")
+
+
+    def test_a_calibre_that_does_not_start_is_reported_before_any_work(self):
+        self.write("stub", "#!/bin/sh\necho missing library >&2\nexit 127\n")
+        done = self.run_it("convert", "good.txt", "-t", "epub")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("does not start", done.stderr)
+        self.assertNotIn("Converting", done.stdout)
+
+    def test_a_missing_calibre_is_named(self):
+        self.env["BOOKTOOLS_EBOOK_CONVERT"] = self.path("nothing")
+        done = self.run_it("convert", "good.txt", "-t", "epub")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("was not found", done.stderr)
 
 
 class FastEpub(Base):

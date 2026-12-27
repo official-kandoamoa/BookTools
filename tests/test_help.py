@@ -6,7 +6,7 @@ import unittest
 
 import booktools
 
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "booktools.py")
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "booktools.py")
 
 
 def run(*args):
