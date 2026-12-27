@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-booktools.py - nine small tools for ebooks and PDFs in one file.
+booktools.py - thirteen small tools for ebooks and PDFs in one file.
 
     python booktools.py merge        a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...   (EPUBs or PDFs)
     python booktools.py merge        a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
     python booktools.py merge        [folder] [--sort natural|name]   (a whole folder; none = current folder)
     (merge-epubs and merge-pdfs are the older names of the same thing)
+    python booktools.py convert      book.pdf -t epub            (--batch for folders; --fix, --ocr)
+    python booktools.py fast-epub    huge.pdf [--volume 500]   (no Calibre, text only)
+    python booktools.py install      [calibre | latest | fixers]
+    python booktools.py pdf2epub     big.pdf [--pages 500]   (Calibre; splits only with --pages)
     python booktools.py unlock-pdfs  [files or folders] [-p PASSWORD] [-o FOLDER] [--dry-run] ...
     python booktools.py rename-epubs [folder] [--author | --author-first] [--dry-run]
     python booktools.py COMMAND --init-config      (write booktools.ini: every setting of every command)
@@ -22,6 +26,9 @@ Every command has its own help, with all options and examples:
 Needs Python 3.8+. A command needs only what it uses:
     merge          EPUBs: nothing (standard library; Pillow is optional, to convert WebP/AVIF covers, asks first)
                    PDFs:  pip install pypdf
+    convert        Calibre (install); repair and OCR tools for --fix / --ocr (install fixers)
+    fast-epub      nothing for TXT; pdftotext (poppler) for PDF
+    pdf2epub       Calibre, and pip install pypdf
     unlock-pdfs    pip install pikepdf
     rename-epubs   nothing (standard library)
     validate       nothing for a basic EPUB check; pip install epubcheck (+ Java) for the full one; pikepdf / pypdf for PDF
@@ -54,6 +61,10 @@ if __name__ == "__main__":
     _early_signal.signal(_early_signal.SIGINT, lambda *_: _early_os._exit(130))
 
 import argparse
+from itertools import groupby
+from collections import Counter
+import urllib.request
+import platform
 import bisect
 import configparser
 import csv
@@ -2788,6 +2799,1358 @@ def merge_main(argv=None):
     if args.each_folder:
         return merge_each_folder(args, parser, extension, run)
     return run(args, parser)
+
+
+# ---------------------------------------------------------------------------
+# Running other programs (convert, pdf2epub, fast-epub, install)
+# ---------------------------------------------------------------------------
+
+HEARTBEAT_SECONDS = 60          # how often a long conversion says it is still working
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def official_calibre_places():
+    """Where Calibre's own installers put ebook-convert."""
+    if sys.platform.startswith("linux"):
+        return [Path.home() / "calibre-bin" / "calibre" / "ebook-convert", Path("/opt/calibre/ebook-convert")]
+    if sys.platform == "darwin":
+        return [Path("/Applications/calibre.app/Contents/MacOS/ebook-convert")]
+    if sys.platform == "win32":
+        return [Path(r"C:\Program Files\Calibre2\ebook-convert.exe")]
+    return []
+
+
+def find_ebook_convert():
+    """Calibre's converter. BOOKTOOLS_EBOOK_CONVERT names one yourself; else the official (newer) install,
+    else the one on the PATH."""
+    chosen = os.environ.get("BOOKTOOLS_EBOOK_CONVERT")
+    if chosen:
+        return chosen if os.path.isfile(chosen) else None
+    for path in official_calibre_places():
+        if path.is_file() and os.access(str(path), os.X_OK):
+            return str(path)
+    return shutil.which("ebook-convert")
+
+
+def stop_process(process):
+    """Stop a program and any helpers it started."""
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except OSError:
+        pass
+    process.wait()
+
+
+def run_tool(command, run_log, timeout=None, ok=(0,)):
+    """Run one program with its messages saved in `run_log`. None on success, otherwise the reason."""
+    env = os.environ.copy()
+    if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        env["QT_QPA_PLATFORM"] = "offscreen"        # a server or phone without a screen
+    if is_root():
+        env["QTWEBENGINE_CHROMIUM_FLAGS"] = "--no-sandbox"      # Calibre's web engine refuses root otherwise
+    with open(run_log, "wb") as log:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   env=env, start_new_session=(os.name == "posix"))
+        start = time.monotonic()
+        try:
+            while True:
+                pause = HEARTBEAT_SECONDS
+                if timeout is not None:
+                    pause = max(0, min(pause, timeout - (time.monotonic() - start)))
+                try:
+                    code = process.wait(timeout=pause)
+                    break
+                except subprocess.TimeoutExpired:
+                    spent = time.monotonic() - start
+                    if timeout is not None and spent >= timeout:
+                        stop_process(process)
+                        return "timed out (raise or remove --timeout)"
+                    print(f"  Still working: {int(spent // 60)} min", flush=True)
+        except BaseException:
+            stop_process(process)
+            raise
+    if code not in ok:
+        return f"{Path(command[0]).name} exited with code {code}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# convert (any format to any other, with repair and OCR) and install
+# ---------------------------------------------------------------------------
+
+CONVERT_HELP = """Convert books between PDF, EPUB, TXT, HTML, MOBI, AZW3, DOCX and FB2 with Calibre.
+
+One file is converted and saved next to the original (book.pdf -> book.epub). Nothing is done in bulk unless
+you add --batch; then the results go into a separate folder (converted-FROM-to-TO, or -o) and books already
+converted are skipped. Your input books are never changed. HTML results are a folder with index.html.
+
+examples:
+  python booktools.py convert book.pdf -t epub
+  python booktools.py convert pdf-to-epub book.pdf
+  python booktools.py convert my_folder --batch -r -t txt --from pdf,epub
+  python booktools.py convert "a.pdf" "b.txt" --batch -t mobi
+  python booktools.py convert book.pdf -t pdf --fix                 (repair a damaged PDF)
+  python booktools.py convert scan.pdf -t epub --ocr --ocr-lang eng (a scanned PDF)
+  python booktools.py convert notes.txt -t epub -- --authors "Jane Doe"   (options after -- go to Calibre)
+
+Repair and OCR tools: python booktools.py install fixers
+"""
+
+INSTALL_HELP = """Install or update the programs that convert, pdf2epub and fast-epub use.
+
+  calibre   Calibre from your system's package manager (the default)
+  latest    the newest Calibre from calibre-ebook.com (64-bit Linux)
+  fixers    Ghostscript, qpdf, OCRmyPDF, Tesseract and pdftotext (Debian, Ubuntu)
+
+sudo is used only if you are not root and it exists; without it the commands to run are shown.
+
+examples:
+  python booktools.py install
+  python booktools.py install latest
+  python booktools.py install fixers
+"""
+
+
+# format name -> file endings it covers as input
+CONVERT_FORMATS = {
+    "pdf": [".pdf"],
+    "epub": [".epub"],
+    "txt": [".txt"],
+    "html": [".html", ".htm", ".xhtml"],
+    "mobi": [".mobi"],
+    "azw3": [".azw3"],
+    "docx": [".docx"],
+    "fb2": [".fb2"],
+}
+CONVERT_ZIP_BASED = {".epub", ".docx", ".htmlz"}
+CONVERT_LOG_NAME = "errors.log"
+CONVERT_LOG_LIMIT = 5 * 1024 * 1024  # a bigger log is set aside, not deleted
+CONVERT_MARKER = ".convert-output"  # marks folders that this script created
+CONVERT_TEMP_PREFIX = ".convert."
+CALIBRE_INSTALLER_URL = "https://download.calibre-ebook.com/linux-installer.sh"
+
+
+def convert_format_list(text):
+    names = [n.strip().lower().lstrip(".") for n in text.split(",") if n.strip()]
+    bad = [n for n in names if n not in CONVERT_FORMATS]
+    if bad or not names:
+        raise argparse.ArgumentTypeError(
+            f"unknown format; choose from {', '.join(CONVERT_FORMATS)}")
+    return names
+
+
+def convert_find_books(args, out_folder, ignore=None):
+    """Return (file, subfolder to mirror in the output) pairs."""
+    endings = {e for name in args.sources for e in CONVERT_FORMATS[name]}
+    books = {}
+    for item in args.inputs:
+        path = Path(item).resolve()
+        if path.is_file():
+            if path.suffix.lower() in endings:
+                books.setdefault(path, Path())
+            else:
+                print(f"Ignored (not a chosen format): {path.name}")
+            continue
+        if not path.is_dir():
+            raise OSError(f"not found: {item}")
+        for root, folders, files in os.walk(path):
+            root = Path(root)
+            # Never pick up hidden folders or earlier results
+            folders[:] = sorted(
+                d for d in folders
+                if args.recursive and not d.startswith(".")
+                and root / d != out_folder and not (root / d / CONVERT_MARKER).exists())
+            for name in sorted(files):
+                book = root / name
+                if (book.suffix.lower() in endings and not name.startswith(".")
+                        and name != CONVERT_LOG_NAME and book.is_file()
+                        and not (ignore and ignore.matches(book, path))):
+                    books.setdefault(book, root.relative_to(path))
+    return sorted(books.items())
+
+
+def convert_plan(books, out_folder, out_type):
+    """Give every book its own output name."""
+    def key(sub, name):
+        return str(sub / name).lower()
+
+    stems = Counter(key(sub, book.stem) for book, sub in books)
+    used, plan = set(), []
+    for book, sub in books:
+        stem = book.stem
+        if stems[key(sub, stem)] > 1:
+            stem += f" ({book.suffix[1:].lower()})"
+        name, number = stem, 2
+        while key(sub, name) in used:
+            name, number = f"{stem} {number}", number + 1
+        used.add(key(sub, name))
+        # HTML needs a folder, because it comes with styles and pictures
+        ending = "" if out_type == "html" else "." + out_type
+        plan.append((book, out_folder / sub / (name + ending)))
+    return plan
+
+
+def convert_is_complete(path):
+    """Basic check that a result is not empty or cut off."""
+    try:
+        if path.is_dir():
+            return convert_is_complete(path / "index.html")
+        if path.suffix.lower() in CONVERT_ZIP_BASED:
+            return zipfile.is_zipfile(path)
+        if path.suffix.lower() == ".pdf":
+            with open(path, "rb") as book:
+                start = book.read(5)
+                book.seek(max(0, path.stat().st_size - 2048))
+                return start == b"%PDF-" and b"%%EOF" in book.read()
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def convert_fix_text(source, fixed):
+    """Save a text file as clean UTF-8."""
+    data = source.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # A guess: the usual encoding of old Windows text files
+            print("  Not UTF-8; reading it as Windows-1252. Check the result.")
+            text = data.decode("cp1252", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+    fixed.write_bytes(text.encode("utf-8"))
+
+
+def convert_repair_pdf(source, fixed, run_log, timeout):
+    """Rewrite a PDF with Ghostscript, or with qpdf if that fails."""
+    reason = "no repair tool found"
+    gs = shutil.which("gs") or shutil.which("gswin64c")
+    qpdf = shutil.which("qpdf")
+    attempts = []
+    if gs:
+        # Ghostscript treats % in an output name as special, so double it
+        attempts.append(([gs, "-dSAFER", "-dBATCH", "-dNOPAUSE",
+                          "-sDEVICE=pdfwrite", "-dAutoRotatePages=/None",
+                          "-o", str(fixed).replace("%", "%%"), str(source)], (0,)))
+    if qpdf:  # code 3 means "worked, with warnings"
+        attempts.append(([qpdf, str(source), str(fixed)], (0, 3)))
+    for command, ok in attempts:
+        if fixed.exists():
+            fixed.unlink()
+        reason = run_tool(command, run_log, timeout, ok)
+        if reason is None and convert_is_complete(fixed):
+            return None
+        reason = reason or "repaired file is damaged"
+    return reason
+
+
+def convert_extract_text(pdf, text_file, run_log, timeout):
+    """Save a PDF's text layer. Return a failure reason, or None."""
+    return run_tool(["pdftotext", "-enc", "UTF-8", str(pdf), str(text_file)],
+                    run_log, timeout)
+
+
+def convert_is_scan(text_file):
+    """True if the pages hold hardly any text, so they are probably pictures."""
+    text = text_file.read_text(encoding="utf-8", errors="replace")
+    pages = max(1, text.count("\f"))
+    return len("".join(text.split())) < 50 * pages
+
+
+def convert_prepare(book, work, timeout, args):
+    """Make a fixed copy if asked. Return (file to use, failure reason)."""
+    kind = book.suffix.lower()
+    folder = work / "fixed"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir()
+    fixed = folder / book.name  # same name, so the book title is unchanged
+    current = book
+
+    if args.fix and kind == ".txt":
+        convert_fix_text(book, fixed)
+        return fixed, None
+    if kind != ".pdf":
+        return book, None
+
+    if args.fix:
+        print("  Repairing PDF...", flush=True)
+        reason = convert_repair_pdf(book, fixed, work / "run.log", timeout)
+        if reason is None:
+            current = fixed
+        elif args.to == "pdf" and not args.ocr:
+            return None, reason
+        else:
+            print("  Repair failed; using the original.")
+
+    if args.ocr:
+        scanned = False
+        if args.to != "pdf":
+            before = folder / "before.txt"
+            reason = convert_extract_text(current, before, work / "run.log", timeout)
+            if reason:
+                return None, reason
+            scanned = convert_is_scan(before)
+        print("  Running OCR (this can be slow)...", flush=True)
+        result = folder / "ocr" / book.name
+        result.parent.mkdir()
+        reason = run_tool(
+            ["ocrmypdf", "--skip-text", "--output-type", "pdf",
+             "-l", args.ocr_lang, str(current), str(result)],
+            work / "run.log", timeout)
+        if reason or not convert_is_complete(result):
+            return None, reason or "OCR result is damaged"
+        current = result
+        if scanned:
+            # Calibre misses the hidden OCR text, so hand it plain text
+            text_file = folder / (book.stem + ".txt")
+            reason = convert_extract_text(result, text_file, work / "run.log", timeout)
+            if reason:
+                return None, reason
+            text = text_file.read_text(encoding="utf-8", errors="replace")
+            if not text.strip():
+                return None, "OCR found no text"
+            text_file.write_text(text.replace("\f", "\n\n"), encoding="utf-8")
+            current = text_file
+    return current, None
+
+
+def convert_missing_tools(args, books):
+    """Name the tools that are needed for these books but not installed."""
+    endings = {book.suffix.lower() for book, _ in books}
+    missing = []
+    if ".pdf" in endings:
+        if args.fix and not any(map(shutil.which, ("gs", "gswin64c", "qpdf"))):
+            missing.append("ghostscript or qpdf")
+        if args.ocr:
+            missing += [name for name in ("ocrmypdf", "pdftotext")
+                        if not shutil.which(name)]
+    return missing
+
+
+def convert_shorten(text, limit):
+    """Merge repeated lines, then keep the last 'limit' lines (0 = all)."""
+    lines = []
+    for line, group in groupby(text.splitlines()):
+        count = sum(1 for _ in group)
+        lines.append(f"{line}  (x{count})" if count > 1 else line)
+    return "\n".join(lines[-limit:] if limit else lines)
+
+
+class ConvertLog:
+    """Adds to a log file. Earlier entries are never erased."""
+
+    def __init__(self, path, level, new):
+        self.path, self.level, self.new = path, level, new
+        self.started = False
+        self.written = False
+
+    def set_aside(self):
+        """Rename the current log, keeping it under a dated name."""
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        old = self.path.with_name(f"{self.path.stem}-{stamp}.log")
+        number = 2
+        while old.exists():
+            old = self.path.with_name(f"{self.path.stem}-{stamp}-{number}.log")
+            number += 1
+        os.replace(self.path, old)
+
+    def write(self, text, error=True):
+        if self.level == "off" or (self.level == "errors" and not error):
+            return
+        try:
+            if not self.started:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.is_file() and (
+                        self.new or self.path.stat().st_size > CONVERT_LOG_LIMIT):
+                    self.set_aside()
+            with open(self.path, "a", encoding="utf-8",
+                      errors="backslashreplace") as log:
+                if not self.started:
+                    when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    log.write(f"\n##### Run {when}: "
+                              f"{' '.join(sys.argv[1:]) or '(menu)'}\n")
+                log.write(text.rstrip() + "\n")
+            self.started = self.written = True
+        except OSError as problem:
+            print(f"  Could not write the log: {problem}")
+
+
+def convert_one(tool, source, target, out_type, work, timeout, extra, heuristics):
+    """Convert one book. Return None on success, otherwise (reason, details)."""
+    ending = "htmlz" if out_type == "html" else out_type
+    output = work / f"out.{ending}"
+    run_log = work / "run.log"
+    # Heuristics help rebuild paragraphs from PDF and plain text
+    if heuristics and source.suffix.lower() in (".pdf", ".txt"):
+        attempts = [["--enable-heuristics"], []]
+    else:
+        attempts = [[]]
+    reason = None
+    for attempt, options in enumerate(attempts, 1):
+        if output.exists():
+            output.unlink()
+        reason = run_tool(
+            [tool, str(source), str(output), *options, *extra], run_log, timeout)
+        if reason is None and not convert_is_complete(output):
+            reason = "output is missing or damaged"
+        if reason is None:
+            break
+        if reason.startswith("timed out"):
+            break
+        if attempt < len(attempts):
+            print("  Retrying without heuristics...", flush=True)
+    if reason:
+        return reason, run_log.read_text(errors="replace")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if out_type != "html":
+        os.replace(output, target)  # appears only when complete
+        return None
+    with tempfile.TemporaryDirectory(dir=work) as staging:
+        unpacked = Path(staging) / "new"
+        with zipfile.ZipFile(output) as archive:
+            archive.extractall(unpacked)
+        if not convert_is_complete(unpacked):
+            return "HTML result has no index.html", ""
+        if target.exists():  # only with -f; the old copy is removed afterwards
+            os.replace(target, Path(staging) / "old")
+        os.replace(unpacked, target)
+    return None
+
+
+def install_root_prefix():
+    """What to put before a command that needs root.
+
+    Returns [] if already root, ["sudo"] if sudo works, or None if neither.
+    """
+    if is_root():
+        return []
+    if not shutil.which("sudo"):
+        return None
+    print("Checking sudo (it may ask for your password)...", flush=True)
+    if subprocess.run(["sudo", "-v"]).returncode != 0:
+        print("sudo did not give permission.")
+        return None
+    return ["sudo"]
+
+
+def install_calibre_latest():
+    """Download Calibre's official Linux installer and run it."""
+    termux = "com.termux" in os.environ.get("PREFIX", "")
+    if sys.platform == "win32":
+        print("Download the newest installer: https://calibre-ebook.com/dist/win64")
+        return 1
+    if sys.platform == "darwin":
+        print("Download the newest version: https://calibre-ebook.com/dist/osx")
+        return 1
+    if termux:
+        print("This doesn't work in plain Termux. Run it inside Debian (proot-distro).")
+        return 1
+    if (platform.machine().lower() not in ("x86_64", "amd64", "aarch64", "arm64")
+            or sys.maxsize <= 2**32):
+        print("The official build needs a 64-bit Intel or ARM system. "
+              "Use: python booktools.py install calibre")
+        return 1
+
+    # An existing private copy is updated in place, which needs no root
+    private = official_calibre_places()[0].is_file() and not is_root()
+    prefix = None if private else install_root_prefix()
+
+    # Programs and libraries the installer and Calibre need (Debian/Ubuntu)
+    if shutil.which("apt-get"):
+        needed = ["ca-certificates", "wget", "xz-utils", "xdg-utils", "libegl1",
+                  "libopengl0", "libxcb-cursor0", "libxkbcommon0", "libnss3"]
+        commands = [["apt-get", "update"], ["apt-get", "install", "-y", *needed]]
+        if prefix is not None:
+            for command in commands:
+                if subprocess.run(prefix + command).returncode != 0:
+                    print("Could not install the required packages.")
+                    return 1
+        else:
+            print("System packages were not checked. If this fails, "
+                  "run these as root:")
+            for command in commands:
+                print("  " + " ".join(command))
+
+    # With root or sudo: /opt/calibre. Without: a private copy in your home.
+    options = [] if prefix is not None else [
+        f"install_dir={Path.home() / 'calibre-bin'}", "isolated=y"]
+
+    with tempfile.TemporaryDirectory() as temp:
+        script = Path(temp) / "linux-installer.sh"
+        print(f"Downloading {CALIBRE_INSTALLER_URL}", flush=True)
+        try:
+            with urllib.request.urlopen(CALIBRE_INSTALLER_URL, timeout=60) as response:
+                data = response.read()
+        except OSError as error:
+            print(f"Download failed: {error}")
+            return 1
+        if not data.startswith(b"#!"):
+            print("The download is not a shell script, so it was not run.")
+            return 1
+        script.write_bytes(data)
+        if subprocess.run((prefix or []) + ["sh", str(script), *options]).returncode != 0:
+            print("The Calibre installer failed. See its messages above.")
+            return 1
+
+    tool = find_ebook_convert()
+    if not tool or subprocess.run([tool, "--version"]).returncode != 0:
+        print("Calibre did not start. A system library may be missing; "
+              "see the message above.")
+        return 1
+    print(f"Ready: {tool}")
+    return 0
+
+
+def install_commands():
+    """Return (commands, needs_root) for this system, or (None, False)."""
+    if sys.platform == "win32":
+        if shutil.which("winget"):
+            have = subprocess.run(["winget", "list", "--id", "calibre.calibre", "-e"],
+                                  stdout=subprocess.DEVNULL).returncode == 0
+            action = "upgrade" if have else "install"
+            return [["winget", action, "--id", "calibre.calibre", "-e"]], False
+    elif sys.platform == "darwin":
+        if shutil.which("brew"):
+            have = subprocess.run(["brew", "list", "--cask", "calibre"],
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+            action = "upgrade" if have else "install"
+            return [["brew", action, "--cask", "calibre"]], False
+    elif "com.termux" in os.environ.get("PREFIX", ""):
+        return None, False  # plain Termux has its own apt, without Calibre
+    else:
+        # apt-get and the others install, or update if already installed
+        choices = [
+            ("apt-get", [["apt-get", "update"],
+                         ["apt-get", "install", "-y", "calibre"]]),
+            ("dnf", [["dnf", "install", "-y", "calibre"],
+                     ["dnf", "upgrade", "-y", "calibre"]]),
+            # Arch does not support updating one package on its own
+            ("pacman", [["pacman", "-Syu", "--needed", "calibre"]]),
+            ("zypper", [["zypper", "install", "calibre"]]),
+        ]
+        for manager, commands in choices:
+            if shutil.which(manager):
+                return commands, True
+    return None, False
+
+
+def install_fixers():
+    """Install Ghostscript, qpdf and OCRmyPDF."""
+    packages = ["ghostscript", "qpdf", "ocrmypdf", "tesseract-ocr",
+                "poppler-utils"]
+    commands = [["apt-get", "update"], ["apt-get", "install", "-y", *packages]]
+    if not shutil.which("apt-get") or "com.termux" in os.environ.get("PREFIX", ""):
+        print("Automatic install needs Debian or Ubuntu. Install these yourself: "
+              "ghostscript, qpdf, ocrmypdf (with Tesseract).")
+        return 1
+    prefix = install_root_prefix()
+    if prefix is None:
+        print("Installing needs root. Log in as root, then run:")
+        for command in commands:
+            print("  " + " ".join(command))
+        return 1
+    if prefix:
+        prefix = prefix + ["env", "DEBIAN_FRONTEND=noninteractive"]
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    for command in commands:
+        if subprocess.run(prefix + command, env=env).returncode != 0:
+            print("Could not install the repair tools.")
+            return 1
+    print("Repair tools are ready.")
+    return 0
+
+
+def install_calibre_package():
+    """Install or update Calibre with the system's package manager."""
+    found = find_ebook_convert()
+    if found and (Path(found) in official_calibre_places()
+                  or str(Path(found).resolve()).startswith("/opt/calibre")):
+        print("Calibre came from the official installer. "
+              "Update it with: python booktools.py install latest")
+        return 1
+
+    commands, needs_root = install_commands()
+    if not commands:
+        if "com.termux" in os.environ.get("PREFIX", ""):
+            print("Termux has no Calibre package. Run this inside Debian:\n"
+                  "  pkg install proot-distro\n"
+                  "  proot-distro install debian\n"
+                  "  proot-distro login debian\n"
+                  "  apt update && apt install python3 calibre")
+        else:
+            print("No supported installer found. "
+                  "Get Calibre from https://calibre-ebook.com/download")
+        return 1
+
+    prefix = install_root_prefix() if needs_root else []
+    if prefix is None:
+        print("Installing needs root. Log in as root, then run:")
+        for command in commands:
+            print("  " + " ".join(command))
+        return 1
+
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"  # no setup questions
+    if prefix:  # sudo drops environment settings, so pass it through env
+        prefix = prefix + ["env", "DEBIAN_FRONTEND=noninteractive"]
+    for command in commands:
+        print("Running: " + " ".join(prefix + command), flush=True)
+        code = subprocess.run(prefix + command, env=env).returncode
+        if code != 0:
+            print(f"Stopped: that command returned code {code}.")
+            return 1
+
+    tool = shutil.which("ebook-convert")
+    if not tool:
+        print("Finished, but ebook-convert is not on the PATH. "
+              "Open a new terminal and try again.")
+        return 1
+    subprocess.run([tool, "--version"])
+    return 0
+
+
+def convert_book(tool, book, target, args, work, timeout):
+    """Convert (or only repair) one book into `target`. None on success, otherwise (reason, details)."""
+    source, reason = convert_prepare(book, work, timeout, args)
+    if reason:
+        log_file = work / "run.log"
+        return reason, log_file.read_text(errors="replace") if log_file.exists() else ""
+    kind = "." + args.to
+    ocr_text = args.to == "txt" and source.suffix == ".txt" and book.suffix.lower() == ".pdf"
+    repair_only = ((args.fix or args.ocr) and not args.extra and book.suffix.lower() == kind
+                   and kind in (".pdf", ".txt"))
+    if repair_only and source == book:
+        return "nothing to fix with these options", ""
+    if ocr_text or repair_only:         # keep the layout: no Calibre rebuild
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        return None
+    return convert_one(tool, source, target, args.to, work, timeout, args.extra, not args.no_heuristics)
+
+
+def convert_single(args, parser):
+    """The normal way: one file in, one file out, next to the original."""
+    book = Path(args.inputs[0]).resolve()
+    if not book.is_file():
+        parser.error(f"not a file: {args.inputs[0]} (to convert a folder, add --batch)")
+    if not any(book.suffix.lower() in endings for endings in CONVERT_FORMATS.values()):
+        parser.error(f"unknown kind of file: {book.name}")
+    if args.sources and not any(book.suffix.lower() in CONVERT_FORMATS[n] for n in args.sources):
+        parser.error(f"{book.name} is not a {' or '.join(args.sources)} file")
+
+    ending = "" if args.to == "html" else "." + args.to        # HTML is a folder with its pictures and styles
+    name = book.stem + ("_html" if args.to == "html" else ending)
+    if args.output:
+        target = Path(args.output).resolve()
+        if args.to != "html":
+            if target.is_dir():
+                target = target / name
+            elif target.suffix.lower() != ending:
+                target = target.with_name(target.name + ending)
+    else:
+        target = book.parent / name
+        if target == book:          # same format: never write over the original
+            target = book.parent / f"{book.stem}.new{ending}"
+    if target == book or target in book.parents:
+        parser.error("the output would overwrite the input book; choose another name with -o")
+    if args.dry_run:
+        print(f"{book} -> {target}\nNothing was changed.")
+        return 0
+    if target.exists():
+        if args.to == "html" and not (target / "index.html").is_file() and any(target.iterdir() if target.is_dir() else [1]):
+            parser.error(f"{target} holds other files; choose a new folder with -o")
+        if not args.force:
+            overwrite = ask_yes_no(f"{target.name} already exists. Overwrite?", False, answer_mode(args))
+            if not overwrite:
+                print("Stopped: the existing file was left as it is. Use --force to overwrite.", file=sys.stderr)
+                return 1
+    missing = convert_missing_tools(args, [(book, Path())])
+    if missing:
+        print(f"error: missing {', '.join(missing)}. Run: python booktools.py install fixers", file=sys.stderr)
+        return 1
+    tool = find_ebook_convert()
+    if not tool:
+        print("error: ebook-convert not found. Run: python booktools.py install", file=sys.stderr)
+        return 1
+    if not book.stat().st_size:
+        print("error: the file is empty", file=sys.stderr)
+        return 1
+
+    log = ConvertLog(Path(args.log).resolve(), args.log_level, args.new_log) if args.log else None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Converting {book.name} ...", flush=True)
+    with tempfile.TemporaryDirectory(prefix=CONVERT_TEMP_PREFIX, dir=str(target.parent)) as temp:
+        timeout = args.timeout * 60 if args.timeout > 0 else None
+        problem = convert_book(tool, book, target, args, Path(temp), timeout)
+    if problem:
+        reason, details = problem
+        print(f"error: {reason}", file=sys.stderr)
+        if details:
+            print(convert_shorten(details, args.log_lines), file=sys.stderr)
+        if log:
+            log.write(f"FAILED {book}: {reason}\n" + convert_shorten(details, args.log_lines))
+        return 1
+    if log:
+        log.write(f"OK {book} -> {target}", error=False)
+    print(f"Saved {target}")
+    return 0
+
+
+def convert_run(args):
+    first = Path(args.inputs[0]).resolve()
+    base = first.parent if first.is_file() else first
+    source_label = args.sources[0] if len(args.sources) == 1 else "all"
+    out_folder = (Path(args.output).resolve() if args.output
+                  else base / f"converted-{source_label}-to-{args.to}")
+
+    # Writing into a folder full of your own files could overwrite them
+    if out_folder.exists() and not (out_folder / CONVERT_MARKER).exists():
+        if not out_folder.is_dir() or any(out_folder.iterdir()):
+            print(f"Error: {out_folder} already has other files. "
+                  "Choose a new folder with -o.", file=sys.stderr)
+            return 1
+    for item in args.inputs:
+        path = Path(item).resolve()
+        folder = path.parent if path.is_file() else path
+        if folder == out_folder or out_folder in folder.parents:
+            print("Error: inputs can't be inside the output folder.", file=sys.stderr)
+            return 1
+
+    ignore = Ignorer.from_args(args)
+    books = convert_find_books(args, out_folder, ignore)
+    ignore.report()
+    if not books:
+        print("No matching books found.")
+        return 0
+    plan = convert_plan(books, out_folder, args.to)
+
+    if args.dry_run:
+        for book, target in plan:
+            print(f"{book} -> {target}")
+        print(f"{len(plan)} book(s). Nothing was changed.")
+        return 0
+
+    missing = convert_missing_tools(args, books)
+    if missing:
+        print(f"Error: missing {', '.join(missing)}. "
+              "Run: python booktools.py install fixers", file=sys.stderr)
+        return 1
+
+    tool = find_ebook_convert()
+    if not tool:
+        print("Error: ebook-convert not found. "
+              "Run: python booktools.py install", file=sys.stderr)
+        return 1
+
+    out_folder.mkdir(parents=True, exist_ok=True)
+    (out_folder / CONVERT_MARKER).touch()
+    log_path = Path(args.log).resolve() if args.log else out_folder / CONVERT_LOG_NAME
+    log = ConvertLog(log_path, args.log_level, args.new_log)
+    log.write("Started", error=False)
+
+    timeout = args.timeout * 60 if args.timeout > 0 else None
+    converted = skipped = failed = 0
+
+    with tempfile.TemporaryDirectory(prefix=CONVERT_TEMP_PREFIX, dir=out_folder) as temp:
+        for number, (book, target) in enumerate(plan, 1):
+            print(f"[{number}/{len(plan)}] {book.name}", flush=True)
+            problem = None
+            run_output = Path(temp) / "run.log"
+            try:
+                if run_output.exists():
+                    run_output.unlink()  # don't log the previous book's output
+                if target.exists() and not args.force:
+                    if convert_is_complete(target):
+                        print("  Skipped: already converted")
+                        log.write(f"SKIPPED {book}", error=False)
+                        skipped += 1
+                    else:
+                        problem = ("existing output is damaged; use -f", "")
+                elif book.stat().st_size == 0:
+                    problem = ("file is empty", "")
+                else:
+                    problem = convert_book(tool, book, target, args, Path(temp), timeout)
+                    if problem is None:
+                        print("  Done")
+                        output = (run_output.read_text(errors="replace")
+                                  if run_output.exists() else "")
+                        log.write(f"OK {book} -> {target}\n"
+                                  + convert_shorten(output, args.log_lines), error=False)
+                        converted += 1
+            except (OSError, zipfile.BadZipFile) as error:
+                problem = (str(error), "")
+
+            if problem:
+                reason, details = problem
+                print(f"  FAILED: {reason}")
+                failed += 1
+                log.write(f"FAILED {book}: {reason}\n"
+                          + convert_shorten(details, args.log_lines))
+
+    log.write(f"Finished. Converted: {converted}, Skipped: {skipped}, "
+              f"Failed: {failed}", error=False)
+    print(f"Results are in: {out_folder}")
+    print(f"Done. Converted: {converted}, Skipped: {skipped}, Failed: {failed}")
+    if log.written:
+        print(f"Log: {log_path}")
+    return 1 if failed else 0
+
+
+def build_convert_parser():
+    parser = argparse.ArgumentParser(prog=f"{PROG} convert", description=CONVERT_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("inputs", nargs="*", help="one file (with --batch: files or folders), or a short form "
+                                                  "such as pdf-to-epub book.pdf")
+    parser.add_argument("--batch", action="store_true",
+                        help="convert many files: several files or whole folders (none named = current folder), "
+                             "into a separate folder")
+    parser.add_argument("-t", "--to", choices=tuple(CONVERT_FORMATS), help="the format to make")
+    parser.add_argument("--from", dest="sources", metavar="LIST", help="formats to take, separated by commas")
+    parser.add_argument("-o", "--output", metavar="PATH",
+                        help="output file (default: next to the original); with --batch, the output folder")
+    parser.add_argument("-r", "--recursive", action="store_true", help="with --batch: include sub-folders")
+    parser.add_argument("-f", "--force", action="store_true", help="overwrite without asking")
+    parser.add_argument("--dry-run", action="store_true", help="only show what would be converted")
+    parser.add_argument("--fix", action="store_true", help="repair PDF and TXT files first (works on copies)")
+    parser.add_argument("--ocr", action="store_true", help="read the text of scanned PDF pages")
+    parser.add_argument("--ocr-lang", default="eng", metavar="CODE", help="OCR language, such as eng or hin+eng")
+    parser.add_argument("--no-heuristics", action="store_true",
+                        help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
+    parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
+                        help="stop an attempt after this long (default: no limit)")
+    parser.add_argument("--log", metavar="FILE", help="log file, ending in .log (default: in the output folder)")
+    parser.add_argument("--log-level", choices=("errors", "all", "off"), default="errors", help="what to record")
+    parser.add_argument("--log-lines", type=int, default=20, metavar="N",
+                        help="lines of program output kept per book (0 = all)")
+    parser.add_argument("--new-log", action="store_true", help="start a new log; the old one is renamed, not erased")
+    add_answer_options(parser)
+    add_ignore_option(parser)
+    add_config_options(parser)
+    return parser
+
+
+def convert_main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    extra = []
+    if "--" in argv:                    # everything after -- belongs to Calibre
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
+    parser = build_convert_parser()
+    args = parse_with_settings(parser, "convert", argv)
+    args.extra = extra
+    if args.log and not args.log.lower().endswith(".log"):
+        parser.error("the log file name must end in .log")
+    if args.log_lines < 0:
+        parser.error("--log-lines can't be negative")
+
+    # Short form: pdf-to-epub [folder]
+    if args.inputs and "-to-" in args.inputs[0] and not os.path.exists(args.inputs[0]):
+        source, _, to = args.inputs.pop(0).partition("-to-")
+        if source not in CONVERT_FORMATS or to not in CONVERT_FORMATS:
+            parser.error("unknown formats; a short form looks like pdf-to-epub")
+        args.sources, args.to = source, to
+    if not args.to:
+        if not sys.stdin or not sys.stdin.isatty():
+            parser.error("say what to make, for example: -t epub")
+        print("Formats: " + ", ".join(CONVERT_FORMATS))
+        try:
+            if args.batch:
+                args.sources = input("Convert from (Enter = everything else): ").strip() or args.sources
+            args.to = input("Convert to: ").strip().lower()
+        except EOFError:
+            return 1
+        if args.to not in CONVERT_FORMATS:
+            parser.error("unknown output format")
+    if args.sources:
+        try:
+            args.sources = convert_format_list(args.sources)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
+    elif args.batch:    # repairing may keep the same format, so include it then
+        args.sources = [n for n in CONVERT_FORMATS if n != args.to or args.fix or args.ocr]
+    if not args.batch:
+        if len(args.inputs) != 1:
+            parser.error("name one file to convert; for several files or a folder, add --batch")
+        if args.recursive or args.ignore:
+            parser.error("-r and --ignore need --batch")
+    args.inputs = args.inputs or ["."]
+    try:
+        return convert_run(args) if args.batch else convert_single(args, parser)
+    except OSError as exc:
+        print(f"error: {explain_os_error(exc)}", file=sys.stderr)
+        return 1
+
+
+def build_install_parser():
+    parser = argparse.ArgumentParser(prog=f"{PROG} install", description=INSTALL_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", nargs="?", default="calibre", choices=("calibre", "latest", "fixers"),
+                        help="what to install (default: calibre)")
+    add_answer_options(parser, asks=False)
+    add_config_options(parser)
+    return parser
+
+
+def install_main(argv=None):
+    args = parse_with_settings(build_install_parser(), "install", argv)
+    run = {"calibre": install_calibre_package, "latest": install_calibre_latest, "fixers": install_fixers}
+    return run[args.what]()
+
+
+# ---------------------------------------------------------------------------
+# fast-epub (huge text books to EPUB without Calibre)
+# ---------------------------------------------------------------------------
+
+FAST_EPUB_HELP = """Make an EPUB from a huge PDF or TXT file quickly, without Calibre. Text only.
+
+Chapters are found by their heading lines, page numbers are removed and split words are joined. Pictures and
+formatting are dropped, and paragraph breaks are guessed. A PDF needs pdftotext (poppler); scanned pages
+need OCR first (convert --ocr).
+
+examples:
+  python booktools.py fast-epub "big book.pdf"
+  python booktools.py fast-epub "big book.pdf" --volume 500     (500 chapters in each file)
+  python booktools.py fast-epub notes.txt --chapter "^\\d+\\.\\s.{1,80}$"
+"""
+
+
+FAST_CHAPTER = r"^(chapter|ch\.)\s*\d+\b.{0,80}$|^(prologue|epilogue)$"
+FAST_PAGE_NUMBER = re.compile(r"^(page[\s\-]*)?\d+(\s*(/|of)\s*\d+)?$", re.I)
+FAST_BAD_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+FAST_SENTENCE_END = tuple('.!?"\'\u201d\u2019\u2026:\u3002\uff01\uff1f\u300d')
+FAST_PART_LIMIT = 150_000  # characters; big files make readers slow
+FAST_CONTAINER = """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"""
+
+
+def fast_esc(text):
+    return html.escape(text, quote=True)
+
+
+def fast_page(title, body):
+    return ('<?xml version="1.0" encoding="utf-8"?>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:epub="http://www.idpf.org/2007/ops">'
+            f"<head><title>{fast_esc(title)}</title></head><body>{body}</body></html>")
+
+
+def fast_read_chapters(path, pattern):
+    """Yield (title, paragraphs) while reading, to save memory."""
+    title, paragraphs, buffer = "Start", [], ""
+
+    def end_paragraph():
+        nonlocal buffer
+        if buffer:
+            paragraphs.append(buffer)
+            buffer = ""
+
+    with open(path, encoding="utf-8-sig", errors="replace") as book:
+        for raw in book:
+            line = FAST_BAD_XML.sub("", raw.replace("\f", "\n")).strip()
+            if not line:
+                # A page break also gives blank lines; don't cut a sentence there
+                if buffer.endswith(FAST_SENTENCE_END):
+                    end_paragraph()
+                continue
+            if FAST_PAGE_NUMBER.match(line):
+                continue
+            if pattern.match(line):
+                if line == title:  # heading repeated at the top of each page
+                    continue
+                end_paragraph()
+                if paragraphs:
+                    yield title, paragraphs
+                elif title != "Start":  # contents-page entry: keep as text
+                    paragraphs = [title]
+                    title, paragraphs = line, paragraphs
+                    continue
+                title, paragraphs = line, []
+                continue
+            if not buffer:
+                buffer = line
+            elif (buffer[-1] == "-" and buffer[-2:-1].isalpha()
+                  and line[0].islower()):
+                buffer = buffer[:-1] + line  # join a word split across lines
+            else:
+                buffer += " " + line
+            # A short line ending a sentence usually ends a paragraph
+            if len(line) < 55 and line.endswith(FAST_SENTENCE_END):
+                end_paragraph()
+            elif len(buffer) > 5000:
+                end_paragraph()
+    end_paragraph()
+    if paragraphs:
+        yield title, paragraphs
+
+
+class FastVolume:
+    """One EPUB file, written chapter by chapter."""
+
+    def __init__(self, path, name, language):
+        self.name, self.language, self.entries, self.files = name, language, [], []
+        self.zip = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6)
+        self.zip.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
+        self.zip.writestr("META-INF/container.xml", FAST_CONTAINER)
+
+    def add(self, title, paragraphs):
+        parts, size = [[]], 0
+        for text in paragraphs:
+            if size > FAST_PART_LIMIT:
+                parts.append([])
+                size = 0
+            parts[-1].append(f"<p>{fast_esc(text)}</p>")
+            size += len(text)
+        for index, part in enumerate(parts):
+            file = f"c{len(self.files) + 1}.xhtml"
+            head = f"<h2>{fast_esc(title)}</h2>" if index == 0 else ""
+            self.zip.writestr(file, fast_page(title, head + "\n".join(part)))
+            self.files.append(file)
+            if index == 0:
+                self.entries.append((title, file))
+
+    def close(self):
+        ident = "urn:uuid:" + str(uuid.uuid4())
+        links = "".join(f'<li><a href="{f}">{fast_esc(t)}</a></li>' for t, f in self.entries)
+        self.zip.writestr("nav.xhtml", fast_page(
+            "Contents", f'<nav epub:type="toc"><h1>Contents</h1><ol>{links}</ol></nav>'))
+        points = "".join(
+            f'<navPoint id="n{i}" playOrder="{i}"><navLabel><text>{fast_esc(t)}</text>'
+            f'</navLabel><content src="{f}"/></navPoint>'
+            for i, (t, f) in enumerate(self.entries, 1))
+        self.zip.writestr("toc.ncx", (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+            f'<head><meta name="dtb:uid" content="{ident}"/></head>'
+            f"<docTitle><text>{fast_esc(self.name)}</text></docTitle>"
+            f"<navMap>{points}</navMap></ncx>"))
+        items = "".join(
+            f'<item id="c{i}" href="{f}" media-type="application/xhtml+xml"/>'
+            for i, f in enumerate(self.files, 1))
+        spine = "".join(f'<itemref idref="c{i}"/>' for i in range(1, len(self.files) + 1))
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.zip.writestr("book.opf", (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'<dc:identifier id="id">{ident}</dc:identifier>'
+            f"<dc:title>{fast_esc(self.name)}</dc:title>"
+            f"<dc:language>{fast_esc(self.language)}</dc:language>"
+            f'<meta property="dcterms:modified">{now}</meta></metadata><manifest>'
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+            f'{items}</manifest><spine toc="ncx">{spine}</spine></package>'))
+        self.zip.close()
+
+
+def build_fast_epub_parser():
+    parser = argparse.ArgumentParser(prog=f"{PROG} fast-epub", description=FAST_EPUB_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("inputs", nargs="*", metavar="PDF_OR_TXT", help="the book to convert")
+    parser.add_argument("-o", "--output", metavar="FOLDER", help="folder for the result (default: next to the book)")
+    parser.add_argument("--volume", type=int, default=0, metavar="N", help="split into files of N chapters")
+    parser.add_argument("--chapter", default=FAST_CHAPTER, metavar="REGEX",
+                        help="what a chapter heading line looks like")
+    parser.add_argument("--language", default="en", help="language code of the book")
+    parser.add_argument("-f", "--force", action="store_true", help="overwrite without asking")
+    add_answer_options(parser)
+    add_config_options(parser)
+    return parser
+
+
+def fast_epub_main(argv=None):
+    parser = build_fast_epub_parser()
+    args = parse_with_settings(parser, "fast-epub", argv)
+    if len(args.inputs) != 1:
+        parser.error("name one .pdf or .txt file")
+    args.book = args.inputs[0]
+    try:
+        return fast_epub_run(args, parser)
+    except OSError as exc:
+        print(f"error: {explain_os_error(exc)}", file=sys.stderr)
+        return 1
+
+
+def fast_epub_run(args, parser):
+    book = Path(args.book).resolve()
+    kind = book.suffix.lower()
+    if not book.is_file() or kind not in (".pdf", ".txt"):
+        parser.error("give an existing .pdf or .txt file")
+    if args.volume < 0:
+        parser.error("--volume can't be negative")
+    try:
+        pattern = re.compile(args.chapter, re.I)
+    except re.error as error:
+        parser.error(f"bad --chapter pattern: {error}")
+
+    with tempfile.TemporaryDirectory(prefix=".fast.", dir=book.parent) as temp:
+        text = book
+        if kind == ".pdf":
+            if not shutil.which("pdftotext"):
+                print("Install pdftotext first. Termux: pkg install poppler\n"
+                      "Debian: apt-get install poppler-utils")
+                return 1
+            text = Path(temp) / "book.txt"
+            print("Step 1/2: reading the PDF...", flush=True)
+            if subprocess.run(["pdftotext", "-enc", "UTF-8",
+                               str(book), str(text)]).returncode != 0:
+                print("pdftotext failed.")
+                return 1
+
+        print("Step 2/2: building the EPUB...", flush=True)
+        made, volume, count = [], None, 0
+        for count, (title, paragraphs) in enumerate(fast_read_chapters(text, pattern), 1):
+            if volume is None or (args.volume and len(volume.entries) >= args.volume):
+                if volume:
+                    volume.close()
+                name = book.stem + (f" - {len(made) + 1:02d}" if args.volume else "")
+                made.append((Path(temp) / f"{len(made)}.epub", name))
+                volume = FastVolume(made[-1][0], name, args.language)
+            volume.add(title, paragraphs)
+            if count % 500 == 0:
+                print(f"  {count} chapters", flush=True)
+        if volume is None:
+            print("No text found. A scanned PDF needs OCR first.")
+            return 1
+        volume.close()
+
+        folder = Path(args.output).resolve() if args.output else book.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        targets = [folder / f"{name}.epub" for _, name in made]
+        existing = [t.name for t in targets if t.exists()]
+        if existing and not args.force:
+            question = f"{len(existing)} file(s) such as {existing[0]} already exist. Overwrite?"
+            if not ask_yes_no(question, False, answer_mode(args)):
+                print("Stopped: nothing was replaced. Use --force to overwrite.", file=sys.stderr)
+                return 1
+        for (source, _), target in zip(made, targets):
+            shutil.move(str(source), str(target))
+            print(f"Saved: {target}")
+    print(f"Done: {count} chapters.")
+    if count < 3:
+        print("Few chapters found. If headings look different, use --chapter.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# pdf2epub (split a big PDF, convert each piece with Calibre, merge the pieces)
+# ---------------------------------------------------------------------------
+
+PDF2EPUB_HELP = """Turn a PDF into an EPUB with Calibre, in one go or a piece at a time.
+
+By default the whole PDF is converted at once. With --pages N it is split into pieces of N pages, Calibre
+converts each piece, and the pieces are merged into one EPUB with one list of chapters. Finished pieces are kept until the whole book is saved, so if it stops (Ctrl+C, a flat
+battery, one bad piece) run the same command again and it carries on where it was.
+
+Needs Calibre (its ebook-convert program); --pages also needs: pip install pypdf
+
+examples:
+  python booktools.py pdf2epub book.pdf
+  python booktools.py pdf2epub book.pdf --pages 500
+  python booktools.py pdf2epub book.pdf --pages 200 -o "My Book.epub" -a "Jane Doe"
+"""
+
+# A line that is a chapter heading. It goes into an XPath string, so it cannot contain a single quote.
+PDF2EPUB_CHAPTER = r"^\s*((chapter|ch\.)\s*\d+.{0,80}|prologue|epilogue)\s*$"
+
+
+def build_pdf2epub_parser():
+    parser = argparse.ArgumentParser(prog=f"{PROG} pdf2epub", description=PDF2EPUB_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("inputs", nargs="*", metavar="PDF", help="the PDF to convert")
+    parser.add_argument("-o", "--output", metavar="FILE", help="output file (default: the PDF's name with .epub)")
+    parser.add_argument("--pages", type=int, default=0, metavar="N",
+                        help="split into pieces of N pages (default: 0, no splitting)")
+    parser.add_argument("-t", "--title", help="title of the book (default: the PDF's file name)")
+    parser.add_argument("-a", "--author", help="author of the book")
+    parser.add_argument("--chapter", default=PDF2EPUB_CHAPTER, metavar="REGEX",
+                        help="what a chapter heading line looks like (no single quotes)")
+    parser.add_argument("--heuristics", action="store_true",
+                        help="Calibre's extra clean-up of the text (much slower)")
+    parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
+                        help="stop a piece after this long (default: no limit)")
+    parser.add_argument("--keep-pieces", action="store_true", help="do not delete the pieces afterwards")
+    parser.add_argument("--force", action="store_true", help="overwrite the output file without asking")
+    add_answer_options(parser)
+    add_config_options(parser)
+    return parser
+
+
+def pdf2epub_main(argv=None):
+    parser = build_pdf2epub_parser()
+    args = parse_with_settings(parser, "pdf2epub", argv)
+    if len(args.inputs) != 1:
+        parser.error("name one PDF to convert")
+    source = args.inputs[0]
+    if not os.path.isfile(source) or not source.lower().endswith(".pdf"):
+        parser.error(f"not a PDF file: {source}")
+    if args.pages < 0:
+        parser.error("--pages can't be negative")
+    if "'" in args.chapter:
+        parser.error("--chapter cannot contain a single quote")
+    try:
+        re.compile(args.chapter)
+    except re.error as exc:
+        parser.error(f"--chapter is not a valid pattern: {exc}")
+    output = args.output or os.path.splitext(source)[0] + ".epub"
+    if not output.lower().endswith(".epub"):
+        output += ".epub"
+    if os.path.exists(output) and not args.force:
+        overwrite = ask_yes_no(f"{output} already exists. Overwrite?", False, answer_mode(args))
+        if overwrite is None:
+            parser.error(f"{output} already exists - choose another name with -o or use --force")
+        if not overwrite:
+            print("Stopped: the existing file was left as it is.", file=sys.stderr)
+            return 1
+    calibre = find_ebook_convert()
+    if not calibre:
+        print("error: Calibre's ebook-convert was not found. Install Calibre first.", file=sys.stderr)
+        return 1
+    if args.pages:
+        require_pypdf()
+    try:
+        if not args.pages:
+            return pdf2epub_whole(args, source, output, calibre)
+        return pdf2epub_run(args, source, output, calibre)
+    except KeyboardInterrupt:
+        if args.pages:
+            print("\nRun the same command again to carry on with the pieces that are left.", file=sys.stderr)
+        raise
+    except OSError as exc:
+        print(f"error: {explain_os_error(exc)}", file=sys.stderr)
+    except (EpubError, *ZIP_READ_ERRORS) as exc:
+        print(f"error: the pieces could not be merged: {exc}", file=sys.stderr)
+    except Exception as exc:
+        if not (args.pages and isinstance(exc, PdfReadError)):
+            raise
+        print(f"error: cannot read {source}: {exc}", file=sys.stderr)
+    return 1
+
+
+def pdf2epub_command(args, calibre, source, target, title):
+    """The Calibre command for one PDF (the whole book, or one piece of it)."""
+    heading = ("//*[(name()='p' or name()='h1' or name()='h2') and "
+               f"re:test(., '{args.chapter}', 'i')]")
+    command = [calibre, source, target, "--title", title, "--chapter", heading, "--level1-toc", heading]
+    if args.heuristics:
+        command += ["--enable-heuristics", "--disable-dehyphenate"]
+    return command
+
+
+def pdf2epub_whole(args, source, output, calibre):
+    """No splitting: one PDF, one Calibre run."""
+    folder = os.path.dirname(os.path.abspath(output))
+    os.makedirs(folder, exist_ok=True)
+    print(f"Converting {os.path.basename(source)} ...", flush=True)
+    with tempfile.TemporaryDirectory(prefix=".pdf2epub-", dir=folder) as temp:
+        result, log_path = os.path.join(temp, "book.epub"), os.path.join(temp, "run.log")
+        title = args.title or os.path.splitext(os.path.basename(source))[0]
+        command = pdf2epub_command(args, calibre, os.path.abspath(source), result, title)
+        if args.author:
+            command += ["--authors", args.author]
+        reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
+        if reason or not zipfile.is_zipfile(result):
+            with open(log_path, encoding="utf-8", errors="replace") as log:
+                print(convert_shorten(log.read(), 20), file=sys.stderr)
+            print(f"error: {reason or 'the result is damaged'}. For a very big PDF, try --pages 500",
+                  file=sys.stderr)
+            return 1
+        os.replace(result, output)
+    print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
+    return 0
+
+
+def pdf2epub_run(args, source, output, calibre):
+    reader = PdfReader(source)
+    if reader.is_encrypted and not reader.decrypt(""):
+        print("error: this PDF needs a password. Make an unlocked copy with unlock-pdfs first.", file=sys.stderr)
+        return 1
+    total = len(reader.pages)
+    if not total:
+        print("error: this PDF has no pages", file=sys.stderr)
+        return 1
+
+    # A changed PDF or changed settings get a new folder, so old pieces are never mixed in.
+    info = os.stat(source)
+    stamp = f"{info.st_size}|{info.st_mtime_ns}|{args.pages}|{args.heuristics}|{args.chapter}"
+    work = os.path.splitext(output)[0] + ".pieces-" + sha1_for_labels(stamp.encode("utf-8")).hexdigest()[:8]
+    os.makedirs(work, exist_ok=True)
+    starts = range(0, total, args.pages)
+    print(f"{total} pages in {len(starts)} piece(s). Finished pieces are kept in {work}", flush=True)
+
+    pieces, made, spent = [], 0, 0.0
+    for number, start in enumerate(starts, 1):
+        end = min(start + args.pages, total)
+        name = f"pages {start + 1:07d}-{end:07d}"
+        piece = os.path.join(work, name + ".epub")
+        pieces.append(piece)
+        print(f"  [{number}/{len(starts)}] pages {start + 1}-{end}: ", end="", flush=True)
+        if zipfile.is_zipfile(piece):
+            print("already done", flush=True)
+            continue
+        began = time.monotonic()
+        pdf_part, epub_part = os.path.join(work, "piece.pdf"), os.path.join(work, "partial.epub")
+        log_path = os.path.join(work, name + ".log")
+        if os.path.exists(epub_part):
+            os.remove(epub_part)
+        writer = PdfWriter()
+        for index in range(start, end):
+            writer.add_page(reader.pages[index])
+        with open(pdf_part, "wb") as handle:
+            writer.write(handle)
+        command = pdf2epub_command(args, calibre, pdf_part, epub_part, name)
+        reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
+        if reason or not zipfile.is_zipfile(epub_part):
+            print(f"FAILED: {reason or 'the result is damaged'}", flush=True)
+            print(f"error: Calibre could not convert these pages; its messages are in {log_path}", file=sys.stderr)
+            return 1
+        os.replace(epub_part, piece)
+        os.remove(pdf_part)
+        os.remove(log_path)
+        made += 1
+        spent += time.monotonic() - began
+        left = spent / made * (len(starts) - number)
+        print(f"done (about {int(left // 60) + 1} min left)" if left else "done", flush=True)
+
+    print("Merging the pieces...", flush=True)
+    books, notes = [], io.StringIO()
+    partial = os.path.join(work, "merged.epub")
+    try:
+        for n, piece in enumerate(pieces, 1):
+            books.append(Book(piece, n))
+        # The merger reports on every book; for pieces of one book that is only noise.
+        with contextlib.redirect_stderr(notes):
+            merge_epubs(books, partial, args.title or os.path.splitext(os.path.basename(source))[0],
+                        args.author, 1, True, None, None, "no")
+    finally:
+        for book in books:
+            book.zf.close()
+    os.replace(partial, output)
+    print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
+    if not args.keep_pieces:
+        # Only the files this command made; anything else in the folder stays, and then so does the folder.
+        for leftover in pieces + [os.path.join(work, "piece.pdf"), os.path.join(work, "partial.epub")]:
+            with contextlib.suppress(OSError):
+                os.remove(leftover)
+        for leftover in glob.glob(os.path.join(glob.escape(work), "pages *.log")):
+            with contextlib.suppress(OSError):
+                os.remove(leftover)
+        with contextlib.suppress(OSError):
+            os.rmdir(work)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -6391,7 +7754,7 @@ def find_config_file():
 GENERAL_KEYS = ('auto_apply_custom_settings', 'answer')
 
 # Names accepted for a section (after lower-casing and '_' -> '-').
-SECTION_NAMES = ('general', 'merge', 'merge-epubs', 'merge-pdfs', 'unlock-pdfs', 'rename-epubs', 'compress',
+SECTION_NAMES = ('general', 'merge', 'merge-epubs', 'merge-pdfs', 'convert', 'pdf2epub', 'fast-epub', 'install', 'unlock-pdfs', 'rename-epubs', 'compress',
                  'check-links', 'validate', 'metadata', 'reorder', 'serve')
 SECTION_ALIASES = {'server': 'serve'}
 
@@ -6658,7 +8021,9 @@ def settings_parsers():
             'unlock-pdfs': unlock_build_parser(), 'rename-epubs': build_rename_epubs_parser(),
             'compress': build_compress_parser(), 'check-links': build_check_links_parser(),
             'validate': build_validate_parser(), 'metadata': build_metadata_parser(),
-            'reorder': build_reorder_parser()}
+            'reorder': build_reorder_parser(), 'pdf2epub': build_pdf2epub_parser(),
+            'convert': build_convert_parser(), 'fast-epub': build_fast_epub_parser(),
+            'install': build_install_parser()}
 
 
 def parse_with_settings(parser, command, argv):
@@ -11100,6 +12465,10 @@ COMMANDS = {
     "merge": (merge_main, "merge two or more EPUB files, or two or more PDF files, into one (the kind is detected)"),
     "merge-epubs": (merge_epubs_main, "merge EPUBs into one (older name: the same as merge, for EPUBs only)"),
     "merge-pdfs": (merge_pdfs_main, "merge PDFs into one (older name: the same as merge, for PDFs only)"),
+    "convert": (convert_main, "convert between PDF, EPUB, TXT, HTML, MOBI ... (Calibre), with repair and OCR"),
+    "fast-epub": (fast_epub_main, "huge PDF or TXT to EPUB in seconds, text only, no Calibre"),
+    "install": (install_main, "install or update Calibre and the repair and OCR tools"),
+    "pdf2epub": (pdf2epub_main, "PDF to EPUB with Calibre; --pages splits a big one and merges the pieces"),
     "unlock-pdfs": (unlock_pdfs_main, "make unlocked, restriction-free copies of PDFs"),
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
     "validate": (validate_main, "check EPUBs and PDFs for problems (EPUBCheck, qpdf, page by page)"),
