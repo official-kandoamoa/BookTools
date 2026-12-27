@@ -3,7 +3,7 @@ Standard library only, like the command itself.
 
 Run from the repository root:
 
-    python -m unittest discover -s tests -v
+    python -m unittest tests.test_serve -v
 """
 
 import atexit
@@ -30,7 +30,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent      # the main folder
 sys.path.insert(0, str(ROOT))
 
 import booktools as es  # noqa: E402

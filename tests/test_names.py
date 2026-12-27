@@ -15,7 +15,7 @@ try:
 except ImportError:                      # Pillow is missing
     fx = None
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # the main folder
 SCRIPT = os.path.join(HERE, "booktools.py")
 
 

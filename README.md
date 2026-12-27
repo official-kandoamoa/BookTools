@@ -7,7 +7,7 @@ Thirteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 | `merge` | Joins several EPUB books into one, or several PDFs into one. It sees which kind you gave it. An EPUB gets a table of contents with one entry per book (plus cover, description and details pages when the book has them); a PDF gets a bookmark per file, and you can take only some pages of a file. (`merge-epubs` and `merge-pdfs` still work as older names.) |
 | `convert` | Converts one file (many only with `--batch`) between PDF, EPUB, TXT, HTML, MOBI, AZW3, DOCX and FB2 with Calibre; can repair damaged PDFs and badly encoded text and OCR scanned pages; keeps a log. |
 | `fast-epub` | Makes a text-only EPUB from a huge PDF or TXT without Calibre. |
-| `install` | Installs or updates Calibre (package or newest from its website) and the repair/OCR tools. |
+| `install` | Installs or updates Calibre (package or newest from its website) and the repair/OCR tools. `install check` changes nothing and lists what is found, missing or broken. |
 | `pdf2epub` | Turns a PDF into an EPUB with Calibre. With `--pages N` it splits a big one, converts each piece and merges them; run it again after a stop and it carries on. |
 | `unlock-pdfs` | Makes unlocked copies of PDFs (removes printing/copying restrictions, or the open password if you give it). Your originals are never changed. |
 | `rename-epubs` | Renames EPUB files to their real title (and author). |
@@ -32,6 +32,7 @@ Python 3.8 or newer. Each command needs only what it uses:
 | `convert` | Calibre (`install`); `install fixers` for `--fix` / `--ocr` |
 | `fast-epub` | nothing for TXT; `pdftotext` (poppler) for PDF |
 | `pdf2epub` | Calibre; `pip install pypdf` only for `--pages` |
+| `install` | nothing |
 | `unlock-pdfs` | `pip install pikepdf` |
 
 (`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
@@ -43,9 +44,11 @@ Type these in a terminal, in the folder that holds `booktools.py`:
 ```
 python booktools.py merge "ebook 1.epub" "ebook 2.epub"
 python booktools.py merge "part 1.pdf" "part 2.pdf" -o book.pdf
+python booktools.py install check
 python booktools.py install
 python booktools.py convert book.pdf -t epub
 python booktools.py convert my_folder --batch -t epub
+python booktools.py convert book.pdf -t pdf --fix
 python booktools.py convert scan.pdf -t epub --ocr
 python booktools.py fast-epub "huge book.pdf" --volume 500
 python booktools.py pdf2epub "big book.pdf" --pages 500
@@ -89,11 +92,17 @@ If the folder holds both EPUBs and PDFs, `merge` stops and asks you to choose: a
 
 Every command explains itself, with all its options and examples: `python booktools.py help compress` (or `python booktools.py compress --help`). `python booktools.py help` alone lists the commands.
 
+### One file or many
+`convert`, `fast-epub` and `pdf2epub` work on one file and save the result next to it (`book.pdf` becomes `book.epub`; if that would be the original itself, `book.new.pdf`). Nothing is split or done in bulk unless you ask:
+- `convert --batch` takes several files or whole folders (`-r` for sub-folders) and puts the results in their own folder.
+- `pdf2epub --pages 500` splits the PDF into pieces, and can carry on after a stop.
+- `fast-epub --volume 500` writes several EPUB files of 500 chapters each.
+
 ## Good to know
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests: `python -m unittest test_booktools test_serve test_checklinks test_compress test_validate test_answers test_settings test_batch test_edit test_damaged test_merge test_help test_cover test_interrupt test_names` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests are in the `tests` folder. Run them all from the main folder with `python -m unittest` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
 
 ### How the cover of an EPUB is found
 Books describe their cover in several different ways, and some of them disagree with themselves. `merge`, `metadata` and `serve` all use the same rules, in this order, so they always agree about which picture is the cover:
@@ -118,7 +127,8 @@ A zip file will hold any name at all, so a book can contain names that are fine 
 - `serve` only ever reads names from inside the book, never from your disk, so no request can reach a file outside it.
 
 ### If a run is stopped, killed or fails
-- Every new file is first written under a temporary name (`something.epub.part`) and only moved to its real name when it is complete and checked. Your original is never touched until then, so a stop at any moment leaves either the old file or the finished new one.
+- For the commands other than `convert`, `fast-epub` and `pdf2epub`, every new file is first written under a temporary name (`something.epub.part`) and only moved to its real name when it is complete and checked. Your original is never touched until then, so a stop at any moment leaves either the old file or the finished new one.
+- `convert`, `fast-epub` and `pdf2epub` build their results in a temporary folder (names starting `.convert.`, `.fast.` or `.pdf2epub-`) and move them into place when complete. If one is killed outright that folder may stay behind; delete it once nothing is running. `pdf2epub --pages` also keeps its finished pieces (`name.pieces-...`) until the whole book is saved, so the same command carries on.
 - **Ctrl+C**, closing the terminal window and `kill` (not `kill -9`) all stop cleanly: the unfinished file is removed and a short "Stopped" message says so. Files a batch had already finished stay finished.
 - **Killed outright** (power cut, "End task", `kill -9`): nothing can clean up after that, so an unfinished `.epub.part` / `.pdf.part` (or `.unlock_*.tmp`) may be left. Your original is still safe. The next time a tool writes in that folder it lists such old leftovers with a `note:` (it never deletes them for you); they are incomplete and safe to delete.
 - A full disk, a missing permission or a file that vanished or was damaged while running gives one plain message ("the disk is full ... Nothing was changed") instead of a crash, and the other files of a batch carry on.
@@ -142,13 +152,13 @@ Every command accepts `-y` ("yes") and `-n` ("no"). They answer every yes/no que
 | Question | `-y` | `-n` |
 |---|---|---|
 | "Continue?" before a whole folder is merged | continues | stops, nothing is merged |
-| "Overwrite?" when the output file already exists | overwrites it | stops, the file is left alone |
+| "Overwrite?" when the output file already exists (`merge`, `convert`, `fast-epub`, `pdf2epub`) | overwrites it | stops, the file is left alone |
 | "Convert it to PNG?" for a WebP/AVIF cover | converts | leaves the cover as it is |
 | "Change ... in all N files?" (`metadata` on several files) | changes them | stops, nothing is changed |
 
 - Without `-y` or `-n`, and with no terminal to answer (a script, for example), nothing is asked: a folder is merged, an existing output file is an error (use `--force`), and covers are left alone. The exceptions: `metadata` on several files, and `-o` over a file that already exists, stop with a message asking you to use `-y`.
 - `unlock-pdfs` asks only for passwords, which `-y` cannot supply. `-n` there means "never ask for a password" (the same as `--no-prompt`).
-- `compress`, `rename-epubs`, `validate` and `check-links` ask no questions; they accept `-y` and `-n` anyway so your habits never cause an error.
+- `compress`, `rename-epubs`, `validate`, `check-links` and `install` ask no questions of their own (`sudo` may still ask for your password); they accept `-y` and `-n` anyway so your habits never cause an error.
 
 ### Settings file (`booktools.ini`)
 Almost every option of every command can be saved in one settings file (not file names given on the command line, passwords, or options that take a list such as `--author` or `--do`; `--ignore` can be a list), so you do not have to type it each time. It works the same way for all commands (it is the settings file `serve` always had, made universal).
@@ -170,6 +180,9 @@ python booktools.py compress --check-config       (says whether the file is vali
 | Command | `-o` is... |
 |---|---|
 | `merge` (also `merge-epubs`, `merge-pdfs`) | the **file name** of the merged book (default `merged.epub` / `merged.pdf`). With `--each-folder` it is the **folder** the results go to. |
+| `convert` | the output **file** (or a folder to put it in); with `--batch`, the output **folder**. |
+| `pdf2epub` | the output **file**. |
+| `fast-epub` | the **folder** for the result. |
 | `compress` | the **folder** for the small copies (default: next to each original as `name.small.ext`). With one input file, a file name ending in `.epub` / `.pdf` also works. |
 | `unlock-pdfs` | the **folder** for the unlocked copies (default `./unlocked_pdfs`). |
 | `rename-epubs` | the **folder** to save renamed copies in (default: rename in place). |

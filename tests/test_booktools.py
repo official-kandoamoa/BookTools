@@ -1,4 +1,4 @@
-"""Tests for booktools.py - run with:  python -m unittest test_booktools -v"""
+"""Tests for booktools.py - run with:  python -m unittest tests.test_booktools -v"""
 import base64
 import contextlib
 import io
