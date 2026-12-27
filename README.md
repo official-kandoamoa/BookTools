@@ -1,10 +1,14 @@
 # booktools
 
-Nine small tools for ebooks and PDFs, all in one file (`booktools.py`).
+Thirteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
 | `merge` | Joins several EPUB books into one, or several PDFs into one. It sees which kind you gave it. An EPUB gets a table of contents with one entry per book (plus cover, description and details pages when the book has them); a PDF gets a bookmark per file, and you can take only some pages of a file. (`merge-epubs` and `merge-pdfs` still work as older names.) |
+| `convert` | Converts one file (many only with `--batch`) between PDF, EPUB, TXT, HTML, MOBI, AZW3, DOCX and FB2 with Calibre; can repair damaged PDFs and badly encoded text and OCR scanned pages; keeps a log. |
+| `fast-epub` | Makes a text-only EPUB from a huge PDF or TXT without Calibre. |
+| `install` | Installs or updates Calibre (package or newest from its website) and the repair/OCR tools. |
+| `pdf2epub` | Turns a PDF into an EPUB with Calibre. With `--pages N` it splits a big one, converts each piece and merges them; run it again after a stop and it carries on. |
 | `unlock-pdfs` | Makes unlocked copies of PDFs (removes printing/copying restrictions, or the open password if you give it). Your originals are never changed. |
 | `rename-epubs` | Renames EPUB files to their real title (and author). |
 | `validate` | Checks EPUBs and PDFs for problems and says PASS, FAIL or UNCHECKED for each. EPUBs use the official EPUBCheck when available (otherwise a basic built-in check); PDFs get a strict structure check and a page-by-page read. Works on files, a folder, or a folder with sub-folders (`-r`); `--json` saves a full report. |
@@ -25,6 +29,9 @@ Python 3.8 or newer. Each command needs only what it uses:
 | `validate` | nothing for the basic EPUB check; `pip install epubcheck` (+ Java) for the full one; `pip install pikepdf pypdf` for PDFs |
 | `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
 | `merge` (PDFs) | `pip install pypdf` |
+| `convert` | Calibre (`install`); `install fixers` for `--fix` / `--ocr` |
+| `fast-epub` | nothing for TXT; `pdftotext` (poppler) for PDF |
+| `pdf2epub` | Calibre; `pip install pypdf` only for `--pages` |
 | `unlock-pdfs` | `pip install pikepdf` |
 
 (`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
@@ -36,6 +43,12 @@ Type these in a terminal, in the folder that holds `booktools.py`:
 ```
 python booktools.py merge "ebook 1.epub" "ebook 2.epub"
 python booktools.py merge "part 1.pdf" "part 2.pdf" -o book.pdf
+python booktools.py install
+python booktools.py convert book.pdf -t epub
+python booktools.py convert my_folder --batch -t epub
+python booktools.py convert scan.pdf -t epub --ocr
+python booktools.py fast-epub "huge book.pdf" --volume 500
+python booktools.py pdf2epub "big book.pdf" --pages 500
 python booktools.py unlock-pdfs "locked.pdf" -p yourpassword
 python booktools.py rename-epubs --author
 python booktools.py validate my_folder -r
