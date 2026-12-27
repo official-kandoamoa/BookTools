@@ -3724,7 +3724,8 @@ def build_convert_parser():
                         help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
                         help="stop an attempt after this long (default: no limit)")
-    parser.add_argument("--log", metavar="FILE", help="log file, ending in .log (default: in the output folder)")
+    parser.add_argument("--log", metavar="FILE", help="log file, ending in .log (with --batch the default is errors.log in the output folder; "
+                             "for one file no log is written without this)")
     parser.add_argument("--log-level", choices=("errors", "all", "off"), default="errors", help="what to record")
     parser.add_argument("--log-lines", type=int, default=20, metavar="N",
                         help="lines of program output kept per book (0 = all)")
