@@ -7907,7 +7907,8 @@ SECTION_ALIASES = {'server': 'serve'}
 # Options that are never read from the settings file: the file-related ones, the answers (use "answer"
 # instead) and passwords (a settings file is plain text; keep passwords out of it).
 CONFIG_SKIP_DESTS = frozenset({'help', 'config', 'no_config', 'init_config', 'check_config', 'yes', 'no',
-                               'password', 'version'})
+                               'password', 'version',
+                               'compress_all', 'overwrite_originals'})   # replacing originals is always typed
 
 _YES_NO = {'1': True, 'yes': True, 'true': True, 'on': True, '0': False, 'no': False, 'false': False, 'off': False}
 
@@ -9210,14 +9211,22 @@ def check_links_run(args, parser):
 # ---------------------------------------------------------------------------
 
 COMPRESS_HELP = r"""
-Make EPUB and PDF files smaller. Your originals are never changed: the small copy is
-saved next to each one as "name.small.epub" / "name.small.pdf" (or in the folder you give with -o).
-A copy is only kept when it really is smaller.
+Make EPUB and PDF files smaller. Your originals are not changed unless you ask with --overwrite or
+--all: the small copy is saved next to each one as "name.small.epub" / "name.small.pdf" (or in the
+folder you give with -o). A result is only kept when it really is smaller.
 
 What you can give it (several at once is fine; nothing = the current folder):
   book.epub  file.pdf   single files
-  a folder              every .epub and .pdf directly inside it (not its sub-folders)
+  a folder              every .epub and .pdf directly inside it (-r: in its sub-folders too)
   "part*.pdf"           a pattern
+
+Replacing the originals:
+  --overwrite   replace the files instead of making copies
+  --all         --recursive and --overwrite together: every EPUB and PDF under the folder
+It lists the files and asks once before touching anything; the answer is "no" unless you type y.
+No backup is kept, so try --dry-run first, or keep a copy of anything you cannot replace.
+A PDF with a digital signature is left alone. Existing "name.small" copies are skipped, and so are
+links (shortcuts) found inside a folder, which could lead to files somewhere else.
 
 How much to squeeze (--level):
   safe       nothing visible changes. EPUB: packed tighter, junk files (.DS_Store, Thumbs.db,
@@ -9246,6 +9255,10 @@ Examples:
   python booktools.py compress scan.pdf --quality 70 --max-side 1600
   python booktools.py compress locked.pdf -p secret
   python booktools.py compress my_folder --dry-run      (shows the savings, writes nothing)
+  python booktools.py compress my_folder -r             (sub-folders too; makes copies)
+  python booktools.py compress --all --dry-run          (what --all would save from here down)
+  python booktools.py compress --all                    (asks, then replaces the originals)
+  python booktools.py compress my_folder --all -y       (no question: be sure first)
 """
 
 COMPRESS_LEVELS = {            # level: (JPEG quality, longest side in pixels, make lossless photos JPEG)
@@ -9547,14 +9560,18 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
     return done
 
 
-def _compress_targets(arguments, ignore=None):
+# A small copy this script made: "name.small.epub", or "name.small (2).pdf" when two had the same name
+COMPRESS_COPY = re.compile(r"\.small( \(\d+\))?\.(epub|pdf)$", re.I)
+
+
+def _compress_targets(arguments, ignore=None, recursive=False, links=True):
     """[(path, kind)] for the files, folders and patterns typed; kind is 'epub' or 'pdf'."""
     found, seen = [], set()
 
     def add(path, root=None):
         kind = "epub" if path.lower().endswith(".epub") else "pdf" if path.lower().endswith(".pdf") else None
         base = os.path.basename(path)
-        if kind is None or base.startswith(".") or base.lower().endswith((".small.epub", ".small.pdf")):
+        if kind is None or base.startswith(".") or COMPRESS_COPY.search(base):
             return False
         if ignore and ignore.matches(path, root):
             return True                                 # found, but left out on purpose
@@ -9565,14 +9582,23 @@ def _compress_targets(arguments, ignore=None):
         return True
 
     for argument in arguments or ["."]:
-        if os.path.isdir(argument):
+        if os.path.isdir(argument) and recursive:
+            # hidden folders are left alone, and links to folders are not followed (no endless loops)
+            for folder, subfolders, names in os.walk(argument, onerror=lambda exc: warn(
+                    f"cannot look inside {exc.filename} ({exc.strerror})")):
+                subfolders[:] = sorted((d for d in subfolders if not d.startswith(".")), key=natural_key)
+                for name in sorted(names, key=natural_key):
+                    full = os.path.join(folder, name)
+                    if os.path.isfile(full) and (links or not os.path.islink(full)):
+                        add(full, argument)
+        elif os.path.isdir(argument):
             for name in sorted(os.listdir(argument), key=natural_key):
                 full = os.path.join(argument, name)
-                if os.path.isfile(full):
+                if os.path.isfile(full) and (links or not os.path.islink(full)):
                     add(full, argument)
         elif not os.path.exists(argument) and any(c in argument for c in "*?["):
             matches = sorted(glob.glob(argument), key=natural_key)
-            if not any(os.path.isfile(m) and add(m) for m in matches):
+            if not sum(bool(os.path.isfile(m) and add(m)) for m in matches):     # every match, not just the first
                 warn(f"no .epub or .pdf files match: {argument}")
         elif os.path.isfile(argument):
             if not add(argument):
@@ -9582,13 +9608,43 @@ def _compress_targets(arguments, ignore=None):
     return found
 
 
+def pdf_is_signed(path):
+    """Does the PDF carry a digital signature? Saving it again would break the signature."""
+    try:
+        with pikepdf.open(path) as pdf:
+            return bool(int(pdf.Root.AcroForm.SigFlags) & 1)
+    except Exception:           # no form at all, locked or unreadable: compress_pdf reports the last two itself
+        return False
+
+
+def confirm_overwrite(targets, mode):
+    """One question for the whole run, before any original is replaced. True to go ahead."""
+    total = sum(os.path.getsize(path) for path, _kind in targets)
+    count = f"{len(targets)} file{'s' if len(targets) != 1 else ''}"
+    print(f"About to REPLACE {count} ({human_size(total)}) with smaller versions:", file=sys.stderr)
+    for path, _kind in targets[:20]:
+        print(f"  {path}", file=sys.stderr)
+    if len(targets) > 20:
+        print(f"  ... and {len(targets) - 20} more (--dry-run shows them all)", file=sys.stderr)
+    print("No backup is kept. Unless the level is 'safe', pictures lose quality for good.", file=sys.stderr)
+    return ask_yes_no(f"Overwrite all {count}?", False, mode)
+
+
 def build_compress_parser():
     """The command line of compress (also used to build the settings file)."""
     parser = argparse.ArgumentParser(prog=f"{PROG} compress", description=COMPRESS_HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_answer_options(parser, asks=False)
+    add_answer_options(parser)
     parser.add_argument("paths", nargs="*", metavar="PATH",
                         help="EPUB or PDF files, or folders (default: the current folder)")
+    parser.add_argument("--all", action="store_true", dest="compress_all",
+                        help="every EPUB and PDF in the folder and all its sub-folders, replacing the originals "
+                             "after asking once (the same as --recursive --overwrite)")
+    parser.add_argument("-r", "--recursive", action="store_true",
+                        help="also look in sub-folders (hidden ones are skipped)")
+    parser.add_argument("--overwrite", action="store_true", dest="overwrite_originals",
+                        help="replace the originals instead of making copies; asks once first, keeps no backup "
+                             "(-y typed on the command line skips the question)")
     parser.add_argument("-o", "--output", metavar="FOLDER",
                         help='where to save the small copies (default: next to each original, as "name.small.ext"); '
                              "with a single file, a file name ending in .epub / .pdf also works")
@@ -9624,8 +9680,15 @@ def compress_main(argv=None):
             parser.error("--max-side must be at least 100")
         max_side = args.max_side
         quality = 80 if quality is None else quality     # asking for shrinking means pictures are processed
+    overwrite = args.overwrite_originals or args.compress_all
+    given = options_given(parser, sys.argv[1:] if argv is None else list(argv))
+    if overwrite and args.output:
+        if "output" in given:
+            parser.error("-o saves copies, so it cannot be used with --overwrite or --all")
+        args.output = None                              # it came from the settings file
     ignore = Ignorer.from_args(args)
-    targets = _compress_targets(args.paths, ignore)
+    # Replacing: a link found in a folder could lead anywhere, so only real files there (or a link typed by name)
+    targets = _compress_targets(args.paths, ignore, args.recursive or args.compress_all, links=not overwrite)
     ignore.report()
     if not targets:
         print("Nothing to compress: no .epub or .pdf files found.", file=sys.stderr)
@@ -9640,30 +9703,61 @@ def compress_main(argv=None):
         if not single_file.lower().endswith("." + targets[0][1]):
             parser.error(f"-o {args.output}: the name must end in .{targets[0][1]} like the input")
 
+    if any(kind == "pdf" for _path, kind in targets):
+        require_pikepdf()               # stop now, not halfway through with some files already replaced
+    if overwrite and not args.dry_run:
+        mode = answer_mode(args)
+        if mode == "yes" and "yes" not in given:        # "answer = yes" in a settings file is not enough here
+            mode = None
+        answer = confirm_overwrite(targets, mode)
+        if answer is None:
+            parser.error("replacing files asks first: run it in a terminal, or add -y to go ahead without asking")
+        if not answer:
+            print("Stopped: nothing was changed.", file=sys.stderr)
+            return 1
+
     total_before = total_after = made = failed = 0
     used = set()
     scratch = tempfile.mkdtemp(prefix="booktools-compress-") if args.dry_run else None
+    work = None                         # --overwrite: a hidden folder beside the file being done
     try:
         for path, kind in targets:
-            before = os.path.getsize(path)
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
+                work = None
+            try:
+                before = os.path.getsize(path)
+            except OSError as exc:          # deleted or unplugged since the list was made
+                print(f"{path}: {explain_os_error(exc)}")
+                failed += 1
+                continue
             stem, ext = os.path.splitext(os.path.basename(path))
-            if single_file:
+            if overwrite:
+                final = path
+            elif single_file:
                 final = single_file
             elif args.output:
                 final = os.path.join(args.output, f"{stem}.small{ext}")
             else:
                 final = os.path.join(os.path.dirname(path), f"{stem}.small{ext}")
             number = 2
-            while os.path.normcase(os.path.abspath(final)) in used:
+            while not overwrite and os.path.normcase(os.path.abspath(final)) in used:
                 final = os.path.join(os.path.dirname(final), f"{stem}.small ({number}){ext}")
                 number += 1
-            if same_file(final, path):
+            if not overwrite and same_file(final, path):
                 print(f"skipped {path}: the small copy would replace the original")
                 failed += 1
                 continue
             used.add(os.path.normcase(os.path.abspath(final)))
             target = os.path.join(scratch, os.path.basename(final)) if scratch else final
             try:
+                if overwrite and kind == "pdf" and pdf_is_signed(path):
+                    print(f"{path}: has a digital signature, which compressing would break. Left as it is")
+                    continue
+                if overwrite and not scratch:
+                    real = os.path.realpath(path)       # a link stays a link; the file it points to is replaced
+                    work = tempfile.mkdtemp(prefix=".compress-", dir=os.path.dirname(real))
+                    target = os.path.join(work, "small" + ext.lower())
                 if kind == "epub":
                     done = compress_epub(path, target, quality, max_side)
                 else:
@@ -9676,13 +9770,28 @@ def compress_main(argv=None):
                 print(f"{path}: {explain_os_error(exc)}. The original was not changed")
                 failed += 1
                 continue
+            except Exception as exc:        # one strange file must not end a run over hundreds
+                print(f"{path}: could not be compressed ({type(exc).__name__}: {exc}). The original was not changed")
+                failed += 1
+                continue
             after = os.path.getsize(target)
             total_before += before
             if after >= before:
                 os.remove(target)
                 total_after += before
-                print(f"{path}: already as small as it gets ({human_size(before)}), no new file")
+                left = "left as it is" if overwrite else "no new file"
+                print(f"{path}: already as small as it gets ({human_size(before)}), {left}")
                 continue
+            if overwrite and not scratch:
+                try:
+                    with contextlib.suppress(OSError):          # some phone storage has no permissions to copy
+                        shutil.copymode(real, target)
+                    os.replace(target, real)
+                except OSError as exc:
+                    print(f"{path}: {explain_os_error(exc)}. The original was not changed")
+                    total_after += before
+                    failed += 1
+                    continue
             total_after += after
             made += 1
             extra = f", {done['pictures']} picture{'s' if done['pictures'] != 1 else ''} lightened" if done["pictures"] else ""
@@ -9691,13 +9800,17 @@ def compress_main(argv=None):
             extra += (f", {done['unsafe']} entr{'y' if done['unsafe'] == 1 else 'ies'} with a path that climbs out of "
                       f"the book left out" if done.get("unsafe") else "")
             percent = round(100 * (before - after) / before)
-            where = "would be saved as" if args.dry_run else "->"
-            print(f"{path}: {human_size(before)} -> {human_size(after)} (-{percent}%){extra}\n    {where} {final}")
+            if overwrite:
+                where = "would replace the original" if args.dry_run else "replaced the original"
+            else:
+                where = f"{'would be saved as' if args.dry_run else '->'} {final}"
+            print(f"{path}: {human_size(before)} -> {human_size(after)} (-{percent}%){extra}\n    {where}")
             if scratch:
                 os.remove(target)
     finally:
-        if scratch:
-            shutil.rmtree(scratch, ignore_errors=True)
+        for folder in (scratch, work):
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
     if total_before:
         saved = total_before - total_after
         print(f"\n{len(targets)} file{'s' if len(targets) != 1 else ''}: {made} made smaller"
