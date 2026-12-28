@@ -4,7 +4,10 @@
 """
 import contextlib
 import io
+import os
+import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 import booktools
@@ -12,6 +15,99 @@ import booktools
 
 class DependencyError(Exception):
     """Stands in for pypdf's own error of the same name."""
+
+
+@contextlib.contextmanager
+def _nothing():
+    yield
+
+
+class CompressAll(unittest.TestCase):
+    """compress --all: every sub-folder, originals replaced only after a yes."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        self.books = [self.book("a.epub"), self.book("x", "y", "b.epub")]
+        self.hidden = self.book(".trash", "c.epub")
+        self.copy = self.book("x", "old.small (2).epub")
+        self.sizes = {path: os.path.getsize(path) for path in self.books + [self.hidden, self.copy]}
+
+    def book(self, *parts):
+        path = os.path.join(self.root, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with zipfile.ZipFile(path, "w") as out:             # stored, so there is something to squeeze
+            out.writestr("mimetype", "application/epub+zip")
+            out.writestr("text.txt", "word " * 5000)
+        return path
+
+    def run_compress(self, *argv, answer=None):
+        out = io.StringIO()
+        typed = mock.patch("builtins.input", return_value=answer)
+        keyboard = mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)) if answer is not None else _nothing()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), typed, keyboard:
+            try:
+                code = booktools.main(["compress", self.root, *argv])
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue()
+
+    def changed(self):
+        return [path for path, size in self.sizes.items() if os.path.getsize(path) != size]
+
+    def leftovers(self):
+        return [name for _folder, folders, files in os.walk(self.root)
+                for name in folders + files if name.startswith(".compress") or name.endswith(".part")]
+
+    def test_yes_replaces_every_book_and_nothing_else(self):
+        code, text = self.run_compress("--all", "--no-config", answer="y")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(sorted(self.changed()), sorted(self.books), text)
+        for path in self.books:
+            with zipfile.ZipFile(path) as book:
+                self.assertIsNone(book.testzip())
+        self.assertEqual(self.leftovers(), [])
+
+    @unittest.skipIf(os.name == "nt", "links need extra rights on Windows")
+    def test_links_to_files_elsewhere_are_not_replaced(self):
+        with tempfile.TemporaryDirectory() as elsewhere:
+            target = os.path.join(elsewhere, "far.epub")
+            os.replace(self.book("far.epub"), target)
+            os.symlink(target, os.path.join(self.root, "link.epub"))
+            size = os.path.getsize(target)
+            self.run_compress("--all", "-y", "--no-config")
+            self.assertEqual(os.path.getsize(target), size)
+
+    def test_no_enter_and_dry_run_change_nothing(self):
+        for argv, answer in ((["--all"], "n"), (["--all"], ""), (["--all", "-n"], None),
+                             (["--all", "--dry-run"], None)):
+            self.run_compress(*argv, "--no-config", answer=answer)
+            self.assertEqual(self.changed(), [], argv)
+
+    def test_without_a_terminal_it_refuses(self):
+        with mock.patch("sys.stdin", io.StringIO()):
+            code, text = self.run_compress("--all", "--no-config")
+        self.assertEqual(code, 2, text)
+        self.assertEqual(self.changed(), [])
+
+    def test_settings_file_cannot_approve_it(self):
+        ini = os.path.join(self.root, "s.ini")
+        with open(ini, "w") as handle:
+            handle.write("[general]\nanswer = yes\n")
+        self.run_compress("--all", "--config", ini, answer="n")
+        self.assertEqual(self.changed(), [])
+
+    def test_output_folder_is_refused(self):
+        code, _text = self.run_compress("--all", "-y", "-o", "elsewhere", "--no-config")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.changed(), [])
+
+    def test_recursive_alone_keeps_originals(self):
+        code, text = self.run_compress("-r", "--no-config")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.changed(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "x", "y", "b.small.epub")))
 
 
 class CryptographyMissing(unittest.TestCase):

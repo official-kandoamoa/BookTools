@@ -295,7 +295,7 @@ python booktools.py check-links my_site --no-subfolders -v -o report.txt
 It reports missing files, wrong capital letters, missing `#places`, backslashes and links leaving the book. Website links are counted but not opened.
 
 ### `compress`: options
-Needs `pillow` for pictures and `pikepdf` for PDFs. See the levels above. A folder means the files directly inside it, not its sub-folders.
+Needs `pillow` for pictures and `pikepdf` for PDFs. See the levels above. A folder means the files directly inside it; add `-r` for its sub-folders too.
 
 ```
 python booktools.py compress my_folder --dry-run              # show the savings only
@@ -303,11 +303,24 @@ python booktools.py compress scan.pdf --quality 70 --max-side 1600
 python booktools.py compress locked.pdf -p "my password" -o small
 ```
 
+**Compress everything and replace the originals**
+
+```
+python booktools.py compress my_folder --all --dry-run        # first see what would happen
+python booktools.py compress my_folder --all                  # lists the files, asks once, then replaces
+```
+
+`--all` covers the folder (default: the current one) and all its sub-folders. Answer `y` to go ahead; Enter or `n` changes nothing. There is **no backup**, and above level `safe` pictures lose quality for good. A file is replaced only when the new one is smaller and passes the checks. Signed and locked PDFs, hidden folders, links (shortcuts) inside folders and `name.small` copies are left alone.
+
 | Option | What it does |
 |---|---|
 | `--level safe\|balanced\|strong` | How much to squeeze (default `balanced`). |
 | `--quality 1-95` / `--max-side PIXELS` | Your own picture quality and size. |
-| `-o`, `--output FOLDER` | Where the small copies go. |
+| `--all` | Same as `-r --overwrite`. |
+| `-r`, `--recursive` | Include sub-folders. |
+| `--overwrite` | Replace the originals, after asking once. |
+| `-y`, `-n` | Answer that question in advance. `answer = yes` in the settings file is not enough to replace files. |
+| `-o`, `--output FOLDER` | Where the small copies go (not with `--overwrite` or `--all`). |
 | `-p`, `--password` | Password of a locked PDF. |
 | `--dry-run`, `--ignore PATTERN` | Preview, and names to leave out. |
 
