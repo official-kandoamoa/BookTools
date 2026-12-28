@@ -110,6 +110,63 @@ class CompressAll(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.root, "x", "y", "b.small.epub")))
 
 
+class RestrictedPdf(unittest.TestCase):
+    """Opens without a password, but copying and editing are forbidden."""
+
+    def test_compress_keeps_the_restrictions(self):
+        try:
+            import pikepdf
+        except ImportError:
+            self.skipTest("needs pikepdf")
+        for revision in (3, 6):
+            with tempfile.TemporaryDirectory() as temp:
+                source, small = os.path.join(temp, "a.pdf"), os.path.join(temp, "b.pdf")
+                with pikepdf.new() as pdf:
+                    pdf.add_blank_page()
+                    pdf.pages[0].Contents = pdf.make_stream(b"0 0 m 10 10 l S\n" * 4000)
+                    pdf.save(source, compress_streams=False, encryption=pikepdf.Encryption(
+                        owner="owner", user="", R=revision, aes=revision >= 4, metadata=revision >= 4,
+                        allow=pikepdf.Permissions(extract=False, modify_other=False)))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = booktools.main(["compress", source, "-o", small, "--no-config"])
+                self.assertEqual(code, 0, out.getvalue())
+                with pikepdf.open(small) as result:
+                    self.assertTrue(result.is_encrypted)
+                    self.assertFalse(result.allow.extract)
+                    self.assertFalse(result.allow.modify_other)
+
+
+class UnusualMetadata(unittest.TestCase):
+    """A details block that pikepdf cannot read must be carried over untouched, not emptied."""
+
+    def test_compress_and_unlock_keep_it(self):
+        try:
+            import pikepdf
+        except ImportError:
+            self.skipTest("needs pikepdf")
+        block = b'<?xml version="1.0"?><custom>KEEP ME</custom>'
+        with tempfile.TemporaryDirectory() as temp:
+            source, locked = os.path.join(temp, "a.pdf"), os.path.join(temp, "r.pdf")
+            small, unlocked = os.path.join(temp, "b.pdf"), os.path.join(temp, "out")
+            with pikepdf.new() as pdf:
+                pdf.add_blank_page()
+                pdf.pages[0].Contents = pdf.make_stream(b"0 0 m 10 10 l S\n" * 4000)
+                pdf.Root.Metadata = pdf.make_stream(block)
+                pdf.save(source, compress_streams=False, fix_metadata_version=False)
+                pdf.save(locked, fix_metadata_version=False,
+                         encryption=pikepdf.Encryption(owner="owner", user=""))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                self.assertEqual(booktools.main(["compress", source, "-o", small, "--no-config"]), 0)
+                self.assertEqual(booktools.main(["unlock-pdfs", locked, "-o", unlocked, "--no-config", "-y"]), 0)
+            results = [small] + [os.path.join(unlocked, name) for name in os.listdir(unlocked)]
+            self.assertEqual(len(results), 2, out.getvalue())
+            for path in results:
+                with pikepdf.open(path) as pdf:
+                    self.assertEqual(pdf.Root.Metadata.read_bytes(), block, path)
+
+
 class CryptographyMissing(unittest.TestCase):
     def run_main(self, error):
         def command(_argv):
