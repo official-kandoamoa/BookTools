@@ -20,7 +20,7 @@ Thirteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 ## What you need
 
-Python 3.8 or newer. Each command needs only what it uses:
+Python 3.8 or newer. Each command needs only what it uses. (With [uv](https://docs.astral.sh/uv/), the Python packages are handled for you: see below.)
 
 | Command | Install first |
 |---|---|
@@ -36,6 +36,14 @@ Python 3.8 or newer. Each command needs only what it uses:
 | `unlock-pdfs` | `pip install pikepdf` |
 
 (`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
+
+### Using uv
+
+`uv run booktools.py COMMAND ...` reads the package list at the top of the script and installs `pypdf`, `cryptography`, `pikepdf` and `pillow` into an environment of its own. The first run needs the internet. If a package will not install on your system, `uv run --no-project python booktools.py ...` skips that list.
+
+uv does not install Calibre, Ghostscript, qpdf, OCRmyPDF, Tesseract or pdftotext, and `epubcheck` is not on the list: add it with `uv run --with epubcheck booktools.py validate book.epub`.
+
+PDFs protected with AES encryption need `cryptography`, whichever way you run the script.
 
 ## How to use it
 
@@ -192,6 +200,14 @@ python booktools.py fast-epub notes.txt --chapter "^\d+\.\s.{1,80}$"
 | `python booktools.py install latest` | Downloads the newest Calibre from calibre-ebook.com and runs its installer (64-bit Linux; on Windows and Mac it shows the download link). |
 | `python booktools.py install fixers` | Ghostscript, qpdf, OCRmyPDF, Tesseract and pdftotext (Debian, Ubuntu). |
 
+If `pip` refuses to install a package ("externally managed environment", common on Debian and with Homebrew), make a virtual environment and use its Python:
+
+```
+python -m venv ~/booktools-env
+~/booktools-env/bin/python -m pip install pypdf cryptography pikepdf pillow
+~/booktools-env/bin/python booktools.py install check
+```
+
 `sudo` is used only if you are not root and it exists; otherwise the commands to run are shown. `latest` runs a script from that website, so you are trusting it. Plain Termux has no Calibre: use Debian through `proot-distro`. More OCR languages are separate packages, such as `tesseract-ocr-hin`.
 
 ### `unlock-pdfs`: unlocked copies of PDFs
@@ -320,7 +336,7 @@ python booktools.py serve book.epub --port 9000 --no-browser
 
 - Your original files are only changed by the commands made for it: `rename-epubs` (file names), `metadata` and `reorder` (the book itself). Those two first make a safety copy next to the file (`name.epub.bak` / `name.pdf.bak`), unless you use `-o` (save a copy elsewhere) or `--no-backup`. Every other command only reads them.
 - `unlock-pdfs` only uses passwords that you give it. It never guesses passwords. Use it on PDFs you own or are allowed to unlock.
-- Tests are in the `tests` folder. Run them all from the main folder with `python -m unittest` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1).
+- Tests are in the `tests` folder. Run them all from the main folder with `python -m unittest` (needs `pypdf`, `pikepdf`, `pillow` and `cryptography`; one test is skipped on machines that cannot use the IPv6 address ::1). `uvx ruff check` looks for coding mistakes, with the rules in `ruff.toml`.
 
 ### How the cover of an EPUB is found
 Books describe their cover in several different ways, and some of them disagree with themselves. `merge`, `metadata` and `serve` all use the same rules, in this order, so they always agree about which picture is the cover:
