@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.8"
+# dependencies = ["pypdf", "cryptography", "pikepdf", "pillow"]
+# ///
 """
 booktools.py - thirteen small tools for ebooks and PDFs in one file.
 
@@ -95,6 +99,7 @@ import fnmatch
 import socket
 import stat
 import subprocess
+import sysconfig
 import tempfile
 import threading
 import time
@@ -121,6 +126,22 @@ PdfReader = PdfWriter = PdfReadError = None
 pikepdf = None
 
 
+def pip_command(*packages):
+    """The command that installs these packages into the Python that is running this script."""
+    names = " ".join(packages)
+    if importlib.util.find_spec("pip") is None and shutil.which("uv"):   # uv environments have no pip
+        return f'uv pip install --python "{sys.executable}" {names}'
+    managed = os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")
+    if sys.prefix == sys.base_prefix and os.path.exists(managed):        # pip refuses here (Debian, Homebrew)
+        return f"pip install {names}  (if pip refuses, use a virtual environment: see 'install' in the README)"
+    return f"pip install {names}"
+
+
+def needs_cryptography(exc):
+    """Is this pypdf saying that an AES-protected PDF needs the 'cryptography' package?"""
+    return type(exc).__name__ == "DependencyError" and "cryptography" in str(exc)
+
+
 def require_pypdf():
     global PdfReader, PdfWriter, PdfReadError
     if PdfReader is None:
@@ -128,7 +149,7 @@ def require_pypdf():
             from pypdf import PdfReader as _reader, PdfWriter as _writer
             from pypdf.errors import PdfReadError as _error
         except ImportError:
-            sys.exit("error: this command needs pypdf. Install it with:  pip install pypdf")
+            sys.exit(f"error: this command needs pypdf. Install it with:  {pip_command('pypdf')}")
         PdfReader, PdfWriter, PdfReadError = _reader, _writer, _error
 
 
@@ -138,7 +159,7 @@ def require_pikepdf():
         try:
             import pikepdf as _pikepdf
         except ImportError:
-            sys.exit("Missing dependency. Install it with:  pip install pikepdf")
+            sys.exit(f"Missing dependency. Install it with:  {pip_command('pikepdf')}")
         pikepdf = _pikepdf
 
 
@@ -1756,7 +1777,7 @@ class Merger:
                     if not pillow_missing:
                         pillow_missing = True
                         print(f"warning: the cover of book {b.index} is {kind.upper()} data, which some readers "
-                              f"(e.g. MuPDF) show as '[image]'. Install Pillow (pip install pillow; on Termux: "
+                              f"(e.g. MuPDF) show as '[image]'. Install Pillow ({pip_command('pillow')}; on Termux: "
                               f"pkg install python-pillow) and run again to convert it to {target.upper()} "
                               f"automatically.", file=sys.stderr)
                     continue
@@ -2872,6 +2893,20 @@ def ocr_problems(languages):
     return problems
 
 
+def package_state(module, package):
+    """'ok', or what is wrong: really imports it, so a damaged install is not reported as fine."""
+    try:
+        importlib.import_module(module)
+        return "ok"
+    except ModuleNotFoundError as exc:
+        if exc.name == module.split(".")[0]:
+            return f"missing - run: {pip_command(package)}"
+        reason = str(exc)
+    except Exception as exc:        # a broken compiled part can raise almost anything
+        reason = str(exc) or type(exc).__name__
+    return f"broken ({reason.splitlines()[0]}) - reinstall it: {pip_command(package)}"
+
+
 def check_tools():
     """'install check': what is here and what is missing."""
     rows, missing = [], 0
@@ -2889,12 +2924,13 @@ def check_tools():
         missing += not found
     if shutil.which("tesseract"):
         rows.append(("OCR languages", ", ".join(sorted(ocr_languages() or [])) or "could not list", "convert --ocr"))
-    for module, used in (("pypdf", "merge, metadata, pdf2epub --pages"), ("pikepdf", "unlock-pdfs, compress"),
-                         ("PIL", "pictures: merge, compress")):
-        package = "Pillow" if module == "PIL" else module
-        found = importlib.util.find_spec(module) is not None
-        rows.append((package, "ok" if found else f"missing - run: pip install {package}", used))
-        missing += not found
+    for module, package, used in (("pypdf", "pypdf", "merge, metadata, pdf2epub --pages"),
+                                  ("cryptography", "cryptography", "pypdf, for AES-protected PDFs"),
+                                  ("pikepdf", "pikepdf", "unlock-pdfs, compress"),
+                                  ("PIL.Image", "Pillow", "pictures: merge, compress")):
+        state = package_state(module, package)
+        rows.append((package, state, used))
+        missing += state != "ok"
     for label, state, used in rows:
         print(f"{label:<14} {state}\n{'':<14} used by: {used}")
     print(f"\n{missing} missing or broken." if missing else "\nEverything is there.")
@@ -3246,6 +3282,18 @@ def convert_shorten(text, limit):
     return "\n".join(lines[-limit:] if limit else lines)
 
 
+def convert_reason(reason, details):
+    """Put what is wrong with the book, in plain words, beside a tool's own long error."""
+    for signs, meaning in (
+            (("Incorrect password",), "the PDF needs a password; make an unlocked copy with unlock-pdfs first"),
+            (("DRMError",), "the book is DRM protected, so it cannot be converted"),
+            (("is not a valid EPUB", "Not a ZIP file", "BadZipFile"), "this is not a working EPUB file (damaged?)"),
+            (("Couldn't read xref table", "May not be a PDF file"), "the PDF looks damaged; try again with --fix")):
+        if any(sign in details for sign in signs):
+            return f"{meaning} ({reason})"
+    return reason
+
+
 class ConvertLog:
     """Adds to a log file. Earlier entries are never erased."""
 
@@ -3595,6 +3643,7 @@ def convert_single(args, parser):
         problem = convert_book(tool, book, target, args, Path(temp), timeout)
     if problem:
         reason, details = problem
+        reason = convert_reason(reason, details)
         print(f"error: {reason}", file=sys.stderr)
         if details:
             print(convert_shorten(details, args.log_lines), file=sys.stderr)
@@ -3688,6 +3737,7 @@ def convert_run(args):
 
             if problem:
                 reason, details = problem
+                reason = convert_reason(reason, details)
                 print(f"  FAILED: {reason}")
                 failed += 1
                 log.write(f"FAILED {book}: {reason}\n"
@@ -9581,7 +9631,7 @@ def compress_main(argv=None):
         print("Nothing to compress: no .epub or .pdf files found.", file=sys.stderr)
         return 2
     if quality is not None and _pillow()[0] is None:
-        warn("Pillow is not installed, so pictures are left as they are (pip install pillow). "
+        warn(f"Pillow is not installed, so pictures are left as they are ({pip_command('pillow')}). "
              "Only the lossless part is done.")
         quality = None
     single_file = None
@@ -9813,7 +9863,7 @@ def validate_run_epubcheck(path: Path, rep: ValidateReport, ctx: Dict[str, Any])
         return False
     if not jar:
         rep.notes.append(
-            "EPUBCheck was not found: run 'pip install epubcheck' (or pass --epubcheck-jar)."
+            f"EPUBCheck was not found: run '{pip_command('epubcheck')}' (or pass --epubcheck-jar)."
         )
         return False
 
@@ -9842,9 +9892,9 @@ def validate_run_epubcheck(path: Path, rep: ValidateReport, ctx: Dict[str, Any])
 
     out = proc.stdout.decode("utf-8", "replace")
     err_lines = [
-        l
-        for l in proc.stderr.decode("utf-8", "replace").splitlines()
-        if l.strip() and not l.startswith("Picked up")
+        line
+        for line in proc.stderr.decode("utf-8", "replace").splitlines()
+        if line.strip() and not line.startswith("Picked up")
     ]
     start = out.find("{")
     data: Optional[Dict[str, Any]] = None
@@ -9872,10 +9922,10 @@ def validate_run_epubcheck(path: Path, rep: ValidateReport, ctx: Dict[str, Any])
         key = (sev, m.get("ID") or "", m.get("message") or "")
         g = groups.setdefault(key, {"count": 0, "locs": []})
         g["count"] += 1
-        g["locs"].extend(_validate_location_text(l) for l in (m.get("locations") or []))
+        g["locs"].extend(_validate_location_text(line) for line in (m.get("locations") or []))
 
     for (sev, mid, text), g in groups.items():
-        locs = [l for l in dict.fromkeys(g["locs"]) if l]
+        locs = [line for line in dict.fromkeys(g["locs"]) if line]
         shown = "; ".join(locs[:VALIDATE_MAX_LOCATIONS])
         if len(locs) > VALIDATE_MAX_LOCATIONS:
             shown += f"; +{len(locs) - VALIDATE_MAX_LOCATIONS} more"
@@ -10122,7 +10172,7 @@ def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
 
     if not pikepdf and not pypdf:
         rep.unchecked = (
-            "Neither pikepdf nor pypdf is installed ('pip install pikepdf pypdf')."
+            f"Neither pikepdf nor pypdf is installed ('{pip_command('pikepdf', 'pypdf')}')."
         )
         return rep
     if not pikepdf:
@@ -10274,7 +10324,7 @@ def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
             if name == "DependencyError":
                 rep.notes.append(
                     "pypdf needs the 'cryptography' package for this encryption "
-                    "('pip install cryptography')."
+                    f"('{pip_command('cryptography')}')."
                 )
             elif not rep.errors:
                 rep.errors.append(f"[pypdf] Cannot read PDF: {validate_short(exc, 200)}")
@@ -10284,10 +10334,10 @@ def validate_pdf_file(path: Path, ctx: Dict[str, Any]) -> ValidateReport:
             plog.removeHandler(handler)
             plog.propagate = old_propagate
         lines = list(
-            dict.fromkeys(l.strip() for l in log_stream.getvalue().splitlines() if l.strip())
+            dict.fromkeys(line.strip() for line in log_stream.getvalue().splitlines() if line.strip())
         )
-        for l in lines[:10]:
-            rep.warnings.append(f"[pypdf] {validate_short(l, 250)}")
+        for line in lines[:10]:
+            rep.warnings.append(f"[pypdf] {validate_short(line, 250)}")
         if len(lines) > 10:
             rep.warnings.append(f"[pypdf] … and {len(lines) - 10} more warnings")
 
@@ -10363,7 +10413,8 @@ def validate_print_version() -> None:
     java = validate_find_java()
     jar = validate_find_epubcheck_jar()
     print(f"  Java:       {java or 'not found'}")
-    print(f"  EPUBCheck:  {jar or 'not found (pip install epubcheck)'}")
+    missing = f"not found ({pip_command('epubcheck')})"
+    print(f"  EPUBCheck:  {jar or missing}")
     try:
         import pikepdf
         print(f"  pikepdf:    {getattr(pikepdf, '__version__', 'installed')}")
@@ -10977,7 +11028,7 @@ def _image_for(old_media, data, mode):
         new, media = convert_image(data, kind, target)
     except Exception as exc:
         raise EditError(f"the cover must be converted to {target.upper()} but that failed ({exc}); "
-                        f"Pillow (pip install pillow) is needed for that")
+                        f"Pillow ({pip_command('pillow')}) is needed for that")
     return new, "jpeg" if media == "image/jpeg" else "png"
 
 
@@ -11375,6 +11426,12 @@ def metadata_main(argv=None):
             changed += 1 if metadata_one(path, kind, changes, args, mode, len(targets)) else 0
         except EditError as exc:
             print(f"{path}: {exc}", file=sys.stderr)
+            failed += 1
+        except Exception as exc:
+            if not needs_cryptography(exc):
+                raise
+            print(f"{path}: protected with AES encryption; install 'cryptography' with:  "
+                  f"{pip_command('cryptography')}", file=sys.stderr)
             failed += 1
         except KeyboardInterrupt:
             print("\nStopped.", file=sys.stderr)
@@ -12602,7 +12659,15 @@ def main(argv=None):
         hint = f" Did you mean '{close[0]}'?" if close else ""
         print(f"error: unknown command '{name}'.{hint}\n\n{usage()}", file=sys.stderr)
         return 2
-    return COMMANDS[name][0](rest)
+    try:
+        return COMMANDS[name][0](rest)
+    except Exception as exc:
+        # pypdf raises this from deep inside, only when it meets an AES-protected PDF
+        if not needs_cryptography(exc):
+            raise
+        print("error: a PDF here is protected with AES encryption, which needs the 'cryptography' package. "
+              f"Install it with:  {pip_command('cryptography')}", file=sys.stderr)
+        return 1
 
 
 def _stop_like_ctrl_c(_signum, _frame):

@@ -1,0 +1,6 @@
+# Only real mistakes (not style opinions): run with  uvx ruff check
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E401", "E701", "E702", "E741", "F541"]
