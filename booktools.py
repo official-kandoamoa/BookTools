@@ -128,8 +128,30 @@ PdfReader = PdfWriter = PdfReadError = None
 pikepdf = None
 
 
+def in_termux():
+    """Plain Termux on Android (not a Linux inside proot-distro, which does not set this)."""
+    return "com.termux" in os.environ.get("PREFIX", "")
+
+
+# In Termux pip cannot build these from source; Termux has its own packages or needs build tools first
+TERMUX_PACKAGES = {"cryptography": "python-cryptography", "pillow": "python-pillow"}
+TERMUX_PIKEPDF_NEEDS = "python-cryptography python-pillow python-lxml qpdf clang cmake ninja"
+
+
+def termux_install_command(packages):
+    ready = [TERMUX_PACKAGES[n.lower()] for n in packages if n.lower() in TERMUX_PACKAGES]
+    by_pip = [n for n in packages if n.lower() not in TERMUX_PACKAGES]
+    if "pikepdf" in by_pip:
+        ready = TERMUX_PIKEPDF_NEEDS.split()
+    steps = [f"pkg install {' '.join(ready)}"] if ready else []
+    steps += [f"python -m pip install {name}" for name in by_pip]
+    return " && ".join(steps)
+
+
 def pip_command(*packages):
     """The command that installs these packages into the Python that is running this script."""
+    if in_termux():
+        return termux_install_command(packages)
     names = " ".join(packages)
     if importlib.util.find_spec("pip") is None and shutil.which("uv"):   # uv environments have no pip
         return f'uv pip install --python "{sys.executable}" {names}'
@@ -1779,8 +1801,8 @@ class Merger:
                     if not pillow_missing:
                         pillow_missing = True
                         print(f"warning: the cover of book {b.index} is {kind.upper()} data, which some readers "
-                              f"(e.g. MuPDF) show as '[image]'. Install Pillow ({pip_command('pillow')}; on Termux: "
-                              f"pkg install python-pillow) and run again to convert it to {target.upper()} "
+                              f"(e.g. MuPDF) show as '[image]'. Install Pillow ({pip_command('pillow')}) "
+                              f"and run again to convert it to {target.upper()} "
                               f"automatically.", file=sys.stderr)
                     continue
                 except Exception as exc:        # unreadable image, or Pillow built without that codec
@@ -2840,8 +2862,11 @@ def install_hint(tool):
         if termux:
             return "Calibre does not run in plain Termux; use Debian (pkg install proot-distro)"
         return "run: python booktools.py install"
-    if tool == "pdftotext" and termux:
-        return "run: pkg install poppler"
+    if termux:
+        package = {"pdftotext": "poppler", "gs": "ghostscript", "qpdf": "qpdf", "ffmpeg": "ffmpeg",
+                   "tesseract": "tesseract"}.get(tool)
+        if package:
+            return f"run: pkg install {package}"
     if shutil.which("apt-get") and not termux:
         return "run: python booktools.py install fixers"
     return f"install {tool} with your system's package manager"
@@ -3502,7 +3527,11 @@ def install_fixers():
     packages = ["ghostscript", "qpdf", "ocrmypdf", "tesseract-ocr",
                 "poppler-utils"]
     commands = [["apt-get", "update"], ["apt-get", "install", "-y", *packages]]
-    if not shutil.which("apt-get") or "com.termux" in os.environ.get("PREFIX", ""):
+    if in_termux():
+        print("In Termux run:  pkg install ghostscript qpdf poppler tesseract\n"
+              "OCRmyPDF (for convert --ocr) is easier inside Debian (proot-distro).")
+        return 1
+    if not shutil.which("apt-get"):
         print("Automatic install needs Debian or Ubuntu. Install these yourself: "
               "ghostscript, qpdf, ocrmypdf (with Tesseract).")
         return 1
