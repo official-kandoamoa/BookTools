@@ -149,6 +149,21 @@ class CryptographyMissing(unittest.TestCase):
 
 
 class InstallAdvice(unittest.TestCase):
+    def setUp(self):                    # the answers below are for a computer, even if the tests run in Termux
+        patch = mock.patch.dict(os.environ, {"PREFIX": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_termux_uses_its_own_packages(self):
+        os.environ["PREFIX"] = "/data/data/com.termux/files/usr"
+        self.assertEqual(booktools.pip_command("cryptography"), "pkg install python-cryptography")
+        self.assertEqual(booktools.pip_command("Pillow"), "pkg install python-pillow")
+        self.assertEqual(booktools.pip_command("pypdf"), "python -m pip install pypdf")
+        both = booktools.pip_command("pikepdf", "pypdf")
+        self.assertTrue(both.startswith("pkg install python-cryptography python-pillow python-lxml qpdf clang"), both)
+        self.assertTrue(both.endswith("python -m pip install pikepdf && python -m pip install pypdf"), both)
+        self.assertEqual(booktools.install_hint("ffmpeg"), "run: pkg install ffmpeg")
+
     def test_uv_environment_without_pip(self):
         with mock.patch("importlib.util.find_spec", return_value=None), \
                 mock.patch("shutil.which", return_value="/usr/bin/uv"):

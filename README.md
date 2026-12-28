@@ -39,6 +39,16 @@ Python 3.8 or newer. Each command needs only what it uses. (With [uv](https://do
 
 (`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
 
+### On Android (Termux)
+
+Plain `pip install` fails for some of the packages here, because it tries to build them from source. This one line works (tested on a phone with Python 3.14):
+
+```
+pkg install -y python-cryptography python-pillow python-lxml qpdf clang cmake ninja && python -m pip install pypdf && python -m pip install pikepdf
+```
+
+Building `pikepdf` can take a while. Then run `python booktools.py install check`. Videos need `pkg install ffmpeg`, and `fast-epub` on PDFs needs `pkg install poppler`. Calibre (`convert`, `pdf2epub`) does not run in plain Termux: use Debian through `proot-distro`. Run the script with `python`, not `uv run`.
+
 ### Using uv
 
 `uv run booktools.py COMMAND ...` reads the package list at the top of the script and installs `pypdf`, `cryptography`, `pikepdf` and `pillow` into an environment of its own. The first run needs the internet. If a package will not install on your system, `uv run --no-project python booktools.py ...` skips that list.
