@@ -4620,7 +4620,7 @@ def save_verified(pdf, final: Path, expected_pages: int) -> None:
     except (OSError, AttributeError):
         pass
     try:
-        pdf.save(tmp_name, encryption=False)
+        pdf.save(tmp_name, encryption=False, fix_metadata_version=False)   # leave XMP as is
         try:
             with pikepdf.open(tmp_name) as check:  # must open with NO password
                 if check.is_encrypted:
@@ -9598,6 +9598,7 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg, strip=Fa
                 pass
             pdf.save(tmp, compress_streams=True, recompress_flate=True,
                      object_stream_mode=pikepdf.ObjectStreamMode.generate,
+                     fix_metadata_version=False,        # else an XMP block it cannot read is replaced by an empty one
                      **({"encryption": True} if locked else {}))
         try:
             with pikepdf.open(tmp, password=opened_with) as check:
