@@ -4,7 +4,7 @@
 # dependencies = ["pypdf", "cryptography", "pikepdf", "pillow"]
 # ///
 """
-booktools.py - thirteen small tools for ebooks and PDFs in one file.
+booktools.py - fourteen small tools for ebooks and PDFs in one file.
 
     python booktools.py merge        a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...   (EPUBs or PDFs)
     python booktools.py merge        a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
@@ -19,6 +19,7 @@ booktools.py - thirteen small tools for ebooks and PDFs in one file.
     python booktools.py COMMAND --init-config      (write booktools.ini: every setting of every command)
     python booktools.py validate     [book.epub | file.pdf | folder] [-r] [--json report.json]
     python booktools.py compress     [book.epub | file.pdf | folder] [--level safe|balanced|strong]
+    python booktools.py strip-exif   photo.jpg | folder  [-r] [--overwrite]   (GPS and other hidden details)
     python booktools.py check-links  [book.epub | page.html | folder] ...   (are all linked files there?)
     python booktools.py metadata     [book.epub | file.pdf | folder] [--title T] [--author A] [--cover IMG] [--edit] ...
     python booktools.py reorder      book.epub | file.pdf  [--show] [--do "move 5 before 2"] [--ui] ...
@@ -31,6 +32,7 @@ Needs Python 3.8+. A command needs only what it uses:
     merge          EPUBs: nothing (standard library; Pillow is optional, to convert WebP/AVIF covers, asks first)
                    PDFs:  pip install pypdf
     convert        Calibre (install); repair and OCR tools for --fix / --ocr (install fixers)
+    strip-exif     nothing for pictures; ffmpeg for videos
     fast-epub      nothing for TXT; pdftotext (poppler) for PDF
     pdf2epub       Calibre; pip install pypdf only for --pages
     install        nothing (it installs the others; "install check" shows what is missing)
@@ -2917,6 +2919,7 @@ def check_tools():
     for label, names, used in (("pdftotext", ("pdftotext",), "fast-epub (PDF), convert --ocr"),
                                ("Ghostscript", ("gs", "gswin64c"), "convert --fix"),
                                ("qpdf", ("qpdf",), "convert --fix, validate"),
+                               ("ffmpeg", ("ffmpeg",), "strip-exif (videos)"),
                                ("OCRmyPDF", ("ocrmypdf",), "convert --ocr"),
                                ("Tesseract", ("tesseract",), "convert --ocr")):
         found = next((shutil.which(n) for n in names if shutil.which(n)), None)
@@ -7900,7 +7903,7 @@ def find_config_file():
 GENERAL_KEYS = ('auto_apply_custom_settings', 'answer')
 
 # Names accepted for a section (after lower-casing and '_' -> '-').
-SECTION_NAMES = ('general', 'merge', 'merge-epubs', 'merge-pdfs', 'convert', 'pdf2epub', 'fast-epub', 'install', 'unlock-pdfs', 'rename-epubs', 'compress',
+SECTION_NAMES = ('general', 'merge', 'merge-epubs', 'merge-pdfs', 'convert', 'pdf2epub', 'fast-epub', 'install', 'unlock-pdfs', 'rename-epubs', 'compress', 'strip-exif',
                  'check-links', 'validate', 'metadata', 'reorder', 'serve')
 SECTION_ALIASES = {'server': 'serve'}
 
@@ -8166,7 +8169,8 @@ def settings_parsers():
     """{command: parser} of every command whose settings are made from its command-line options."""
     return {'merge': build_merge_parser(), 'merge-epubs': build_merge_epubs_parser(), 'merge-pdfs': build_merge_pdfs_parser(),
             'unlock-pdfs': unlock_build_parser(), 'rename-epubs': build_rename_epubs_parser(),
-            'compress': build_compress_parser(), 'check-links': build_check_links_parser(),
+            'compress': build_compress_parser(), 'strip-exif': build_strip_parser(),
+            'check-links': build_check_links_parser(),
             'validate': build_validate_parser(), 'metadata': build_metadata_parser(),
             'reorder': build_reorder_parser(), 'pdf2epub': build_pdf2epub_parser(),
             'convert': build_convert_parser(), 'fast-epub': build_fast_epub_parser(),
@@ -9236,6 +9240,9 @@ How much to squeeze (--level):
              than 2000 pixels shrunk to 2000. Looks the same on a phone, tablet or screen.
   strong     the smallest file: photo quality 60, pictures shrunk to 1400 pixels, and in PDFs the
              photo-like lossless pictures become JPEG too. Fine for reading; not for printing.
+             It also removes hidden details (EXIF, GPS, camera) from the JPEG and PNG pictures (see
+             strip-exif), and keeps the result for that even when it is no smaller. The book's own
+             title and author stay.
 
 Fine tuning: --quality 1-95 (JPEG quality) and --max-side PIXELS (longest side of a picture)
 replace the numbers of the level.
@@ -9341,9 +9348,9 @@ def rebuild_picture(data, suffix, quality, max_side):
     return result if len(result) < len(data) * COMPRESS_KEEP_RATIO else None
 
 
-def compress_epub(src, dst, quality, max_side):
+def compress_epub(src, dst, quality, max_side, strip=False):
     """Write a smaller copy of an EPUB. Returns a dict of what was done."""
-    done = {"pictures": 0, "junk": 0, "unsafe": 0}
+    done = {"pictures": 0, "junk": 0, "unsafe": 0, "stripped": 0}
     try:
         zf = zipfile.ZipFile(src)
     except (zipfile.BadZipFile, OSError) as exc:
@@ -9380,6 +9387,12 @@ def compress_epub(src, dst, quality, max_side):
                     if smaller is not None:
                         data = smaller
                         done["pictures"] += 1
+                    if strip:
+                        with contextlib.suppress(StripError):       # an odd picture stays as it is
+                            clean = strip_picture(data)
+                            if clean != data:
+                                data = clean
+                                done["stripped"] += 1
                 member = zipfile.ZipInfo(name, date_time=info.date_time)
                 member.external_attr = 0o644 << 16
                 member.compress_type = zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED
@@ -9513,7 +9526,7 @@ def _rebuild_pdf_picture(obj, quality, max_side, flate_to_jpeg):
         return False
 
 
-def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
+def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg, strip=False):
     """Write a smaller copy of a PDF. Returns a dict of what was done."""
     require_pikepdf()
     pdf = None
@@ -9527,7 +9540,7 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
             raise CompressError(f"not a readable PDF ({exc})")
     if pdf is None:
         raise CompressError("password protected: give the password with -p")
-    done = {"pictures": 0}
+    done = {"pictures": 0, "stripped": 0}
     tmp = dst + ".part"
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
     note_old_leftovers(os.path.dirname(os.path.abspath(dst)))
@@ -9541,6 +9554,10 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg):
                     if isinstance(obj, pikepdf.Stream) and obj.get("/Subtype") == "/Image":
                         if _rebuild_pdf_picture(obj, quality, max_side, flate_to_jpeg):
                             done["pictures"] += 1
+            if strip:
+                for obj in pdf.objects:
+                    if isinstance(obj, pikepdf.Stream) and obj.get("/Subtype") == "/Image" and _strip_pdf_picture(obj):
+                        done["stripped"] += 1
             try:
                 pdf.remove_unreferenced_resources()
             except Exception:
@@ -9608,6 +9625,27 @@ def _compress_targets(arguments, ignore=None, recursive=False, links=True):
     return found
 
 
+def _strip_pdf_picture(obj):
+    """Hidden details out of one picture inside a PDF. True when there were some."""
+    changed = False
+    try:
+        if "/Metadata" in obj:              # an XMP block of the picture's own
+            del obj["/Metadata"]
+            changed = True
+        filters = obj.get("/Filter")
+        if isinstance(filters, pikepdf.Array):
+            filters = filters[0] if len(filters) == 1 else None
+        if filters == pikepdf.Name.DCTDecode:
+            raw = obj.read_raw_bytes()
+            clean = strip_picture(raw)
+            if clean != raw:
+                obj.write(clean, filter=pikepdf.Name.DCTDecode, decode_parms=obj.get("/DecodeParms"))
+                changed = True
+    except Exception:                       # an odd picture stays as it is
+        pass
+    return changed
+
+
 def pdf_is_signed(path):
     """Does the PDF carry a digital signature? Saving it again would break the signature."""
     try:
@@ -9654,7 +9692,8 @@ def build_compress_parser():
                              "(default): also re-saves photos as JPEG quality 80 and shrinks pictures bigger than "
                              "2000 pixels to 2000; looks the same on a screen. strong: the smallest file: photo "
                              "quality 60, pictures shrunk to 1400 pixels, and in PDFs photo-like lossless pictures "
-                             "become JPEG; fine for reading, not for printing. (There is no level called "
+                             "become JPEG; hidden picture details (GPS, camera ...) are removed; fine for reading, not for "
+                             "printing. (There is no level called "
                              "aggressive: strong is the top one.)")
     parser.add_argument("--quality", type=int, metavar="1-95", help="JPEG quality of pictures (replaces the level's)")
     parser.add_argument("--max-side", type=int, metavar="PIXELS",
@@ -9681,6 +9720,7 @@ def compress_main(argv=None):
         max_side = args.max_side
         quality = 80 if quality is None else quality     # asking for shrinking means pictures are processed
     overwrite = args.overwrite_originals or args.compress_all
+    strip = args.level == "strong"                      # also remove pictures' hidden details
     given = options_given(parser, sys.argv[1:] if argv is None else list(argv))
     if overwrite and args.output:
         if "output" in given:
@@ -9759,9 +9799,9 @@ def compress_main(argv=None):
                     work = tempfile.mkdtemp(prefix=".compress-", dir=os.path.dirname(real))
                     target = os.path.join(work, "small" + ext.lower())
                 if kind == "epub":
-                    done = compress_epub(path, target, quality, max_side)
+                    done = compress_epub(path, target, quality, max_side, strip)
                 else:
-                    done = compress_pdf(path, target, args.password, quality, max_side, flate_to_jpeg)
+                    done = compress_pdf(path, target, args.password, quality, max_side, flate_to_jpeg, strip)
             except CompressError as exc:
                 print(f"{path}: {exc}")
                 failed += 1
@@ -9776,7 +9816,7 @@ def compress_main(argv=None):
                 continue
             after = os.path.getsize(target)
             total_before += before
-            if after >= before:
+            if after >= before and not done["stripped"]:
                 os.remove(target)
                 total_after += before
                 left = "left as it is" if overwrite else "no new file"
@@ -9799,12 +9839,14 @@ def compress_main(argv=None):
                       if done.get("junk", 0) - done.get("unsafe", 0) else "")
             extra += (f", {done['unsafe']} entr{'y' if done['unsafe'] == 1 else 'ies'} with a path that climbs out of "
                       f"the book left out" if done.get("unsafe") else "")
+            if done["stripped"]:
+                extra += f", hidden details removed from {done['stripped']} picture{'s' if done['stripped'] != 1 else ''}"
             percent = round(100 * (before - after) / before)
             if overwrite:
                 where = "would replace the original" if args.dry_run else "replaced the original"
             else:
                 where = f"{'would be saved as' if args.dry_run else '->'} {final}"
-            print(f"{path}: {human_size(before)} -> {human_size(after)} (-{percent}%){extra}\n    {where}")
+            print(f"{path}: {human_size(before)} -> {human_size(after)} ({'-' if percent >= 0 else '+'}{abs(percent)}%){extra}\n    {where}")
             if scratch:
                 os.remove(target)
     finally:
@@ -9812,7 +9854,7 @@ def compress_main(argv=None):
             if folder:
                 shutil.rmtree(folder, ignore_errors=True)
     if total_before:
-        saved = total_before - total_after
+        saved = max(total_before - total_after, 0)
         print(f"\n{len(targets)} file{'s' if len(targets) != 1 else ''}: {made} made smaller"
               + (f", {failed} could not be done" if failed else "")
               + f". Saved {human_size(saved)} of {human_size(total_before)}."
@@ -9824,6 +9866,321 @@ def compress_main(argv=None):
 
 # ---------------------------------------------------------------------------
 # validate
+# ---------------------------------------------------------------------------
+# strip-exif (hidden details out of pictures and videos)
+# From https://github.com/official-kandoamoa/strip-exif (MIT). Pictures are no longer re-saved here: the
+# hidden blocks are cut out of the file, so no quality is lost. Also used by compress --level strong.
+# ---------------------------------------------------------------------------
+
+STRIP_IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+STRIP_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm")
+
+STRIP_HELP = r"""
+Remove hidden details (EXIF, GPS location, camera, date, comments, thumbnails) from pictures and videos.
+
+The picture itself is not re-saved, so it loses no quality. Kept: which way up it goes, and the colour
+profile (--drop-icc removes that too; colours may then look a little different). Videos need ffmpeg and
+are copied without re-encoding.
+
+Your originals are not changed unless you ask with --overwrite: the clean copy is "name.clean.ext".
+
+Examples:
+  python booktools.py strip-exif photo.jpg                    (makes photo.clean.jpg)
+  python booktools.py strip-exif photo.jpg -o safe.jpg
+  python booktools.py strip-exif photos                       (every picture and video in the folder)
+  python booktools.py strip-exif photos -r -o cleaned         (sub-folders too, copies into "cleaned")
+  python booktools.py strip-exif "photos/img_*.jpg"
+  python booktools.py strip-exif photos --overwrite           (asks once, then replaces the originals)
+
+What you can see in a picture (faces, street signs, screens) is of course still there.
+For pictures inside EPUBs and PDFs use: python booktools.py compress --level strong
+"""
+
+PNG_KEEP = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP",
+                      b"sBIT", b"bKGD", b"pHYs", b"cICP", b"acTL", b"fcTL", b"fdAT"})
+
+
+class StripError(Exception):
+    pass
+
+
+def _exif_orientation(tiff):
+    """The 'which way up' number (1-8) of an EXIF block, 1 when there is none or it cannot be read."""
+    order = {b"II": "little", b"MM": "big"}.get(tiff[:2])
+    if not order:
+        return 1
+
+    def number(at, size):
+        return int.from_bytes(tiff[at:at + size], order)
+
+    start = number(4, 4)
+    for entry in range(min(number(start, 2), 512)):
+        at = start + 2 + 12 * entry
+        if number(at, 2) == 0x0112:
+            value = number(at + 8, 2)
+            return value if 1 <= value <= 8 else 1
+    return 1
+
+
+def _orientation_only(value):
+    """An EXIF block that says which way up the picture goes and nothing else."""
+    return (b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01"
+            + value.to_bytes(2, "big") + b"\x00\x00\x00\x00\x00\x00")
+
+
+def _strip_jpeg(data, drop_icc):
+    kept, at, orientation = [], 2, 1
+    while True:
+        if at + 2 > len(data) or data[at] != 0xFF:
+            raise StripError("damaged JPEG")
+        marker = data[at + 1]
+        if marker == 0xFF:                              # padding
+            at += 1
+            continue
+        if marker == 0xD9:                              # the end; anything after it (hidden extras) is left out
+            break
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            kept.append(data[at:at + 2])
+            at += 2
+            continue
+        length = int.from_bytes(data[at + 2:at + 4], "big")
+        end = at + 2 + length
+        if length < 2 or end > len(data):
+            raise StripError("damaged JPEG")
+        body = data[at + 4:end]
+        if marker == 0xE1 and body.startswith(b"Exif\x00\x00"):
+            orientation = _exif_orientation(body[6:])
+        # APP0 (JFIF) and APP14 (Adobe: says how the colours are stored) are needed to show the picture
+        wanted = not (0xE0 <= marker <= 0xEF or marker == 0xFE) \
+            or (marker == 0xE0 and body.startswith(b"JFIF\x00")) \
+            or (marker == 0xEE and body.startswith(b"Adobe")) \
+            or (marker == 0xE2 and body.startswith(b"ICC_PROFILE\x00") and not drop_icc)
+        if wanted:
+            kept.append(data[at:end])
+        at = end
+        if marker == 0xDA:                              # picture data runs up to the next real marker
+            while True:
+                at = data.find(b"\xff", at)
+                if at < 0 or at + 1 >= len(data):
+                    raise StripError("the JPEG is cut off")
+                following = data[at + 1]
+                if following == 0x00 or 0xD0 <= following <= 0xD7:
+                    at += 2
+                elif following == 0xFF:
+                    at += 1
+                else:
+                    break
+            kept.append(data[end:at])
+    if orientation != 1:
+        block = b"Exif\x00\x00" + _orientation_only(orientation)
+        place = 1 if kept and kept[0][:2] == b"\xff\xe0" else 0
+        kept.insert(place, b"\xff\xe1" + (len(block) + 2).to_bytes(2, "big") + block)
+    return b"\xff\xd8" + b"".join(kept) + b"\xff\xd9"
+
+
+def _png_chunk(kind, body):
+    return len(body).to_bytes(4, "big") + kind + body + zlib.crc32(kind + body).to_bytes(4, "big")
+
+
+def _strip_png(data, drop_icc):
+    kept, at, orientation = [data[:8]], 8, 1
+    while True:
+        length = int.from_bytes(data[at:at + 4], "big")
+        kind, end = data[at + 4:at + 8], at + 12 + length
+        if len(kind) != 4 or end > len(data):
+            raise StripError("damaged PNG")
+        if kind == b"eXIf":
+            orientation = _exif_orientation(data[at + 8:end - 4])
+        elif kind in PNG_KEEP and not (drop_icc and kind == b"iCCP"):
+            kept.append(data[at:end])
+        elif not kind[0] & 0x20 and kind not in PNG_KEEP:
+            raise StripError("this PNG has a part it cannot be shown without")
+        if kind == b"IEND":
+            break
+        at = end
+    if orientation != 1:
+        kept.insert(2, _png_chunk(b"eXIf", _orientation_only(orientation)))     # right after IHDR
+    return b"".join(kept)
+
+
+def strip_picture(data, drop_icc=False):
+    """The JPEG or PNG `data` without its hidden details; the pixels are untouched. StripError if it cannot be."""
+    if data.startswith(b"\xff\xd8"):
+        return _strip_jpeg(data, drop_icc)
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return _strip_png(data, drop_icc)
+    raise StripError("not a JPEG or PNG picture")
+
+
+def strip_video(source, target):
+    """A copy of the video without its details, chapters and data tracks (where phones keep GPS)."""
+    if not shutil.which("ffmpeg"):
+        raise StripError(f"videos need ffmpeg - {install_hint('ffmpeg')}")
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", os.path.abspath(source), "-map", "0",
+               "-map", "-0:d?", "-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact",
+               "-flags:v", "+bitexact", "-flags:a", "+bitexact", "-c", "copy", os.path.abspath(target)]
+    done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if done.returncode or not os.path.isfile(target) or not os.path.getsize(target):
+        lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise StripError(f"ffmpeg could not do it ({lines[-1] if lines else 'no message'})")
+
+
+def _strip_targets(arguments, ignore, recursive, links, suffix):
+    """The pictures and videos named by files, folders and patterns."""
+    found, seen = [], set()
+    types = STRIP_IMAGE_EXTS + STRIP_VIDEO_EXTS
+
+    def add(path, root=None):
+        base = os.path.basename(path)
+        stem, ext = os.path.splitext(base)
+        if ext.lower() not in types or base.startswith("."):
+            return False
+        if root is not None and suffix and re.search(re.escape(suffix) + r"( \(\d+\))?$", stem):
+            return False                                    # a copy made by an earlier run
+        if ignore and ignore.matches(path, root):
+            return True
+        real = os.path.realpath(path)
+        if real not in seen:
+            seen.add(real)
+            found.append(path)
+        return True
+
+    for argument in arguments:
+        if os.path.isdir(argument):
+            for folder, subfolders, names in os.walk(argument, onerror=lambda exc: warn(
+                    f"cannot look inside {exc.filename} ({exc.strerror})")):
+                subfolders[:] = sorted((d for d in subfolders if recursive and not d.startswith(".")),
+                                       key=natural_key)
+                for name in sorted(names, key=natural_key):
+                    full = os.path.join(folder, name)
+                    if os.path.isfile(full) and (links or not os.path.islink(full)):
+                        add(full, argument)
+        elif os.path.isfile(argument):
+            if not add(argument):
+                warn(f"skipped (not a picture or video this command knows): {argument}")
+        elif any(c in argument for c in "*?["):
+            matches = [m for m in sorted(glob.glob(argument), key=natural_key) if os.path.isfile(m)]
+            if not sum(bool(add(m)) for m in matches):
+                warn(f"no pictures or videos match: {argument}")
+        else:
+            warn(f"not found: {argument}")
+    return found
+
+
+def build_strip_parser():
+    """The command line of strip-exif (also used to build the settings file)."""
+    parser = argparse.ArgumentParser(prog=f"{PROG} strip-exif", description=STRIP_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_answer_options(parser)
+    parser.add_argument("paths", nargs="*", metavar="PATH", help="pictures, videos, folders or patterns")
+    parser.add_argument("-r", "--recursive", action="store_true", help="also look in sub-folders")
+    parser.add_argument("-o", "--output", metavar="FOLDER",
+                        help="where to save the clean copies (default: next to each original); with a single "
+                             "file, a file name with the same ending also works")
+    parser.add_argument("--suffix", default=".clean", help="what is added to a copy's name (default: .clean)")
+    parser.add_argument("--overwrite", action="store_true", dest="overwrite_originals",
+                        help="replace the originals; asks once first, keeps no backup")
+    parser.add_argument("--drop-icc", action="store_true", help="also remove the colour profile")
+    add_ignore_option(parser)
+    add_config_options(parser)
+    return parser
+
+
+def strip_exif_main(argv=None):
+    parser = build_strip_parser()
+    args = parse_with_settings(parser, "strip-exif", argv)
+    given = options_given(parser, sys.argv[1:] if argv is None else list(argv))
+    overwrite = args.overwrite_originals
+    if not args.paths:
+        parser.error("say which pictures, videos or folders (for this folder, use a dot: strip-exif .)")
+    if overwrite and args.output:
+        if "output" in given:
+            parser.error("-o saves copies, so it cannot be used with --overwrite")
+        args.output = None
+    if not overwrite and not args.output and not args.suffix:
+        parser.error("an empty --suffix would replace the original: use --overwrite for that")
+    if os.sep in args.suffix or "/" in args.suffix:
+        parser.error("--suffix is part of a file name, so it cannot hold a folder")
+    ignore = Ignorer.from_args(args)
+    targets = _strip_targets(args.paths, ignore, args.recursive, not overwrite, args.suffix)
+    ignore.report()
+    if not targets:
+        print("Nothing to do: no pictures or videos found.", file=sys.stderr)
+        return 2
+
+    single = None
+    ext_of_first = os.path.splitext(targets[0])[1].lower()
+    if args.output and len(targets) == 1 and args.output.lower().endswith(STRIP_IMAGE_EXTS + STRIP_VIDEO_EXTS):
+        single = args.output
+        if os.path.splitext(single)[1].lower() != ext_of_first:
+            parser.error(f"-o {single}: the name must end in {ext_of_first} like the input")
+
+    if overwrite:
+        mode = answer_mode(args)
+        if mode == "yes" and "yes" not in given:        # a settings file must not approve this
+            mode = None
+        count = f"{len(targets)} file{'s' if len(targets) != 1 else ''}"
+        print(f"About to REPLACE {count} with copies without hidden details:", file=sys.stderr)
+        for path in targets[:20]:
+            print(f"  {path}", file=sys.stderr)
+        if len(targets) > 20:
+            print(f"  ... and {len(targets) - 20} more", file=sys.stderr)
+        print("No backup is kept; dates, places and camera details are gone for good.", file=sys.stderr)
+        answer = ask_yes_no(f"Overwrite all {count}?", False, mode)
+        if answer is None:
+            parser.error("replacing files asks first: run it in a terminal, or add -y to go ahead without asking")
+        if not answer:
+            print("Stopped: nothing was changed.", file=sys.stderr)
+            return 1
+
+    used, done, failed = set(), 0, 0
+    for path in targets:
+        stem, ext = os.path.splitext(os.path.basename(path))
+        folder = args.output or os.path.dirname(path) or "."
+        final = path if overwrite else single or os.path.join(folder, f"{stem}{args.suffix}{ext}")
+        number = 2
+        while not overwrite and os.path.normcase(os.path.abspath(final)) in used:
+            final = os.path.join(folder, f"{stem}{args.suffix} ({number}){ext}")
+            number += 1
+        if not overwrite and same_file(final, path):
+            print(f"{path}: the copy would replace the original; use --overwrite for that")
+            failed += 1
+            continue
+        used.add(os.path.normcase(os.path.abspath(final)))
+        try:
+            real = os.path.realpath(final)
+            os.makedirs(os.path.dirname(real), exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".strip-", dir=os.path.dirname(real)) as work:
+                clean = os.path.join(work, "clean" + ext.lower())
+                if ext.lower() in STRIP_VIDEO_EXTS:
+                    strip_video(path, clean)
+                else:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                    result = strip_picture(data, args.drop_icc)
+                    if overwrite and result == data:
+                        print(f"{path}: nothing hidden to remove")
+                        continue
+                    with open(clean, "wb") as handle:
+                        handle.write(result)
+                if overwrite:
+                    with contextlib.suppress(OSError):
+                        shutil.copymode(path, clean)
+                os.replace(clean, real)
+        except StripError as exc:
+            print(f"{path}: {exc}. Nothing was changed")
+            failed += 1
+            continue
+        except OSError as exc:
+            print(f"{path}: {explain_os_error(exc)}. Nothing was changed")
+            failed += 1
+            continue
+        done += 1
+        print(f"{path}: cleaned" if overwrite else f"{path} -> {final}")
+    print(f"\nDone: {done} cleaned" + (f", {failed} could not be done" if failed else "") + ".")
+    return 1 if failed else 0
+
+
 # ---------------------------------------------------------------------------
 
 VALIDATE_HELP = r"""
@@ -12739,6 +13096,7 @@ COMMANDS = {
     "rename-epubs": (rename_epubs_main, "rename EPUB files to their title (and author)"),
     "validate": (validate_main, "check EPUBs and PDFs for problems (EPUBCheck, qpdf, page by page)"),
     "compress": (compress_main, "make EPUBs and PDFs smaller (lossless, or lighter pictures)"),
+    "strip-exif": (strip_exif_main, "remove GPS, camera and other hidden details from pictures and videos"),
     "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
     "metadata": (metadata_main, "see and change the title, author, cover ... of EPUBs and PDFs"),
     "reorder": (reorder_main, "move chapters or books around, also into another parent (EPUB and PDF)"),
