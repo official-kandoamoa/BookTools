@@ -1,6 +1,6 @@
 # booktools
 
-Thirteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
+Fourteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
@@ -13,6 +13,7 @@ Thirteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 | `rename-epubs` | Renames EPUB files to their real title (and author). |
 | `validate` | Checks EPUBs and PDFs for problems and says PASS, FAIL or UNCHECKED for each. EPUBs use the official EPUBCheck when available (otherwise a basic built-in check); PDFs get a strict structure check and a page-by-page read. Works on files, a folder, or a folder with sub-folders (`-r`); `--json` saves a full report. |
 | `compress` | Makes EPUBs and PDFs smaller. `--level safe` changes nothing you can see; `balanced` (default) lightens photos; `strong` makes the smallest file. Your originals are never changed; the small copy is saved as `name.small.epub` / `name.small.pdf`. |
+| `strip-exif` | Removes GPS, camera, date and other hidden details from pictures and videos. |
 | `check-links` | Checks that the files a book or web page links (css, js, images, other pages, "#places") really exist. Works on an EPUB, one page, or a whole folder. |
 | `metadata` | Shows and changes the details of an EPUB or PDF: title, authors, publisher, language, description, date, subjects, series, ISBN and cover. |
 | `reorder` | Moves chapters or whole books around (also into another book), in an EPUB's contents list and reading order or in a PDF's bookmarks and pages. Works in the terminal or on a page in your browser (`--ui`). |
@@ -28,6 +29,7 @@ Python 3.8 or newer. Each command needs only what it uses. (With [uv](https://do
 | `metadata`, `reorder` | nothing for EPUBs; `pip install pypdf` for PDFs (`pillow` only to convert a new cover picture) |
 | `validate` | nothing for the basic EPUB check; `pip install epubcheck` (+ Java) for the full one; `pip install pikepdf pypdf` for PDFs |
 | `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
+| `strip-exif` | nothing for pictures; `ffmpeg` for videos |
 | `merge` (PDFs) | `pip install pypdf` |
 | `convert` | Calibre (`install`); `install fixers` for `--fix` / `--ocr` |
 | `fast-epub` | nothing for TXT; `pdftotext` (poppler) for PDF |
@@ -323,6 +325,29 @@ python booktools.py compress my_folder --all                  # lists the files,
 | `-o`, `--output FOLDER` | Where the small copies go (not with `--overwrite` or `--all`). |
 | `-p`, `--password` | Password of a locked PDF. |
 | `--dry-run`, `--ignore PATTERN` | Preview, and names to leave out. |
+
+### `strip-exif`: remove GPS and other hidden details
+Needs nothing for pictures (JPG, PNG); videos (MP4, MOV, M4V, MKV, AVI, WebM) need `ffmpeg`. It comes from [strip-exif](https://github.com/official-kandoamoa/strip-exif).
+
+```
+python booktools.py strip-exif photo.jpg                   # makes photo.clean.jpg
+python booktools.py strip-exif photos -r -o cleaned        # a folder and its sub-folders
+python booktools.py strip-exif photos --overwrite          # asks once, then replaces the originals
+```
+
+| Option | What it does |
+|---|---|
+| `-r`, `--recursive` | Include sub-folders. |
+| `-o`, `--output FOLDER` | Where the clean copies go (or a file name, for one file). |
+| `--suffix TEXT` | What a copy's name gets (default `.clean`). |
+| `--overwrite` | Replace the originals, after asking once. No backup. |
+| `-y`, `-n` | Answer that question in advance. A settings file cannot approve it. |
+| `--drop-icc` | Also remove the colour profile. |
+| `--ignore PATTERN` | Names to leave out. |
+
+Pictures are not re-saved, so they keep their quality. The way up and the colour profile are kept. Different from the separate tool: copies are the default, and the colour profile stays unless you ask.
+
+`compress --level strong` does the same to the JPEG and PNG pictures inside EPUBs and PDFs. It does not clean videos, GIF or WebP inside a book, or the book's title and author.
 
 ### `serve`: read in your browser
 Needs nothing. Give it an EPUB, an unpacked EPUB folder, a PDF or a folder of PDFs. Stop it with Ctrl+C.
