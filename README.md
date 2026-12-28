@@ -223,7 +223,7 @@ python -m venv ~/booktools-env
 `sudo` is used only if you are not root and it exists; otherwise the commands to run are shown. `latest` runs a script from that website, so you are trusting it. Plain Termux has no Calibre: use Debian through `proot-distro`. More OCR languages are separate packages, such as `tesseract-ocr-hin`.
 
 ### `unlock-pdfs`: unlocked copies of PDFs
-Needs `pip install pikepdf`. Originals are never changed, and passwords are never guessed. Use it only on PDFs you own or are allowed to unlock.
+Needs `pip install pikepdf`. Originals are not changed unless you ask with `--overwrite` or `--all`, and passwords are never guessed. Use it only on PDFs you own or are allowed to unlock.
 
 ```
 python booktools.py unlock-pdfs locked.pdf
@@ -232,9 +232,21 @@ python booktools.py unlock-pdfs secret.pdf -p "my password"
 python booktools.py unlock-pdfs my_folder --password-file passwords.txt --log report.csv
 ```
 
+**Unlock everything in all folders and replace the originals**
+
+```
+python booktools.py unlock-pdfs my_folder --all --dry-run     # first see which files would change
+python booktools.py unlock-pdfs my_folder --all               # lists them, asks once, then replaces
+```
+
+Only locked or restricted PDFs are listed. Answer `y` to go ahead; Enter or `n` changes nothing. There is **no backup**. Signed PDFs, hidden folders, links (shortcuts) inside folders and files whose password you did not give are left alone.
+
 | Option | What it does |
 |---|---|
-| `-o`, `--output FOLDER` | Where the copies go (default `unlocked_pdfs`). |
+| `--all` | Same as `-r --overwrite`. |
+| `--overwrite` | Replace the originals, after asking once. |
+| `-y`, `-n` | Answer that question in advance. A settings file cannot approve it. |
+| `-o`, `--output FOLDER` | Where the copies go (default `unlocked_pdfs`; not with `--overwrite` or `--all`). |
 | `-r`, `--recursive` | Include sub-folders. |
 | `-p`, `--password` | A password to try; repeat for several. Other users of the computer may see it. |
 | `--password-env VAR` / `--password-file FILE` | Safer ways to give passwords (one per line in a file). |

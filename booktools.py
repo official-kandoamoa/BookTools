@@ -4354,12 +4354,19 @@ Handles two cases:
      turn this off with --no-sidecar.
 
 Safety guarantees:
-  * Originals are never modified.
+  * Originals are never modified, unless you ask with --overwrite or --all.
   * Each output is written to a temp file, verified (opens, unencrypted, same
     page count), then atomically moved into place. A failed file never leaves
     a partial or corrupt output behind.
   * The output folder is excluded from scanning, so re-runs never re-process
     their own output.
+
+Replacing the originals:
+  --overwrite   unlock the files themselves instead of making copies
+  --all         --recursive and --overwrite together: every PDF under the folder
+Only locked or restricted PDFs are listed and changed. It asks once first; the answer is "no"
+unless you type y. No backup is kept. A signed PDF, hidden folders and links found in folders
+are left alone, and so is a file whose password you did not give.
 
 Requirements:
     pip install pikepdf
@@ -4367,6 +4374,8 @@ Requirements:
 Examples:
     python booktools.py unlock-pdfs                 # unlock every PDF in the current folder
     python booktools.py unlock-pdfs secret.pdf
+    python booktools.py unlock-pdfs --all --dry-run        # what --all would change from here down
+    python booktools.py unlock-pdfs my_folder --all        # asks, then replaces the locked originals
     python booktools.py unlock-pdfs C:\docs\pdfs --recursive -o C:\docs\unlocked
     python booktools.py unlock-pdfs secret.pdf -p old_password -p new_password -p backup_password
     python booktools.py unlock-pdfs "C:\docs\*.pdf" --password-env PDF_PASS
@@ -4412,7 +4421,7 @@ def expand_inputs(inputs):
     return out
 
 
-def collect_jobs(inputs, recursive: bool, out_dir: Path, ignore=None):
+def collect_jobs(inputs, recursive: bool, out_dir, ignore=None, replacing=False):
     """Return [(pdf_path, relative_subdir)] with duplicates and output dir removed."""
     jobs, seen = [], set()
 
@@ -4421,7 +4430,7 @@ def collect_jobs(inputs, recursive: bool, out_dir: Path, ignore=None):
             rp = path.resolve()
         except OSError:
             return
-        if rp in seen or out_dir in rp.parents:
+        if rp in seen or (out_dir and out_dir in rp.parents):
             return
         if ignore and ignore.matches(path, root):
             return
@@ -4443,10 +4452,11 @@ def collect_jobs(inputs, recursive: bool, out_dir: Path, ignore=None):
                     dirs.sort()
                     # prune the output folder so we never scan our own output
                     dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != out_dir
+                               and not (replacing and d.startswith("."))
                                and not (ignore and ignore.matches(Path(root) / d, p))]
                     rel = Path(root).relative_to(p)
                     for name in sorted(files):
-                        if name.lower().endswith(".pdf"):
+                        if name.lower().endswith(".pdf") and not (replacing and os.path.islink(Path(root) / name)):
                             add(Path(root) / name, rel, p)
             else:
                 try:
@@ -4456,7 +4466,7 @@ def collect_jobs(inputs, recursive: bool, out_dir: Path, ignore=None):
                     continue
                 for name in names:
                     f = p / name
-                    if name.lower().endswith(".pdf") and f.is_file():
+                    if name.lower().endswith(".pdf") and f.is_file() and not (replacing and f.is_symlink()):
                         add(f, Path("."), p)
         else:
             warn(f"not found: {p}")
@@ -4533,7 +4543,7 @@ def sidecar_passwords(src: Path, args) -> list:
     return pwds
 
 
-def open_pdf(src: Path, passwords: list, interactive: bool):
+def open_pdf(src: Path, passwords: list, interactive: bool, **options):
     """Open src, trying no password, each candidate in `passwords`, then
     (optionally) an interactive prompt.
 
@@ -4543,13 +4553,13 @@ def open_pdf(src: Path, passwords: list, interactive: bool):
     look at `how == "entered password"` and keep track of it themselves).
     """
     try:
-        return pikepdf.open(src), "no password needed", None
+        return pikepdf.open(src, **options), "no password needed", None
     except pikepdf.PasswordError:
         pass
 
     for pw in passwords:
         try:
-            return pikepdf.open(src, password=pw), "supplied password", pw
+            return pikepdf.open(src, password=pw, **options), "supplied password", pw
         except pikepdf.PasswordError:
             continue
 
@@ -4559,7 +4569,7 @@ def open_pdf(src: Path, passwords: list, interactive: bool):
             if not pw:
                 break
             try:
-                pdf = pikepdf.open(src, password=pw)
+                pdf = pikepdf.open(src, password=pw, **options)
                 return pdf, "entered password", pw
             except pikepdf.PasswordError:
                 print("  incorrect password")
@@ -4605,6 +4615,33 @@ def choose_output(dst: Path, policy: str) -> Path | None:
         n += 1
 
 
+def locked_pdfs(jobs):
+    """The jobs that would actually change: PDFs that are restricted or need a password.
+    A file that cannot be read is kept too, so that it gets reported."""
+    locked = []
+    for src, rel in jobs:
+        try:
+            with pikepdf.open(src) as pdf:
+                if not pdf.is_encrypted:
+                    continue
+        except Exception:
+            pass
+        locked.append((src, rel))
+    return locked
+
+
+def confirm_unlock(jobs, mode):
+    """One question for the whole run, before protection is taken off any original."""
+    count = f"{len(jobs)} PDF{'s' if len(jobs) != 1 else ''}"
+    print(f"About to REMOVE protection from {count}, replacing the original files:", file=sys.stderr)
+    for src, _rel in jobs[:20]:
+        print(f"  {src}", file=sys.stderr)
+    if len(jobs) > 20:
+        print(f"  ... and {len(jobs) - 20} more (--dry-run shows them all)", file=sys.stderr)
+    print("No backup is kept. Only do this with PDFs you are allowed to unlock.", file=sys.stderr)
+    return ask_yes_no(f"Overwrite all {count}?", False, mode)
+
+
 def save_verified(pdf, final: Path, expected_pages: int) -> None:
     """Write to a temp file, verify it, then atomically move it into place."""
     final.parent.mkdir(parents=True, exist_ok=True)
@@ -4614,9 +4651,12 @@ def save_verified(pdf, final: Path, expected_pages: int) -> None:
     # mkstemp creates the file with mode 0600; apply the usual default
     # (0666 & ~umask) so the output isn't unexpectedly owner-only.
     try:
-        current_umask = os.umask(0)
-        os.umask(current_umask)
-        os.chmod(tmp_name, 0o666 & ~current_umask)
+        if final.is_file():                             # replacing: keep the file's own permissions
+            shutil.copymode(final, tmp_name)
+        else:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            os.chmod(tmp_name, 0o666 & ~current_umask)
     except (OSError, AttributeError):
         pass
     try:
@@ -4655,10 +4695,14 @@ def process_one(src: Path, rel: Path, args, passwords, interactive, out_dir: Pat
         # Pick the destination and check --on-exists / self-overwrite *before*
         # opening the PDF, so we never prompt for a password on a file whose
         # output would just be skipped.
-        dst = choose_output(out_dir / rel / f"{src.stem}{args.suffix}.pdf", args.on_exists)
+        replacing = args.overwrite_originals
+        if replacing:
+            dst = Path(os.path.realpath(src))           # a link stays a link; the file it points to changes
+        else:
+            dst = choose_output(out_dir / rel / f"{src.stem}{args.suffix}.pdf", args.on_exists)
         if dst is None:
             return Result(src, "skipped", "output already exists (--on-exists skip)")
-        if dst.resolve() == src.resolve():
+        if not replacing and dst.resolve() == src.resolve():
             return Result(src, "failed", "refusing to overwrite the original file")
 
         sidecar = sidecar_passwords(src, args)
@@ -4667,7 +4711,9 @@ def process_one(src: Path, rel: Path, args, passwords, interactive, out_dir: Pat
         # added to the batch-wide list, so it can't leak into other files.
         try_order = list(dict.fromkeys(sidecar + passwords))
         try:
-            pdf, how, matched = open_pdf(src, try_order, interactive)
+            # read into memory when replacing, so the file is not held open (Windows cannot replace an open file)
+            pdf, how, matched = open_pdf(src, try_order, interactive,
+                                         **({"allow_overwriting_input": True} if replacing else {}))
         except NeedPassword as e:
             return Result(src, "failed", str(e))
         except (pikepdf.PdfError, OSError) as e:
@@ -4685,13 +4731,19 @@ def process_one(src: Path, rel: Path, args, passwords, interactive, out_dir: Pat
         if args.skip_unencrypted and not was_encrypted:
             return Result(src, "skipped", "not encrypted (--skip-unencrypted)")
 
+        if replacing and not was_encrypted:
+            return Result(src, "skipped", "not locked, left as it is")
         note = describe_encryption(pdf)
+        if replacing and has_signature(pdf):
+            return Result(src, "skipped", "has a digital signature, which unlocking would break; left as it is "
+                                          "(run without --overwrite or --all to make an unlocked copy)")
         if has_signature(pdf):
             note += "; WARNING: digital signature will no longer validate"
         detail = f"{note} ({how})"
 
         if args.dry_run:
-            return Result(src, "dry", f"would write {dst}  [{detail}]", dst)
+            what = "would replace the original" if replacing else f"would write {dst}"
+            return Result(src, "dry", f"{what}  [{detail}]", dst)
 
         try:
             save_verified(pdf, dst, len(pdf.pages))
@@ -4716,10 +4768,16 @@ def unlock_build_parser():
         prog=f"{PROG} unlock-pdfs", description=UNLOCK_PDFS_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    add_answer_options(ap, asks=False)
+    add_answer_options(ap)
     ap.add_argument("inputs", nargs="*",
                     help="PDF files, folders, and/or wildcards "
                          "(default: every PDF in the current folder)")
+    ap.add_argument("--all", action="store_true", dest="unlock_all",
+                    help="Every PDF in the folder and all its sub-folders, replacing the originals "
+                         "after asking once (the same as --recursive --overwrite)")
+    ap.add_argument("--overwrite", action="store_true", dest="overwrite_originals",
+                    help="Replace the originals instead of making copies; asks once first, keeps no "
+                         "backup (-y typed on the command line skips the question)")
     ap.add_argument("-o", "--output", default="unlocked_pdfs",
                     help="Output folder (default: ./unlocked_pdfs)")
     ap.add_argument("-r", "--recursive", action="store_true",
@@ -4776,6 +4834,16 @@ def unlock_pdfs_main(argv=None) -> int:
     make_console_safe()
     parser = unlock_build_parser()
     args = parse_with_settings(parser, "unlock-pdfs", argv)
+    given = options_given(parser, sys.argv[1:] if argv is None else list(argv))
+    replacing = args.overwrite_originals or args.unlock_all
+    args.overwrite_originals = replacing
+    if args.unlock_all:
+        args.recursive = True
+    if replacing:
+        clash = [flag for flag, dest in (("-o", "output"), ("--suffix", "suffix"), ("--on-exists", "on_exists"))
+                 if dest in given]
+        if clash:
+            parser.error(f"{clash[0]} is about copies, so it cannot be used with --overwrite or --all")
     require_pikepdf()
     no_args_given = not args.inputs
     if no_args_given:
@@ -4791,20 +4859,38 @@ def unlock_pdfs_main(argv=None) -> int:
                 or ".." in value):
             parser.error(f"{flag_name} must not contain path separators or '..'")
 
-    out_dir = Path(args.output).resolve()
-    if not args.suffix and not args.dry_run and args.on_exists == "overwrite":
+    out_dir = None if replacing else Path(args.output).resolve()
+    if not replacing and not args.suffix and not args.dry_run and args.on_exists == "overwrite":
         print("Refusing: empty --suffix with --on-exists overwrite risks overwriting "
               "originals.", file=sys.stderr)
         return 2
 
     ignore = Ignorer.from_args(args)
-    jobs = collect_jobs(args.inputs, args.recursive, out_dir, ignore)
+    jobs = collect_jobs(args.inputs, args.recursive, out_dir, ignore, replacing)
     ignore.report()
     if not jobs:
         print("No PDF files found.", file=sys.stderr)
         return 2
 
-    if not args.dry_run:
+    if replacing:
+        found = len(jobs)
+        jobs = locked_pdfs(jobs)
+        if not jobs:
+            print(f"Nothing to do: none of the {found} PDF(s) found is locked or restricted.")
+            return 0
+        if not args.dry_run:
+            mode = answer_mode(args)
+            if mode == "yes" and "yes" not in given:    # "answer = yes" in a settings file is not enough here
+                mode = None
+            answer = confirm_unlock(jobs, mode)
+            if answer is None:
+                parser.error("replacing files asks first: run it in a terminal, or add -y to go ahead "
+                             "without asking")
+            if not answer:
+                print("Stopped: nothing was changed.", file=sys.stderr)
+                return 1
+
+    if not args.dry_run and not replacing:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -4814,7 +4900,8 @@ def unlock_pdfs_main(argv=None) -> int:
     passwords = load_passwords(args)
     interactive = (not args.no_prompt) and not args.no and sys.stdin is not None and sys.stdin.isatty()
 
-    print(f"Found {len(jobs)} PDF(s). Output folder: {out_dir}"
+    where = "Replacing the originals" if replacing else f"Output folder: {out_dir}"
+    print(f"Found {len(jobs)} PDF(s). {where}"
           f"{'  [DRY RUN]' if args.dry_run else ''}\n")
 
     results: list[Result] = []
@@ -7940,7 +8027,7 @@ SECTION_ALIASES = {'server': 'serve'}
 # instead) and passwords (a settings file is plain text; keep passwords out of it).
 CONFIG_SKIP_DESTS = frozenset({'help', 'config', 'no_config', 'init_config', 'check_config', 'yes', 'no',
                                'password', 'version',
-                               'compress_all', 'overwrite_originals'})   # replacing originals is always typed
+                               'compress_all', 'unlock_all', 'overwrite_originals'})   # replacing originals is always typed
 
 _YES_NO = {'1': True, 'yes': True, 'true': True, 'on': True, '0': False, 'no': False, 'false': False, 'off': False}
 

@@ -167,6 +167,85 @@ class UnusualMetadata(unittest.TestCase):
                     self.assertEqual(pdf.Root.Metadata.read_bytes(), block, path)
 
 
+class UnlockAll(unittest.TestCase):
+    """unlock-pdfs --all: every sub-folder, locked originals replaced only after a yes."""
+
+    def setUp(self):
+        try:
+            import pikepdf
+        except ImportError:
+            self.skipTest("needs pikepdf")
+        self.pikepdf = pikepdf
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        self.restricted = self.pdf("x/y/restricted.pdf", user="")
+        self.secret = self.pdf("secret.pdf", user="pw")
+        self.plain = self.pdf("plain.pdf")
+        self.hidden = self.pdf(".trash/old.pdf", user="")
+
+    def pdf(self, name, user=None):
+        path = os.path.join(self.root, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        options = {}
+        if user is not None:
+            options["encryption"] = self.pikepdf.Encryption(owner="owner", user=user)
+        with self.pikepdf.new() as pdf:
+            pdf.add_blank_page()
+            pdf.save(path, **options)
+        return path
+
+    def locked(self, path):
+        try:
+            with self.pikepdf.open(path) as pdf:
+                return pdf.is_encrypted
+        except self.pikepdf.PasswordError:
+            return True
+
+    def run_unlock(self, *argv, answer=None):
+        out = io.StringIO()
+        typed = mock.patch("builtins.input", return_value=answer)
+        keyboard = mock.patch("sys.stdin", mock.Mock(isatty=lambda: True) if answer is not None else io.StringIO())
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), typed, keyboard:
+            try:
+                code = booktools.main(["unlock-pdfs", self.root, "--no-prompt", *argv])
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue()
+
+    def test_yes_replaces_the_locked_ones_only(self):
+        plain = os.path.getmtime(self.plain)
+        code, text = self.run_unlock("--all", "--no-config", "-p", "pw", answer="y")
+        self.assertEqual(code, 0, text)
+        self.assertFalse(self.locked(self.restricted))
+        self.assertFalse(self.locked(self.secret))
+        self.assertTrue(self.locked(self.hidden))
+        self.assertEqual(os.path.getmtime(self.plain), plain)
+        self.assertNotIn("plain.pdf", text)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "unlocked_pdfs")))
+
+    def test_a_file_without_its_password_is_left_locked(self):
+        code, text = self.run_unlock("--all", "--no-config", "-y")
+        self.assertEqual(code, 1, text)
+        self.assertTrue(self.locked(self.secret))
+        self.assertFalse(self.locked(self.restricted))
+
+    def test_no_dry_run_and_no_terminal_change_nothing(self):
+        for argv, answer, expected in ((["--all"], "n", 1), (["--all"], "", 1), (["--all", "--dry-run"], None, 0),
+                                       (["--all"], None, 2), (["--all", "-y", "-o", "z"], None, 2)):
+            code, text = self.run_unlock(*argv, "--no-config", "-p", "pw", answer=answer)
+            if "--dry-run" not in argv:
+                self.assertEqual(code, expected, (argv, text))
+            self.assertTrue(self.locked(self.restricted) and self.locked(self.secret), argv)
+
+    def test_settings_file_cannot_approve_it(self):
+        ini = os.path.join(self.root, "s.ini")
+        with open(ini, "w") as handle:
+            handle.write("[general]\nanswer = yes\n")
+        self.run_unlock("--all", "--config", ini, answer="n")
+        self.assertTrue(self.locked(self.restricted))
+
+
 class CryptographyMissing(unittest.TestCase):
     def run_main(self, error):
         def command(_argv):
