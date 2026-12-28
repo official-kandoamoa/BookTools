@@ -167,7 +167,7 @@ class CompressPdfTest(unittest.TestCase):
         with pikepdf.open(os.path.join(self.dir, "strong", "Doc.small.pdf")) as pdf:
             self.assertEqual(len(pdf.pages), 2)
 
-    def test_locked_pdf_is_refused_not_stripped(self):
+    def test_locked_pdf_keeps_its_password(self):
         locked = os.path.join(self.dir, "Locked.pdf")
         with pikepdf.open(self.src) as pdf:
             pdf.save(locked, encryption=pikepdf.Encryption(user="u", owner="o"))
@@ -175,9 +175,12 @@ class CompressPdfTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("-p", out)
         code, out = run(locked, "-p", "u")
-        self.assertEqual(code, 1)
-        self.assertIn("unlock-pdfs", out)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "Locked.small.pdf")))
+        self.assertEqual(code, 0, out)
+        small = os.path.join(self.dir, "Locked.small.pdf")
+        with self.assertRaises(pikepdf.PasswordError):          # the protection is never taken off
+            pikepdf.open(small)
+        with pikepdf.open(small, password="u") as pdf:
+            self.assertEqual(len(pdf.pages), 2)
 
     def test_flate_pictures_become_smaller_only_when_strong(self):
         flate = os.path.join(self.dir, "Flate.pdf")

@@ -110,6 +110,33 @@ class CompressAll(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.root, "x", "y", "b.small.epub")))
 
 
+class RestrictedPdf(unittest.TestCase):
+    """Opens without a password, but copying and editing are forbidden."""
+
+    def test_compress_keeps_the_restrictions(self):
+        try:
+            import pikepdf
+        except ImportError:
+            self.skipTest("needs pikepdf")
+        for revision in (3, 6):
+            with tempfile.TemporaryDirectory() as temp:
+                source, small = os.path.join(temp, "a.pdf"), os.path.join(temp, "b.pdf")
+                with pikepdf.new() as pdf:
+                    pdf.add_blank_page()
+                    pdf.pages[0].Contents = pdf.make_stream(b"0 0 m 10 10 l S\n" * 4000)
+                    pdf.save(source, compress_streams=False, encryption=pikepdf.Encryption(
+                        owner="owner", user="", R=revision, aes=revision >= 4, metadata=revision >= 4,
+                        allow=pikepdf.Permissions(extract=False, modify_other=False)))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = booktools.main(["compress", source, "-o", small, "--no-config"])
+                self.assertEqual(code, 0, out.getvalue())
+                with pikepdf.open(small) as result:
+                    self.assertTrue(result.is_encrypted)
+                    self.assertFalse(result.allow.extract)
+                    self.assertFalse(result.allow.modify_other)
+
+
 class CryptographyMissing(unittest.TestCase):
     def run_main(self, error):
         def command(_argv):

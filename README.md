@@ -315,6 +315,8 @@ python booktools.py compress scan.pdf --quality 70 --max-side 1600
 python booktools.py compress locked.pdf -p "my password" -o small
 ```
 
+A PDF that opens without a password but forbids copying or editing is compressed too, and keeps those restrictions.
+
 **Compress everything and replace the originals**
 
 ```
@@ -322,7 +324,7 @@ python booktools.py compress my_folder --all --dry-run        # first see what w
 python booktools.py compress my_folder --all                  # lists the files, asks once, then replaces
 ```
 
-`--all` covers the folder (default: the current one) and all its sub-folders. Answer `y` to go ahead; Enter or `n` changes nothing. There is **no backup**, and above level `safe` pictures lose quality for good. A file is replaced only when the new one is smaller and passes the checks. Signed and locked PDFs, hidden folders, links (shortcuts) inside folders and `name.small` copies are left alone.
+`--all` covers the folder (default: the current one) and all its sub-folders. Answer `y` to go ahead; Enter or `n` changes nothing. There is **no backup**, and above level `safe` pictures lose quality for good. A file is replaced only when the new one is smaller and passes the checks. Signed PDFs, PDFs that need a password (unless you give it with `-p`), hidden folders, links (shortcuts) inside folders and `name.small` copies are left alone.
 
 | Option | What it does |
 |---|---|
@@ -333,7 +335,7 @@ python booktools.py compress my_folder --all                  # lists the files,
 | `--overwrite` | Replace the originals, after asking once. |
 | `-y`, `-n` | Answer that question in advance. `answer = yes` in the settings file is not enough to replace files. |
 | `-o`, `--output FOLDER` | Where the small copies go (not with `--overwrite` or `--all`). |
-| `-p`, `--password` | Password of a locked PDF. |
+| `-p`, `--password` | Password of a PDF that needs one to open. The copy keeps it. |
 | `--dry-run`, `--ignore PATTERN` | Preview, and names to leave out. |
 
 ### `strip-exif`: remove GPS and other hidden details

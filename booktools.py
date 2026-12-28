@@ -9279,8 +9279,10 @@ replace the numbers of the level.
 Pictures need Pillow (pip install pillow); without it only the lossless part is done.
 PDFs need pikepdf (pip install pikepdf). EPUBs need nothing.
 
-What it does not touch: locked PDFs (use unlock-pdfs first, or give the password with -p),
-text, fonts, links, bookmarks, the table of contents. Pictures with transparency masks,
+PDFs that open without a password but restrict copying or editing are compressed, and keep the
+same restrictions. One that needs a password to open needs -p, and keeps that password.
+
+What it does not touch: text, fonts, links, bookmarks, the table of contents. Pictures with transparency masks,
 CMYK or special colour spaces are left as they are. Every result is re-opened and checked
 (page count for PDFs; links and file list for EPUBs) and thrown away if anything looks wrong.
 
@@ -9562,6 +9564,7 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg, strip=Fa
     for password in [""] + list(passwords or []):
         try:
             pdf = pikepdf.open(src, password=password)
+            opened_with = password
             break
         except pikepdf.PasswordError:
             continue
@@ -9575,8 +9578,10 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg, strip=Fa
     note_old_leftovers(os.path.dirname(os.path.abspath(dst)))
     try:
         with pdf:
-            if pdf.is_encrypted:
-                raise CompressError("has restrictions or a password: remove them first with unlock-pdfs")
+            # Many PDFs open without a password but carry restrictions (no copying, no editing), which are stored
+            # as encryption. The small copy keeps them, and any password, exactly as they were.
+            locked = pdf.is_encrypted
+            allowed = pdf.allow if locked else None
             pages = len(pdf.pages)
             if quality is not None:
                 for obj in pdf.objects:
@@ -9592,9 +9597,12 @@ def compress_pdf(src, dst, passwords, quality, max_side, flate_to_jpeg, strip=Fa
             except Exception:
                 pass
             pdf.save(tmp, compress_streams=True, recompress_flate=True,
-                     object_stream_mode=pikepdf.ObjectStreamMode.generate)
+                     object_stream_mode=pikepdf.ObjectStreamMode.generate,
+                     **({"encryption": True} if locked else {}))
         try:
-            with pikepdf.open(tmp) as check:
+            with pikepdf.open(tmp, password=opened_with) as check:
+                if check.is_encrypted != locked or (locked and check.allow != allowed):
+                    raise CompressError("the small copy would not keep the same restrictions, so it was not kept")
                 if len(check.pages) != pages:
                     raise CompressError("the small copy has a different number of pages, so it was not kept")
         except pikepdf.PdfError as exc:
@@ -9675,13 +9683,15 @@ def _strip_pdf_picture(obj):
     return changed
 
 
-def pdf_is_signed(path):
+def pdf_is_signed(path, passwords=()):
     """Does the PDF carry a digital signature? Saving it again would break the signature."""
     try:
-        with pikepdf.open(path) as pdf:
-            return bool(int(pdf.Root.AcroForm.SigFlags) & 1)
-    except Exception:           # no form at all, locked or unreadable: compress_pdf reports the last two itself
-        return False
+        for password in [""] + list(passwords or []):
+            with contextlib.suppress(pikepdf.PasswordError), pikepdf.open(path, password=password) as pdf:
+                return bool(int(pdf.Root.AcroForm.SigFlags) & 1)
+    except Exception:           # no form at all or unreadable: compress_pdf reports the last one itself
+        pass
+    return False
 
 
 def confirm_overwrite(targets, mode):
@@ -9820,7 +9830,7 @@ def compress_main(argv=None):
             used.add(os.path.normcase(os.path.abspath(final)))
             target = os.path.join(scratch, os.path.basename(final)) if scratch else final
             try:
-                if overwrite and kind == "pdf" and pdf_is_signed(path):
+                if overwrite and kind == "pdf" and pdf_is_signed(path, args.password):
                     print(f"{path}: has a digital signature, which compressing would break. Left as it is")
                     continue
                 if overwrite and not scratch:
@@ -11958,8 +11968,8 @@ def metadata_one(path, kind, changes, args, mode, count):
         info = pdf_details(reader)
         rows = pdf_rows(info)
         if locked and changing:
-            raise EditError("the PDF is locked, and changing a copy would lose the lock; "
-                            "remove it first with unlock-pdfs")
+            raise EditError("this PDF has restrictions or a password, which changing it would remove; make an unlocked "
+                            "copy first with unlock-pdfs (no password is needed if it opens without one)")
     if not changing:
         print(f"{path}")
         width = max(len(label) for label, _ in rows)
@@ -12734,8 +12744,8 @@ def reorder_main(argv=None):
         else:
             reader, locked = open_pdf_reader(path, args.password or [])
             if locked and not (args.show):
-                raise EditError("the PDF is locked, and a rearranged copy would lose the lock; remove it first "
-                                "with unlock-pdfs")
+                raise EditError("this PDF has restrictions or a password, which rearranging would remove; make an "
+                                "unlocked copy first with unlock-pdfs (no password is needed if it opens without one)")
             forest = pdf_forest(reader, args.pages)
             show = lambda n: f"page {n.target + 1}"   # noqa: E731
             if getattr(pdf_forest, "dropped", 0) and not args.pages:
