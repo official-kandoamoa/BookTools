@@ -3602,6 +3602,120 @@ def install_calibre_package():
     return 0
 
 
+BLANK_MAX_SIDE = 64     # pixels; a single-colour picture this small is a fragment of a PDF's artwork, not a picture
+
+
+def _is_blank_picture(data):
+    """Tiny and all one colour (or wholly see-through): the "dots" that open as a gray square."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(data)) as picture:
+            if max(picture.size) > BLANK_MAX_SIDE or getattr(picture, "n_frames", 1) > 1:
+                return False
+            rgba = picture.convert("RGBA")
+    except Exception:
+        return False
+    if rgba.getextrema()[3][1] <= 8:
+        return True
+    return all(high - low <= 8 for low, high in rgba.getextrema())
+
+
+def remove_blank_pictures(path):
+    """Take the tiny single-colour pictures out of the EPUB at `path`. How many went; None without Pillow."""
+    if importlib.util.find_spec("PIL") is None:
+        return None
+    with zipfile.ZipFile(path) as book:
+        names = book.namelist()
+        blank = {n for n in names if n.lower().endswith((".png", ".jpg", ".jpeg", ".gif"))
+                 and book.getinfo(n).file_size < 100_000 and _is_blank_picture(book.read(n))}
+        if not blank:
+            return 0
+        texts = {}
+        for name in names:
+            if name.lower().endswith((".html", ".xhtml", ".htm", ".opf", ".css", ".ncx", ".svg")):
+                try:
+                    texts[name] = book.read(name).decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+
+    def target(holder, link):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(holder), unquote(link.split("#")[0])))
+
+    # a picture named as the cover stays, however plain it is
+    for name, text in texts.items():
+        if name.lower().endswith(".opf"):
+            cover = re.search(r'<meta\b[^>]*name="cover"[^>]*content="([^"]*)"', text) \
+                or re.search(r'<meta\b[^>]*content="([^"]*)"[^>]*name="cover"', text)
+            for item in re.findall(r"<item\b[^>]*>", text):
+                href = re.search(r'\bhref="([^"]*)"', item)
+                if href and ("cover-image" in item or (cover and f'id="{cover.group(1)}"' in item)):
+                    blank.discard(target(name, href.group(1)))
+
+    changed = {}
+    for name, text in texts.items():
+        if not name.lower().endswith((".html", ".xhtml", ".htm")):
+            continue
+
+        def drop(match, name=name):
+            link = re.search(r'\bsrc\s*=\s*(["\'])(.*?)\1', match.group(0))
+            return "\x00" if link and target(name, link.group(2)) in blank else match.group(0)
+
+        new = re.sub(r"<img\b[^>]*?/?>(?:\s*</img>)?", drop, text)
+        if "\x00" not in new:
+            continue
+        # a paragraph that held nothing else goes too; anchors in it stay, the contents page may point at them
+        new = re.sub(r"<(p|div)\b(?![^>]*\bid=)[^>]*>((?:\s|\x00|<a\b[^>]*/>|<a\b[^>]*>\s*</a>)*)</\1>",
+                     lambda m: m.group(2) if "\x00" in m.group(2) else m.group(0), new)
+        changed[name] = new.replace("\x00", "")
+
+    # only delete a file that nothing mentions any more
+    left = dict(texts, **changed)
+    gone = set()
+    for picture in blank:
+        base = posixpath.basename(picture)
+        mentions = (base, quote(base))
+        if not any(m in text for name, text in left.items() if not name.lower().endswith(".opf") for m in mentions):
+            gone.add(picture)
+    for name, text in left.items():
+        if name.lower().endswith(".opf"):
+            def unlist(match, name=name):
+                href = re.search(r'\bhref="([^"]*)"', match.group(0))
+                return "" if href and target(name, href.group(1)) in gone else match.group(0)
+            changed[name] = re.sub(r"<item\b[^>]*?/>\s*", unlist, text)
+    if not gone and all(changed[n] == texts[n] for n in changed):
+        return 0
+
+    fd, temp = tempfile.mkstemp(prefix=".blank-", suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(path) as book, zipfile.ZipFile(temp, "w") as out:
+            for info in book.infolist():            # same order and compression, so "mimetype" stays first
+                if info.filename in gone:
+                    continue
+                data = changed[info.filename].encode("utf-8") if info.filename in changed else book.read(info)
+                out.writestr(info, data)
+        with contextlib.suppress(OSError):
+            shutil.copymode(path, temp)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(temp)
+    return len(gone)
+
+
+def clean_converted_epub(path):
+    """After a PDF conversion: remove blank pictures and say so. Never makes a good conversion fail."""
+    try:
+        count = remove_blank_pictures(path)
+    except Exception as exc:
+        warn(f"could not look for blank pictures ({type(exc).__name__}: {exc}); the book is as Calibre made it")
+        return
+    if count is None:
+        warn(f"Pillow is not installed, so blank pictures (dots) were not removed ({pip_command('pillow')})")
+    elif count:
+        print(f"  Removed {count} tiny blank picture{'s' if count != 1 else ''} left over from the PDF")
+
+
 def convert_book(tool, book, target, args, work, timeout):
     """Convert (or only repair) one book into `target`. None on success, otherwise (reason, details)."""
     source, reason = convert_prepare(book, work, timeout, args)
@@ -3618,7 +3732,11 @@ def convert_book(tool, book, target, args, work, timeout):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(target))
         return None
-    return convert_one(tool, source, target, args.to, work, timeout, args.extra, not args.no_heuristics)
+    problem = convert_one(tool, source, target, args.to, work, timeout, args.extra, not args.no_heuristics)
+    if not problem and args.to == "epub" and (book.suffix.lower() == ".pdf" or args.fix) \
+            and not args.keep_blank_pictures:
+        clean_converted_epub(target)
+    return problem
 
 
 def convert_single(args, parser):
@@ -3802,6 +3920,8 @@ def build_convert_parser():
     parser.add_argument("--fix", action="store_true", help="repair PDF and TXT files first (works on copies)")
     parser.add_argument("--ocr", action="store_true", help="read the text of scanned PDF pages")
     parser.add_argument("--ocr-lang", default="eng", metavar="CODE", help="OCR language, such as eng or hin+eng")
+    parser.add_argument("--keep-blank-pictures", action="store_true",
+                        help="keep tiny single-colour pictures (dots) that PDFs leave in an EPUB")
     parser.add_argument("--no-heuristics", action="store_true",
                         help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
@@ -4155,6 +4275,8 @@ def build_pdf2epub_parser():
     parser.add_argument("-a", "--author", help="author of the book")
     parser.add_argument("--chapter", default=PDF2EPUB_CHAPTER, metavar="REGEX",
                         help="what a chapter heading line looks like (no single quotes)")
+    parser.add_argument("--keep-blank-pictures", action="store_true",
+                        help="keep tiny single-colour pictures (dots) that PDFs leave in an EPUB")
     parser.add_argument("--heuristics", action="store_true",
                         help="Calibre's extra clean-up of the text (much slower)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
@@ -4246,6 +4368,8 @@ def pdf2epub_whole(args, source, output, calibre):
             print(f"error: {reason or 'the result is damaged'}. For a very big PDF, try --pages 500",
                   file=sys.stderr)
             return 1
+        if not args.keep_blank_pictures:
+            clean_converted_epub(result)
         os.replace(result, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     return 0
@@ -4316,6 +4440,8 @@ def pdf2epub_run(args, source, output, calibre):
     finally:
         for book in books:
             book.zf.close()
+    if not args.keep_blank_pictures:
+        clean_converted_epub(partial)
     os.replace(partial, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     if not args.keep_pieces:
@@ -9802,6 +9928,8 @@ def build_compress_parser():
     add_answer_options(parser)
     parser.add_argument("paths", nargs="*", metavar="PATH",
                         help="EPUB or PDF files, or folders (default: the current folder)")
+    parser.add_argument("--remove-blank-pictures", action="store_true",
+                        help="EPUB: also remove tiny single-colour pictures (the dots some PDF conversions leave)")
     parser.add_argument("--all", action="store_true", dest="compress_all",
                         help="every EPUB and PDF in the folder and all its sub-folders, replacing the originals "
                              "after asking once (the same as --recursive --overwrite)")
@@ -9941,9 +10069,15 @@ def compress_main(argv=None):
                 print(f"{path}: could not be compressed ({type(exc).__name__}: {exc}). The original was not changed")
                 failed += 1
                 continue
+            blank = 0
+            if args.remove_blank_pictures and kind == "epub":
+                try:
+                    blank = remove_blank_pictures(target) or 0
+                except Exception as exc:
+                    print(f"{path}: blank pictures were not removed ({type(exc).__name__}: {exc})")
             after = os.path.getsize(target)
             total_before += before
-            if after >= before and not done["stripped"]:
+            if after >= before and not done["stripped"] and not blank:
                 os.remove(target)
                 total_after += before
                 left = "left as it is" if overwrite else "no new file"
@@ -9966,6 +10100,8 @@ def compress_main(argv=None):
                       if done.get("junk", 0) - done.get("unsafe", 0) else "")
             extra += (f", {done['unsafe']} entr{'y' if done['unsafe'] == 1 else 'ies'} with a path that climbs out of "
                       f"the book left out" if done.get("unsafe") else "")
+            if blank:
+                extra += f", {blank} blank picture{'s' if blank != 1 else ''} removed"
             if done["stripped"]:
                 extra += f", hidden details removed from {done['stripped']} picture{'s' if done['stripped'] != 1 else ''}"
             percent = round(100 * (before - after) / before)
