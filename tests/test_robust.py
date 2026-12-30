@@ -246,6 +246,65 @@ class UnlockAll(unittest.TestCase):
         self.assertTrue(self.locked(self.restricted))
 
 
+class BlankPictures(unittest.TestCase):
+    """The tiny gray squares a PDF conversion leaves behind, shown by readers as dots."""
+
+    def setUp(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("needs Pillow")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = os.path.join(temp.name, "a.epub")
+
+        def png(size, colour):
+            out = io.BytesIO()
+            Image.new("RGB", size, colour).save(out, "PNG")
+            return out.getvalue()
+        noisy = Image.new("L", (16, 16))
+        noisy.putdata(list(range(256)))
+        detail = io.BytesIO()
+        noisy.save(detail, "PNG")
+        names = ["dot.png", "big.png", "glyph.png", "cover.png"]
+        manifest = "".join(f'<item id="{n[:-4]}" href="img/{n}" media-type="image/png"/>' for n in names)
+        page = ('<html><body><p class="c"><a id="p1"></a><img src="../img/dot.png" alt=""/></p>'
+                '<p><img src="../img/dot.png"/></p><p>Text <img src="../img/glyph.png"/> here</p>'
+                '<p><img src="../img/big.png"/></p><img src="../img/cover.png"/></body></html>')
+        with zipfile.ZipFile(self.path, "w") as book:
+            book.writestr("mimetype", "application/epub+zip")
+            book.writestr("content.opf", '<package><metadata><meta name="cover" content="cover"/></metadata>'
+                                         f"<manifest>{manifest}</manifest></package>")
+            book.writestr("text/1.xhtml", page)
+            book.writestr("img/dot.png", png((4, 4), (190, 190, 190)))
+            book.writestr("img/big.png", png((300, 300), (190, 190, 190)))
+            book.writestr("img/glyph.png", detail.getvalue())
+            book.writestr("img/cover.png", png((8, 8), (0, 0, 0)))
+
+    def test_only_the_tiny_flat_ones_go(self):
+        self.assertEqual(booktools.remove_blank_pictures(self.path), 1)
+        with zipfile.ZipFile(self.path) as book:
+            self.assertEqual(book.namelist()[0], "mimetype")
+            self.assertNotIn("img/dot.png", book.namelist())
+            for kept in ("img/big.png", "img/glyph.png", "img/cover.png"):
+                self.assertIn(kept, book.namelist())
+            page, opf = book.read("text/1.xhtml").decode(), book.read("content.opf").decode()
+        self.assertNotIn("dot.png", page + opf)
+        self.assertIn('<a id="p1"></a>', page)                  # the contents page may point here
+        self.assertNotIn("<p></p>", page)
+        self.assertEqual(booktools.remove_blank_pictures(self.path), 0)
+
+    def test_compress_cleans_an_existing_book(self):
+        out = io.StringIO()
+        small = self.path + ".out.epub"
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = booktools.main(["compress", self.path, "--level", "safe", "--remove-blank-pictures",
+                                   "-o", small, "--no-config"])
+        self.assertEqual(code, 0, out.getvalue())
+        with zipfile.ZipFile(small) as book:
+            self.assertNotIn("img/dot.png", book.namelist())
+
+
 class CryptographyMissing(unittest.TestCase):
     def run_main(self, error):
         def command(_argv):

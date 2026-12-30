@@ -161,6 +161,12 @@ python booktools.py convert notes.txt -t epub -- --authors "Jane Doe"
 - **Batch results** go to `converted-FROM-to-TO`. Two books with the same name, such as `a.pdf` and `a.txt`, both get their format added to the name.
 - **Limits:** PDF is hard to convert, so columns, tables and page headers may come out badly. A scanned PDF turned into an ebook keeps only the text. TXT output has no pictures. A TXT file that is not UTF-8 or UTF-16 is read as Windows-1252, which can be wrong for other languages.
 
+**Dots that open as a gray square:** PDFs often build shading and decorations from tiny picture fragments. `convert` (PDF to EPUB) and `pdf2epub` now remove single-colour pictures of 64 pixels or less; `--keep-blank-pictures` keeps them. For a book you already converted, no need to convert again:
+
+```
+python booktools.py compress book.epub --level safe --remove-blank-pictures
+```
+
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
 
@@ -342,6 +348,7 @@ python booktools.py compress my_folder --all                  # lists the files,
 |---|---|
 | `--level safe\|balanced\|strong` | How much to squeeze (default `balanced`). |
 | `--quality 1-95` / `--max-side PIXELS` | Your own picture quality and size. |
+| `--remove-blank-pictures` | EPUB: remove the tiny single-colour pictures (dots) left by some PDF conversions. |
 | `--all` | Same as `-r --overwrite`. |
 | `-r`, `--recursive` | Include sub-folders. |
 | `--overwrite` | Replace the originals, after asking once. |
