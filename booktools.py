@@ -2804,7 +2804,7 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", fold
             # Optional outline entry for the collage page
             if bookmarks == "files":
                 try:
-                    writer.add_outline_item("Cover", 0)
+                    writer.add_outline_item(title="Cover", page_number=0)
                 except Exception:
                     pass
     for s in sources:
@@ -16115,7 +16115,11 @@ def edit_pdf_order(src, dst, reader, original, forest, pages_mode):
 def _write_outline(writer, forest, page_map, starts=None, parent=None):
     for node in forest:
         page = starts[node.id] if starts is not None else page_map(node.target)
-        item = writer.add_outline_item(node.title or "(untitled)", page, parent=parent)
+        item = writer.add_outline_item(
+            title=node.title or "(untitled)",
+            page_number=page,
+            parent=parent,
+        )
         _write_outline(writer, node.children, page_map, starts, item)
 
 
