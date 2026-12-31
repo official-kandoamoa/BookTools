@@ -2054,6 +2054,8 @@ class Merger:
         return out
 
     def build_metadata(self):
+        import datetime as _dt
+
         books = self.books
         meta = {"title": self.title or merged_title(self.titles, self.folder_name)}
         meta["description"] = (self.description if self.description is not None   # -d "" means: none at all
@@ -2069,9 +2071,9 @@ class Merger:
                         + [meta["title"], "|".join(p.name for p in meta["creators"]), meta["description"] or "",
                            str(self.cover_book), str(self.flat_toc)])
         meta["identifier"] = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, "epub-merge:" + seed))
-        stamp = datetime.datetime.now(datetime.timezone.utc)
+        stamp = _dt.datetime.now(_dt.timezone.utc)
         if os.environ.get("SOURCE_DATE_EPOCH", "").isdigit():       # reproducible builds
-            stamp = datetime.datetime.fromtimestamp(int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc)
+            stamp = _dt.datetime.fromtimestamp(int(os.environ["SOURCE_DATE_EPOCH"]), _dt.timezone.utc)
         stamp = stamp.replace(microsecond=0)
         meta["modified"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
         meta["zip_time"] = max(stamp.timetuple()[:6], (1980, 1, 1, 0, 0, 0))   # zip cannot go before 1980
