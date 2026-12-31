@@ -305,6 +305,72 @@ class BlankPictures(unittest.TestCase):
             self.assertNotIn("img/dot.png", book.namelist())
 
 
+class CombinedCover(unittest.TestCase):
+    """merge --cover all: every book's cover side by side."""
+
+    def setUp(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("needs Pillow")
+        self.Image = Image
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = temp.name
+
+    def book(self, name, colour=None):
+        path = os.path.join(self.dir, name)
+        cover = '<item id="c" href="c.png" media-type="image/png" properties="cover-image"/>' if colour else ""
+        with zipfile.ZipFile(path, "w") as out:
+            out.writestr("mimetype", "application/epub+zip")
+            out.writestr("META-INF/container.xml",
+                         '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                         '<rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+            out.writestr("p.opf", '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                         f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{name}</dc:title></metadata>'
+                         f'<manifest><item id="t" href="t.xhtml" media-type="application/xhtml+xml"/>{cover}</manifest>'
+                         '<spine><itemref idref="t"/></spine></package>')
+            out.writestr("t.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head>'
+                                    '<body><p>text</p></body></html>')
+            if colour:
+                picture = io.BytesIO()
+                self.Image.new("RGB", (100, 150), colour).save(picture, "PNG")
+                out.writestr("c.png", picture.getvalue())
+        return path
+
+    def merge(self, books, *options):
+        output, out = os.path.join(self.dir, "m.epub"), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = booktools.main(["merge", *books, "-o", output, "--force", "--no-config", *options])
+        self.assertEqual(code, 0, out.getvalue())
+        return zipfile.ZipFile(output), out.getvalue()
+
+    def test_all_covers_side_by_side(self):
+        books = [self.book("1.epub", "red"), self.book("2.epub"), self.book("3.epub", "blue")]
+        with self.merge(books, "--cover", "all")[0] as merged:
+            sheet = self.Image.open(io.BytesIO(merged.read("OEBPS/__merge_cover_all.jpg"))).convert("RGB")
+            opf = merged.read("OEBPS/content.opf").decode()
+        self.assertGreater(sheet.width, sheet.height)
+        left, right = sheet.getpixel((sheet.width // 4, sheet.height // 2)), \
+            sheet.getpixel((sheet.width * 3 // 4, sheet.height // 2))
+        self.assertTrue(left[0] > 200 > left[2] and right[2] > 200 > right[0], (left, right))
+        self.assertIn('name="cover" content="merge-cover-all"', opf)
+        self.assertEqual(opf.count('properties="cover-image"'), 1)
+        self.assertLess(opf.index('idref="merge-cover-all-page"'), opf.index("idref=", opf.index("<spine") + 80))
+
+    def test_one_cover_is_not_a_collage(self):
+        merged, text = self.merge([self.book("1.epub", "red"), self.book("2.epub")], "--cover", "all")
+        with merged:
+            self.assertNotIn("OEBPS/__merge_cover_all.jpg", merged.namelist())
+        self.assertIn("fewer than two", text)
+
+    def test_many_covers_stay_within_limits(self):
+        pictures = [self.Image.new("RGB", (100, 150), "red")] * 100
+        for columns in (0, 100, 1):
+            sheet = self.Image.open(io.BytesIO(booktools.make_collage(pictures, columns)))
+            self.assertLessEqual(max(sheet.size), 4100, (columns, sheet.size))
+
+
 class CryptographyMissing(unittest.TestCase):
     def run_main(self, error):
         def command(_argv):

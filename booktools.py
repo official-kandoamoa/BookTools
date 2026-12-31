@@ -84,6 +84,7 @@ import glob
 import hashlib
 import html
 import io
+import math
 import json
 import logging
 import html.entities as html_entities
@@ -1698,6 +1699,8 @@ class Merger:
         self.title = title
         self.author = author
         self.cover_book = cover_book
+        self.collage = self.collage_page = None     # --cover all
+        self.cover_columns = 0
         self.flat_toc = flat_toc
         self.description = description
         self.version = "3.0" if any(b.version.startswith("3") for b in books) else "2.0"
@@ -1877,8 +1880,39 @@ class Merger:
         return posixpath.basename(new)
 
     # 3) The cover of the merged book: the preferred book's cover if it has one, otherwise the first book's.
+    def build_collage(self):
+        """--cover all: (manifest id, file name, JPEG bytes) of every book's cover side by side, or None when
+        fewer than two covers can be read."""
+        pictures, left_out = [], []
+        for b in self.books:
+            cid = b.cover_id()
+            if not cid:
+                left_out.append(b.index)
+                continue
+            try:
+                fixed = self.fixed_images.get((b.index, cid))
+                pictures.append(cover_picture(fixed[0] if fixed else b.data(b.items[cid])))
+            except Exception:                   # SVG, damaged, or a kind Pillow cannot read
+                left_out.append(b.index)
+        if len(pictures) < 2:
+            print("note: fewer than two books have a cover picture that can be read, so one ordinary cover "
+                  "is used", file=sys.stderr)
+            return None
+        if left_out:
+            listed = ", ".join(map(str, left_out[:10])) + (" ..." if len(left_out) > 10 else "")
+            print(f"note: no usable cover in book {listed}; left out of the combined cover", file=sys.stderr)
+        print(f"  Combined cover made from {len(pictures)} covers", flush=True)
+        return (reserve_id(self.used, "merge-cover-all"), "__merge_cover_all.jpg",
+                make_collage(pictures, self.cover_columns, self.jpg_quality))
+
     def choose_cover(self):
-        preferred = self.books[self.cover_book - 1]
+        number = self.cover_book
+        if number == "all":
+            self.collage = self.build_collage()
+            if self.collage:
+                return None
+            number = 1
+        preferred = self.books[number - 1]
         for b in [preferred] + [x for x in self.books if x is not preferred]:
             cover = b.cover_id()
             if cover:
@@ -1922,6 +1956,17 @@ class Merger:
     #    opens with its own cover keeps that cover first and gets the description right after it.
     def build_manifest_and_spine(self):
         entries, spine, href_of = [], [], {}
+        if self.collage:
+            picture_id, picture_name, _data = self.collage
+            page_id = reserve_id(self.used, "merge-cover-all-page")
+            first = self.books[0]
+            self.collage_page = ("__merge_cover_all.xhtml", make_cover_page(
+                picture_name, self.title or merged_title(self.titles, self.folder_name), first.words.cover,
+                first.lang, self.epub3))
+            entries.append(manifest_entry(picture_id, picture_name, "image/jpeg",
+                                          "cover-image" if self.epub3 else ""))
+            entries.append(manifest_entry(page_id, self.collage_page[0], XHTML_TYPE))
+            spine.append({"idref": page_id, "linear": "yes", "properties": ""})
         for b in self.books:
             generated = []
             for page in (self.cover_pages.get(b.index), self.desc_pages.get(b.index),
@@ -2053,6 +2098,8 @@ class Merger:
             opf.append(f'    <meta property="dcterms:modified">{meta["modified"]}</meta>')
         if self.cover_key:
             opf.append(f"    <meta name=\"cover\" content={quoteattr(self.id_map[self.cover_key])}/>")
+        elif self.collage:
+            opf.append(f"    <meta name=\"cover\" content={quoteattr(self.collage[0])}/>")
         opf += ["  </metadata>", "  <manifest>", f'    <item id="ncx" href="toc.ncx" media-type="{NCX_TYPE}"/>']
         if self.epub3:
             opf.append('    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>')
@@ -2135,6 +2182,9 @@ class Merger:
                     put("OEBPS/nav.xhtml", render_nav(meta["title"], meta["languages"][0],
                                                       labels_for(meta["languages"][0]).contents, toc), deflate)
                 written = set()
+                if self.collage:
+                    put("OEBPS/" + self.collage[1], self.collage[2], zipfile.ZIP_STORED)
+                    put("OEBPS/" + self.collage_page[0], self.collage_page[1], deflate)
                 for b in self.books:
                     for item in b.items.values():
                         new_path = self.path_map.get((b.index, item.path))
@@ -2190,10 +2240,64 @@ class Merger:
                   f"they were left as they are", file=sys.stderr)
 
 
+def cover_choice_argument(text):
+    """--cover: the number of one book, or "all" for every cover side by side."""
+    if text.strip().lower() == "all":
+        return "all"
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is neither a book number nor 'all'") from None
+
+
+def make_collage(pictures, columns=0, quality=90):
+    """One JPEG showing all `pictures` (opened Pillow images) side by side, wrapping into rows.
+    `columns` 0 picks them: up to three covers in one row, more in a roughly square grid."""
+    from PIL import Image, ImageOps
+    count = len(pictures)
+    columns = min(columns or (count if count <= 3 else math.ceil(math.sqrt(count))), count)
+    rows = math.ceil(count / columns)
+    cell = min(800, max(200, 1600 // columns))
+    # no side longer than 4000 pixels, or e-readers struggle
+    cell = max(8, min(cell, int(4000 / (columns * 1.02)) - 2, int(4000 / (rows * 1.52)) - 2))
+    high, gap = cell * 3 // 2, max(2, cell // 50)
+    width = columns * cell + (columns + 1) * gap
+    sheet = Image.new("RGB", (width, rows * high + (rows + 1) * gap), "white")
+    for number, picture in enumerate(pictures):
+        row, column = divmod(number, columns)
+        in_row = min(columns, count - row * columns)
+        left = (width - in_row * cell - (in_row - 1) * gap) // 2       # a short last row is centred
+        small = ImageOps.contain(picture, (cell, high), Image.LANCZOS)   # whole cover, never cropped
+        sheet.paste(small, (left + column * (cell + gap) + (cell - small.width) // 2,
+                            gap + row * (high + gap) + (high - small.height) // 2))
+    out = io.BytesIO()
+    sheet.save(out, "JPEG", quality=quality, optimize=True)
+    return out.getvalue()
+
+
+def cover_picture(data):
+    """A cover's bytes as a small RGB Pillow image (see-through parts become white)."""
+    from PIL import Image, ImageOps
+    try:
+        picture = Image.open(io.BytesIO(data))
+        picture.load()
+    except Exception:
+        if sniff_image(data) != "webp":
+            raise
+        picture = Image.open(io.BytesIO(convert_to_png(data, "webp")))    # Pillow without WebP: dwebp
+    picture = ImageOps.exif_transpose(picture).convert("RGBA")
+    picture.thumbnail((800, 1200), Image.LANCZOS)           # keeps memory low with hundreds of books
+    flat = Image.new("RGB", picture.size, "white")
+    flat.paste(picture, mask=picture.getchannel("A"))
+    return flat
+
+
 def merge_epubs(books, output, title=None, author=None, cover_book=1, flat_toc=False, description=None,
-                folder_name=None, convert_images="ask", cover_format="png", jpg_quality=90):
-    Merger(books, title, author, cover_book, flat_toc, description, folder_name,
-           convert_images, cover_format, jpg_quality).run(output)
+                folder_name=None, convert_images="ask", cover_format="png", jpg_quality=90, cover_columns=0):
+    merger = Merger(books, title, author, cover_book, flat_toc, description, folder_name,
+                    convert_images, cover_format, jpg_quality)
+    merger.cover_columns = cover_columns
+    merger.run(output)
 
 
 # --------------------------------------------------------------------------- command line
@@ -2306,8 +2410,11 @@ def build_merge_epubs_parser():
     parser.add_argument("-a", "--author", help="author of the merged book (default: the authors of the inputs)")
     parser.add_argument("-d", "--description",
                         help="description of the merged book (default: the descriptions of the inputs)")
-    parser.add_argument("--cover", type=int, default=1, metavar="N",
-                        help="use the cover of the N-th book (default: 1)")
+    parser.add_argument("--cover", type=cover_choice_argument, default=1, metavar="N|all",
+                        help="use the cover of the N-th book (default: 1), or 'all': every cover side by side "
+                             "in one picture (needs Pillow)")
+    parser.add_argument("--cover-columns", type=int, default=0, metavar="N",
+                        help="with --cover all: covers per row (default: automatic; a large number = one row)")
     parser.add_argument("--flat-toc", "--flat", "--no-nesting", dest="flat_toc", action="store_true",
                         help="no nesting: list all chapters of all books on one level instead of one entry per "
                              "book, so a single extra chapter sits among the others "
@@ -2359,7 +2466,11 @@ def merge_epubs_run(args, parser):
     stop = announce_files(inputs, expanded, args)
     if stop is not None:
         return stop
-    if not 1 <= args.cover <= len(inputs):
+    if args.cover == "all" and importlib.util.find_spec("PIL") is None:
+        parser.error(f"--cover all needs Pillow: {pip_command('pillow')}")
+    if args.cover_columns < 0:
+        parser.error("--cover-columns cannot be negative")
+    if args.cover != "all" and not 1 <= args.cover <= len(inputs):
         parser.error(f"--cover must be a number from 1 to {len(inputs)}")
     if any(same_file(output, f) for f in inputs):
         parser.error("the output file would overwrite one of the input books - choose another name with -o")
@@ -2382,7 +2493,8 @@ def merge_epubs_run(args, parser):
             for warning in b.warnings:
                 print(f"     warning: {warning}", file=sys.stderr, flush=True)
         merge_epubs(books, output, args.title, args.author, args.cover, args.flat_toc, args.description,
-                    folder_name_of(inputs, expanded), convert_images, args.cover_format, args.jpg_quality)
+                    folder_name_of(inputs, expanded), convert_images, args.cover_format, args.jpg_quality,
+                    args.cover_columns)
     except (EpubError, *ZIP_READ_ERRORS) as exc:
         if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
             exc = f"could not save the merged book: {explain_os_error(exc)}. Nothing was changed"
@@ -2704,7 +2816,7 @@ Examples:
     python booktools.py merge Saga --type pdf               # only the PDFs of a folder that has both kinds
     python booktools.py merge --each-folder Library -y      # every sub-folder becomes its own file
 
-Options that belong to one kind only (EPUB: -d, --cover, --cover-format, --jpg-quality; PDF: -p, --password,
+Options that belong to one kind only (EPUB: -d, --cover, --cover-columns, --cover-format, --jpg-quality; PDF: -p, --password,
 --password-env, --password-file, --no-bookmarks) are refused when the files are of the other kind.
 --flat means "no nesting" for both kinds (a contents list or bookmarks without one entry per file).
 
@@ -2713,6 +2825,7 @@ The older commands merge-epubs and merge-pdfs still work exactly as before.
 
 MERGE_KINDS = {".epub": "epub", ".pdf": "pdf"}
 MERGE_EPUB_ONLY = {"description": "-d/--description", "cover": "--cover", "cover_format": "--cover-format",
+                   "cover_columns": "--cover-columns",
                    "jpg_quality": "--jpg-quality"}
 MERGE_PDF_ONLY = {"password": "-p/--password", "password_env": "--password-env",
                   "password_file": "--password-file", "no_bookmarks": "--no-bookmarks"}
@@ -2742,8 +2855,12 @@ def build_merge_parser():
     parser.add_argument("-a", "--author", help="author of the merged file (default: the authors of the inputs)")
     parser.add_argument("-d", "--description",
                         help="EPUB only: description of the merged book (default: the descriptions of the inputs)")
-    parser.add_argument("--cover", type=int, default=1, metavar="N",
-                        help="EPUB only: use the cover of the N-th book (default: 1)")
+    parser.add_argument("--cover", type=cover_choice_argument, default=1, metavar="N|all",
+                        help="EPUB only: use the cover of the N-th book (default: 1), or 'all': every cover side "
+                             "by side in one picture (needs Pillow)")
+    parser.add_argument("--cover-columns", type=int, default=0, metavar="N",
+                        help="EPUB only, with --cover all: covers per row (default: automatic; a large number = "
+                             "one row)")
     parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
                         help="EPUB only: what WebP/AVIF covers are converted to (default: png)")
     parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
