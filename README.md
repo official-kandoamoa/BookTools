@@ -102,7 +102,7 @@ python booktools.py merge "C:\path\to\folder"
 python booktools.py merge
 ```
 
-If the folder holds both EPUBs and PDFs, `merge` stops and asks you to choose: add `--type epub` or `--type pdf`. EPUBs and PDFs are never mixed in one result. Options that belong to one kind only (EPUB: `-d`, `--cover`, `--cover-format`, `--jpg-quality`; PDF: `-p`, `--password`, `--password-env`, `--password-file`, `--no-bookmarks`) are refused for the other kind.
+If the folder holds both EPUBs and PDFs, `merge` stops and asks you to choose: add `--type epub` or `--type pdf`. EPUBs and PDFs are never mixed in one result. Options that belong to one kind only (EPUB: `-d`, `--cover`, `--cover-columns`, `--cover-format`, `--jpg-quality`; PDF: `-p`, `--password`, `--password-env`, `--password-file`, `--no-bookmarks`) are refused for the other kind.
 
 - The files are put in order by name, with numbers counted as numbers: `Chapter 1`, `Chapter 2`, `Chapter 10`.
 - `--sort name` gives plain alphabetical order instead (`Chapter 1`, `Chapter 10`, `Chapter 2`).
@@ -166,6 +166,16 @@ python booktools.py convert notes.txt -t epub -- --authors "Jane Doe"
 ```
 python booktools.py compress book.epub --level safe --remove-blank-pictures
 ```
+
+### `merge`: one cover from all covers
+**All covers on one cover (EPUB)**
+
+```
+python booktools.py merge my_series --cover all                        # covers side by side, wrapping into rows
+python booktools.py merge my_series --cover all --cover-columns 100    # one single row
+```
+
+The picture becomes the merged book's cover and first page. Up to three covers sit in one row; more make a roughly square grid so each stays visible. Books without a readable cover are left out. Needs Pillow. Not for PDF merging.
 
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
