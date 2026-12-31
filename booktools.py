@@ -29,8 +29,8 @@ Every command has its own help, with all options and examples:
     python booktools.py merge --help
 
 Needs Python 3.8+. A command needs only what it uses:
-    merge          EPUBs: nothing (standard library; Pillow is optional, to convert WebP/AVIF covers, asks first)
-                   PDFs:  pip install pypdf
+    merge          EPUBs: nothing (standard library; Pillow is optional, to convert WebP/AVIF covers, asks first;
+                   required for --cover all). PDFs: pip install pypdf (Pillow + pdftoppm for --cover all)
     convert        Calibre (install); repair and OCR tools for --fix / --ocr (install fixers)
     strip-exif     nothing for pictures; ffmpeg for videos
     fast-epub      nothing for TXT; pdftotext (poppler) for PDF
@@ -123,6 +123,7 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 PROG = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "booktools.py"
+__version__ = "1.0.0"
 
 # The two PDF libraries are only imported when a command needs them, so the EPUB commands work without them.
 PdfReader = PdfWriter = PdfReadError = None
@@ -2554,6 +2555,10 @@ What the merged PDF looks like
     as it is. For one that needs a password give -p (repeat it to try several, in order), --password-env
     VAR or --password-file FILE (one password per line); each file uses the first one that fits.
     The merged file is not encrypted. To remove restrictions from single files, use unlock-pdfs.
+  * Combined cover: --cover all (needs Pillow) takes the first page of each input (or the first page of its
+    page selection), makes a grid of them, and puts that picture as the very first page of the result.
+    Books whose first page cannot be turned into a picture are left out of the grid. --cover-columns and
+    --jpg-quality control the layout and the JPEG quality. A plain --cover N is ignored for PDFs.
 
 Your original files are only read, never modified. An existing output file is only replaced after
 confirmation (or with --force). The output is written to a temporary file first, so a failure never leaves a
@@ -2667,11 +2672,141 @@ def combined_info(sources, title, author, folder_name=None):
     return info
 
 
-def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", folder_name=None):
+def _pdf_page_to_picture(path, page_index, password=None, dpi=100):
+    """Return a Pillow RGB image of one page of a PDF, or None when it cannot be rendered.
+
+    Prefers pdftoppm (poppler). Falls back to the largest embedded image on that page via pikepdf when
+    pdftoppm is missing. page_index is zero-based.
+    """
+    from PIL import Image
+    # 1) pdftoppm: high-quality full-page render
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm:
+        with tempfile.TemporaryDirectory(prefix="booktools-cover-") as tmp:
+            out_base = os.path.join(tmp, "page")
+            cmd = [pdftoppm, "-jpeg", "-r", str(dpi), "-f", str(page_index + 1),
+                   "-l", str(page_index + 1), "-singlefile"]
+            if password:
+                cmd.extend(["-upw", password, "-opw", password])
+            cmd.extend([path, out_base])
+            try:
+                result = subprocess.run(cmd, capture_output=True, timeout=120)
+                jpg = out_base + ".jpg"
+                if result.returncode == 0 and os.path.isfile(jpg):
+                    with open(jpg, "rb") as fh:
+                        data = fh.read()
+                    picture = Image.open(io.BytesIO(data))
+                    picture.load()
+                    return picture.convert("RGB")
+            except (OSError, subprocess.TimeoutExpired, Exception):
+                pass
+    # 2) Largest image on the page (works when the cover is a full-page picture)
+    try:
+        require_pikepdf()
+        open_kw = {"password": password} if password else {}
+        with pikepdf.open(path, **open_kw) as pdf:
+            if page_index >= len(pdf.pages):
+                return None
+            page = pdf.pages[page_index]
+            best, best_area = None, 0
+            for name, obj in (page.get("/Resources") or {}).get("/XObject", {}).items():
+                try:
+                    if obj.get("/Subtype") != "/Image":
+                        continue
+                    w, h = int(obj.get("/Width", 0)), int(obj.get("/Height", 0))
+                    area = w * h
+                    if area <= best_area:
+                        continue
+                    filt = obj.get("/Filter")
+                    if isinstance(filt, pikepdf.Array):
+                        filt = filt[0] if len(filt) == 1 else None
+                    raw = obj.read_raw_bytes() if str(filt) == "/DCTDecode" else obj.read_bytes()
+                    img = Image.open(io.BytesIO(raw))
+                    img.load()
+                    best = img.convert("RGB")
+                    best_area = area
+                except Exception:
+                    continue
+            return best
+    except Exception:
+        return None
+
+
+def pdf_cover_pictures(sources, passwords=None):
+    """Pillow images of the first selected page of each source that can be rendered.
+
+    passwords is a list of candidate passwords (same order as open_source uses). Returns (pictures, left_out
+    indexes).
+    """
+    from PIL import Image
+    pictures, left_out = [], []
+    for s in sources:
+        page = s.pages[0] if s.pages else 0
+        # Try without password first, then the candidates that were used to open the file.
+        candidates = [None]
+        if passwords:
+            candidates.extend(passwords)
+        pic = None
+        for pw in candidates:
+            pic = _pdf_page_to_picture(s.path, page, password=pw)
+            if pic is not None:
+                break
+        if pic is None:
+            left_out.append(s.index)
+        else:
+            # Keep memory reasonable for many books (same limit as EPUB covers)
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            pic.thumbnail((800, 1200), resample)
+            pictures.append(pic)
+    return pictures, left_out
+
+
+def make_cover_page_pdf(collage_jpeg_bytes):
+    """One-page PDF whose only content is the given JPEG (returned as a PdfReader)."""
+    require_pypdf()
+    from PIL import Image
+    img = Image.open(io.BytesIO(collage_jpeg_bytes))
+    img.load()
+    # Pillow can write a single-page PDF directly from an image.
+    buf = io.BytesIO()
+    # Use a reasonable resolution so the page size is sensible (approx A4-ish at 72 dpi for typical collages)
+    img.save(buf, format="PDF", resolution=72.0)
+    buf.seek(0)
+    return PdfReader(buf)
+
+
+def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", folder_name=None,
+               cover_all=False, cover_columns=0, jpg_quality=90, passwords=None):
     """bookmarks: 'files' (one entry per file, its own bookmarks nested), 'own' (only the files' own
-    bookmarks) or 'none'."""
+    bookmarks) or 'none'.
+
+    When cover_all is true, a first page made of a collage of the first pages of the inputs is inserted
+    (needs Pillow; uses pdftoppm when available).
+    """
     require_pypdf()
     writer = PdfWriter()
+    if cover_all:
+        if importlib.util.find_spec("PIL") is None:
+            raise PdfMergeError(f"--cover all needs Pillow: {pip_command('pillow')}")
+        pictures, left_out = pdf_cover_pictures(sources, passwords)
+        if len(pictures) < 2:
+            print("note: fewer than two PDF first pages could be turned into pictures, so no combined cover "
+                  "page is added", file=sys.stderr)
+        else:
+            if left_out:
+                listed = ", ".join(map(str, left_out[:10])) + (" ..." if len(left_out) > 10 else "")
+                print(f"note: no usable first-page picture in file {listed}; left out of the combined cover",
+                      file=sys.stderr)
+            print(f"  Combined cover made from {len(pictures)} first pages", flush=True)
+            collage = make_collage(pictures, cover_columns, jpg_quality)
+            cover_reader = make_cover_page_pdf(collage)
+            writer.append(cover_reader)
+            # Optional outline entry for the collage page
+            if bookmarks == "files":
+                try:
+                    writer.add_outline_item("Cover", 0)
+                except Exception:
+                    pass
     for s in sources:
         whole = s.pages == list(range(len(s.reader.pages)))
         # pypdf takes a page selection as a list of indexes; None means the whole file.
@@ -2718,6 +2853,13 @@ def build_merge_pdfs_parser():
                         help="title of the merged PDF (default: the name all the titles start with, such as "
                              "'Saga' for 'Saga 1' ... 'Saga 100'; else the folder's name)")
     parser.add_argument("-a", "--author", help="author of the merged PDF (default: the authors of the inputs)")
+    parser.add_argument("--cover", type=cover_choice_argument, default=1, metavar="N|all",
+                        help="with 'all': make a first page that is every input's first page side by side "
+                             "(needs Pillow; a number N is ignored for PDF and the ordinary pages are kept)")
+    parser.add_argument("--cover-columns", type=int, default=0, metavar="N",
+                        help="with --cover all: covers per row (default: automatic; a large number = one row)")
+    parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
+                        help="quality of the combined cover JPEG (default: 90)")
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="password for encrypted input files; repeat it to try several in order")
     parser.add_argument("--password-env", metavar="VAR",
@@ -2779,6 +2921,16 @@ def merge_pdfs_run(args, parser):
             print("Stopped: the existing file was left as it is.", file=sys.stderr)
             return 1
 
+    cover_all = getattr(args, "cover", 1) == "all"
+    if cover_all and importlib.util.find_spec("PIL") is None:
+        parser.error(f"--cover all needs Pillow: {pip_command('pillow')}")
+    if getattr(args, "cover_columns", 0) < 0:
+        parser.error("--cover-columns cannot be negative")
+    if not cover_all and getattr(args, "cover", 1) != 1:
+        # A numeric --cover N is meaningful only for EPUB; for PDF we ignore it with a note.
+        print("note: --cover N is ignored when merging PDFs (only --cover all adds a combined cover page)",
+              file=sys.stderr)
+
     bookmarks = "none" if args.no_bookmarks else "own" if args.keep_bookmarks_only else "files"
     try:
         passwords = load_passwords(args)
@@ -2787,7 +2939,12 @@ def merge_pdfs_run(args, parser):
         for s in sources:
             part = f", pages {s.selection}" if s.selection else ""
             print(f"  {s.index}. {s.title}  ({len(s.pages)} of {len(s.reader.pages)} pages{part})", flush=True)
-        total = merge_pdfs(sources, output, args.title, args.author, bookmarks, folder_name_of(inputs, expanded))
+        total = merge_pdfs(sources, output, args.title, args.author, bookmarks,
+                           folder_name_of(inputs, expanded),
+                           cover_all=cover_all,
+                           cover_columns=getattr(args, "cover_columns", 0),
+                           jpg_quality=getattr(args, "jpg_quality", 90),
+                           passwords=passwords)
     except (PdfMergeError, OSError) as exc:
         if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
             exc = f"could not save the merged PDF: {explain_os_error(exc)}. Nothing was changed"
@@ -2816,17 +2973,16 @@ Examples:
     python booktools.py merge Saga --type pdf               # only the PDFs of a folder that has both kinds
     python booktools.py merge --each-folder Library -y      # every sub-folder becomes its own file
 
-Options that belong to one kind only (EPUB: -d, --cover, --cover-columns, --cover-format, --jpg-quality; PDF: -p, --password,
+Options that belong to one kind only (EPUB: -d, --cover-format; PDF: -p, --password,
 --password-env, --password-file, --no-bookmarks) are refused when the files are of the other kind.
+--cover, --cover-columns and --jpg-quality work for both (for PDF, --cover all makes a first page that is a collage of the first pages of the input files; a single number N is treated as the ordinary first page of the N-th file and is not changed).
 --flat means "no nesting" for both kinds (a contents list or bookmarks without one entry per file).
 
 The older commands merge-epubs and merge-pdfs still work exactly as before.
 """
 
 MERGE_KINDS = {".epub": "epub", ".pdf": "pdf"}
-MERGE_EPUB_ONLY = {"description": "-d/--description", "cover": "--cover", "cover_format": "--cover-format",
-                   "cover_columns": "--cover-columns",
-                   "jpg_quality": "--jpg-quality"}
+MERGE_EPUB_ONLY = {"description": "-d/--description", "cover_format": "--cover-format"}
 MERGE_PDF_ONLY = {"password": "-p/--password", "password_env": "--password-env",
                   "password_file": "--password-file", "no_bookmarks": "--no-bookmarks"}
 
@@ -2856,15 +3012,15 @@ def build_merge_parser():
     parser.add_argument("-d", "--description",
                         help="EPUB only: description of the merged book (default: the descriptions of the inputs)")
     parser.add_argument("--cover", type=cover_choice_argument, default=1, metavar="N|all",
-                        help="EPUB only: use the cover of the N-th book (default: 1), or 'all': every cover side "
-                             "by side in one picture (needs Pillow)")
+                        help="use the cover of the N-th book (default: 1), or 'all': every cover side by side "
+                             "in one picture that becomes the first page (needs Pillow; for PDF the first page "
+                             "of each input is used)")
     parser.add_argument("--cover-columns", type=int, default=0, metavar="N",
-                        help="EPUB only, with --cover all: covers per row (default: automatic; a large number = "
-                             "one row)")
+                        help="with --cover all: covers per row (default: automatic; a large number = one row)")
     parser.add_argument("--cover-format", choices=("png", "jpg"), default="png",
                         help="EPUB only: what WebP/AVIF covers are converted to (default: png)")
     parser.add_argument("--jpg-quality", type=int, default=90, metavar="1-95",
-                        help="EPUB only: quality when converting to jpg (default: 90)")
+                        help="quality when making the combined cover JPEG (default: 90)")
     parser.add_argument("-p", "--password", action="append", metavar="PASSWORD",
                         help="PDF only: password for encrypted input files; repeat it to try several in order")
     parser.add_argument("--password-env", metavar="VAR",
@@ -2953,9 +3109,9 @@ def merge_main(argv=None):
         if dest in typed:
             parser.error(f"{flag} only works when merging {'PDF' if kind == 'epub' else 'EPUB'} files, "
                          f"and these are {kind.upper()} files")
+    if not 1 <= getattr(args, "jpg_quality", 90) <= 95:
+        parser.error("--jpg-quality must be between 1 and 95")
     if kind == "epub":
-        if not 1 <= args.jpg_quality <= 95:
-            parser.error("--jpg-quality must be between 1 and 95")
         run, extension = merge_epubs_run, ".epub"
     else:
         args.keep_bookmarks_only = args.flat_toc        # the one --flat option, as the PDF code names it
@@ -11422,6 +11578,2776 @@ def validate_run(args, ap) -> int:
 # metadata: see and change the details of EPUBs and PDFs
 # ---------------------------------------------------------------------------
 
+
+# ===========================================================================
+# Advanced EPUB metadata (from epub_meta.py) — EPUB 2/3 aware show/set/toc/web
+# Requires optional dependency: lxml  (pip install lxml)
+# ===========================================================================
+
+import argparse
+import base64
+import contextlib
+import http.server
+import io
+import json
+import os
+import posixpath
+import re
+import sys
+import secrets
+import shlex
+import shutil
+import tempfile
+import threading
+import urllib.parse
+import webbrowser
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from urllib.parse import quote, unquote
+
+try:
+    from lxml import etree as _lxml_etree
+    etree = _lxml_etree
+except ImportError:  # pragma: no cover
+    etree = None
+
+def _require_lxml():
+    if etree is None:
+        sys.exit(f"error: advanced EPUB metadata needs lxml. Install it with:  {pip_command('lxml')}")
+
+EM_NS = {
+    "c": "urn:oasis:names:tc:opendocument:xmlns:container",
+    "opf": "http://www.idpf.org/2007/opf",
+    "dc": "http://purl.org/dc/elements/1.1/",
+}
+EM_OPF = "{%s}" % EM_NS["opf"]
+EM_DC = "{%s}" % EM_NS["dc"]
+
+EM_IMAGE_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+}
+
+
+# EPUB 3 "property" metadata: dest -> (property, prefix to declare, multi-valued, allowed values)
+EM_SCHEMA = "http://schema.org/"
+EM_PREFIX_URIS = {
+    "schema": EM_SCHEMA,
+    "a11y": "http://www.idpf.org/epub/vocab/package/a11y/#",
+    "rendition": "http://www.idpf.org/vocab/rendition/#",
+}
+EM_PROPERTY_FIELDS = {
+    "conforms_to": ("dcterms:conformsTo", None, True, None,
+                    'e.g. "EPUB Accessibility 1.1 - WCAG 2.1 Level AA"'),
+    "access_mode": ("schema:accessMode", "schema", True, None,
+                    "textual, visual, auditory, tactile ..."),
+    "access_mode_sufficient": ("schema:accessModeSufficient", "schema", True, None,
+                               'e.g. "textual" or "textual,visual"'),
+    "a11y_feature": ("schema:accessibilityFeature", "schema", True, None,
+                     "e.g. alternativeText, tableOfContents, readingOrder"),
+    "a11y_hazard": ("schema:accessibilityHazard", "schema", True, None,
+                    "e.g. none, noFlashingHazard, unknown"),
+    "a11y_summary": ("schema:accessibilitySummary", "schema", False, None,
+                     "free-text accessibility summary"),
+    "certified_by": ("a11y:certifiedBy", "a11y", True, None, "who certified the book"),
+    "layout": ("rendition:layout", "rendition", False,
+               ("reflowable", "pre-paginated"), "reflowable | pre-paginated"),
+    "orientation": ("rendition:orientation", "rendition", False,
+                    ("auto", "landscape", "portrait"), "auto | landscape | portrait"),
+    "spread": ("rendition:spread", "rendition", False,
+               ("none", "landscape", "portrait", "both", "auto"),
+               "none | landscape | portrait | both | auto"),
+}
+# refinements of the first a11y:certifiedBy
+EM_CERTIFIER_FIELDS = {
+    "certifier_credential": ("a11y:certifierCredential", "credential of the certifier"),
+    "certifier_report": ("a11y:certifierReport", "URL of the certification report"),
+}
+EM_EXTRA_DC = ("type", "source", "relation", "coverage", "format")
+EM_XHTML_NS = "http://www.w3.org/1999/xhtml"
+EM_OPS_NS = "http://www.idpf.org/2007/ops"
+EM_NCX_NS = "http://www.daisy.org/z3986/2005/ncx/"
+EM_USER_META_PREFIX = "calibre:user_metadata:"
+
+
+def _q(ns, tag):
+    return "{%s}%s" % (ns, tag)
+
+
+def _clean(text):
+    return " ".join((text or "").split())
+
+
+EM_MODIFIED_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+class EpubMetaError(Exception):
+    """Problem reading or writing EPUB metadata (advanced engine)."""
+
+
+def _same_ext(a, b):
+    norm = lambda e: ".jpg" if e.lower() == ".jpeg" else e.lower()
+    return norm(a) == norm(b)
+
+
+def _fmt_number(value):
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return str(int(f)) if f == int(f) else str(f)
+
+
+class EpubMeta:
+    def __init__(self, path):
+        _require_lxml()
+        self.path = path
+        self.replacements = {}   # zip name -> bytes (new or replaced files)
+        self.removed = set()     # zip names to drop
+        self._modified = None    # explicit dcterms:modified chosen by the user
+        self._keep_modified = False
+        self._docs = {}          # zip name -> parsed nav/NCX tree
+        self._dirty = set()      # parsed docs that must be written back
+        self._load()
+
+    # ------------------------------------------------------------------ load
+    def _load(self):
+        try:
+            zf = zipfile.ZipFile(self.path)
+        except zipfile.BadZipFile as exc:
+            raise EpubMetaError("Not a valid EPUB/zip file: %s" % exc)
+        except OSError as exc:
+            raise EpubMetaError("Cannot open %s: %s" % (self.path, exc.strerror or exc))
+        with zf:
+            try:
+                container = etree.fromstring(zf.read("META-INF/container.xml"))
+            except KeyError:
+                raise EpubMetaError("META-INF/container.xml not found")
+            rootfile = container.find(".//c:rootfile", EM_NS)
+            if rootfile is None:
+                raise EpubMetaError("No rootfile listed in container.xml")
+            self.opf_path = rootfile.get("full-path")
+            try:
+                opf_bytes = zf.read(self.opf_path)
+            except KeyError:
+                raise EpubMetaError("EM_OPF file %r missing from archive" % self.opf_path)
+        self.opf_dir = posixpath.dirname(self.opf_path)
+        parser = etree.XMLParser(remove_blank_text=False, resolve_entities=False)
+        self.root = etree.fromstring(opf_bytes, parser)
+        self.metadata = self.root.find("{*}metadata")
+        self.manifest = self.root.find("{*}manifest")
+        if self.metadata is None or self.manifest is None:
+            raise EpubMetaError("EM_OPF is missing <metadata> or <manifest>")
+        self.version, self.version_source = self._detect_version()
+
+    # ----------------------------------------------------------- inspection
+    def _manifest_items(self):
+        return self.manifest.findall("{*}item")
+
+    def _metas(self):
+        return self.metadata.findall("{*}meta")
+
+    def _has_refines(self):
+        return any(m.get("refines") for m in self._metas())
+
+    def _has_opf_attrs(self):
+        for el in self.metadata.iter(etree.Element):
+            for key in el.attrib:
+                if key.startswith(EM_OPF):
+                    return True
+        return False
+
+    def _detect_version(self):
+        declared = (self.root.get("version") or "").strip()
+        if declared[:1] in ("2", "3"):
+            return declared[:1], "declared"
+        # No usable declaration: sniff from what is in the file.
+        v3_signals = (
+            any("nav" in (i.get("properties") or "").split() for i in self._manifest_items())
+            or any(m.get("property") for m in self._metas())
+            or self._has_refines()
+        )
+        return ("3" if v3_signals else "2"), "sniffed"
+
+    def uses_refines(self):
+        """True -> write EPUB3-style refinements; False -> opf: attributes."""
+        has_refines, has_attrs = self._has_refines(), self._has_opf_attrs()
+        if has_refines and not has_attrs:
+            return True
+        if has_attrs and not has_refines:
+            return False
+        return self.version == "3"
+
+    def features(self):
+        items = self._manifest_items()
+        found = []
+        if any(i.get("media-type") == "application/x-dtbncx+xml" for i in items):
+            found.append("NCX table of contents (EPUB 2 style)")
+        if any("nav" in (i.get("properties") or "").split() for i in items):
+            found.append("nav document (EPUB 3)")
+        if self._has_refines():
+            found.append("meta refines (EPUB 3 style)")
+        if self._has_opf_attrs():
+            found.append("opf: attributes on metadata (EPUB 2 style)")
+        if any(i.get("properties") and "cover-image" in i.get("properties").split() for i in items):
+            found.append("cover-image property (EPUB 3)")
+        if any(m.get("name") == "cover" for m in self._metas()):
+            found.append('<meta name="cover"> (EPUB 2 style)')
+        if any((m.get("name") or "").startswith("calibre:") for m in self._metas()):
+            found.append("calibre meta tags")
+        if any(m.get("property") == "belongs-to-collection" for m in self._metas()):
+            found.append("belongs-to-collection (EPUB 3 series)")
+        return found
+
+    # --------------------------------------------------------------- helpers
+    def _all_ids(self):
+        return set(self.root.xpath("//@id"))
+
+    def _new_id(self, base):
+        ids = self._all_ids()
+        if base not in ids:
+            return base
+        n = 2
+        while "%s-%d" % (base, n) in ids:
+            n += 1
+        return "%s-%d" % (base, n)
+
+    def _ensure_id(self, el, base):
+        if not el.get("id"):
+            el.set("id", self._new_id(base))
+        return el.get("id")
+
+    def _refines_of(self, el):
+        i = el.get("id")
+        if not i:
+            return []
+        return [m for m in self._metas() if m.get("refines") == "#" + i]
+
+    def _refine_value(self, el, prop):
+        for m in self._refines_of(el):
+            if m.get("property") == prop:
+                return (m.text or "").strip() or None
+        return None
+
+    def _append(self, el):
+        """Append to <metadata> keeping the existing indentation style."""
+        if el.getparent() is self.metadata:
+            self.metadata.remove(el)
+        children = list(self.metadata)
+        if children:
+            last = children[-1]
+            el.tail = last.tail
+            last.tail = self.metadata.text if self.metadata.text and not self.metadata.text.strip() else "\n    "
+        else:
+            el.tail = "\n  "
+        self.metadata.append(el)
+        return el
+
+    def _drop(self, el):
+        for m in self._refines_of(el):
+            self.metadata.remove(m)
+        self.metadata.remove(el)
+
+    def _new_dc(self, name, text):
+        el = etree.Element(EM_DC + name)
+        el.text = text
+        return self._append(el)
+
+    def _make_meta(self):
+        """Create <meta> in the EM_OPF default namespace (never as <opf:meta>)."""
+        return etree.SubElement(self.metadata, EM_OPF + "meta", nsmap={None: EM_NS["opf"]})
+
+    def _add_meta_property(self, prop, text, refines=None, scheme=None):
+        el = self._make_meta()
+        el.set("property", prop)
+        if refines:
+            el.set("refines", "#" + refines)
+        if scheme:
+            el.set("scheme", scheme)
+        el.text = text
+        return self._append(el)
+
+    def _add_meta_named(self, name, content):
+        el = self._make_meta()
+        el.set("name", name)
+        el.set("content", content)
+        return self._append(el)
+
+    def _named_meta(self, name):
+        for m in self._metas():
+            if m.get("name") == name:
+                return m
+        return None
+
+    def _property_metas(self, prop, refined=False):
+        return [
+            m for m in self._metas()
+            if m.get("property") == prop and (bool(m.get("refines")) == refined)
+        ]
+
+    # ------------------------------------------------------------------ read
+    def _people(self, tag):
+        people = []
+        for el in self.metadata.findall(EM_DC + tag):
+            people.append({
+                "name": (el.text or "").strip(),
+                "file_as": el.get(EM_OPF + "file-as") or self._refine_value(el, "file-as"),
+                "role": el.get(EM_OPF + "role") or self._refine_value(el, "role"),
+            })
+        return people
+
+    def _texts(self, tag):
+        return [(e.text or "").strip() for e in self.metadata.findall(EM_DC + tag)]
+
+    def _first(self, tag):
+        vals = self._texts(tag)
+        return vals[0] if vals else None
+
+    def get_identifiers(self):
+        uid = self.root.get("unique-identifier")
+        out = []
+        for el in self.metadata.findall(EM_DC + "identifier"):
+            value = (el.text or "").strip()
+            scheme = el.get(EM_OPF + "scheme") or self._refine_value(el, "identifier-type")
+            if not scheme and value.lower().startswith("urn:") and value.count(":") >= 2:
+                scheme = value.split(":")[1]
+            out.append({
+                "value": value,
+                "scheme": scheme,
+                "unique": bool(uid and el.get("id") == uid),
+            })
+        return out
+
+    def get_series(self):
+        # EPUB 3 style
+        for m in self._property_metas("belongs-to-collection"):
+            ctype = self._refine_value(m, "collection-type")
+            if ctype in (None, "series"):
+                return {
+                    "name": (m.text or "").strip(),
+                    "index": self._refine_value(m, "group-position"),
+                    "source": "belongs-to-collection",
+                }
+        # Calibre style (valid in both versions)
+        s = self._named_meta("calibre:series")
+        if s is not None:
+            idx = self._named_meta("calibre:series_index")
+            return {
+                "name": s.get("content"),
+                "index": idx.get("content") if idx is not None else None,
+                "source": "calibre",
+            }
+        return None
+
+    def get_cover_item(self):
+        for item in self._manifest_items():
+            if "cover-image" in (item.get("properties") or "").split():
+                return item
+        m = self._named_meta("cover")
+        if m is not None:
+            cid = m.get("content")
+            for item in self._manifest_items():
+                if item.get("id") == cid:
+                    return item
+        return None
+
+    def get_cover_zip_path(self, item=None):
+        item = item if item is not None else self.get_cover_item()
+        if item is None:
+            return None
+        return posixpath.normpath(posixpath.join(self.opf_dir, unquote(item.get("href"))))
+
+    # ---- title helpers
+    def _is_subtitle(self, el):
+        return self._refine_value(el, "title-type") == "subtitle" or el.get("id") == "subtitle"
+
+    def _main_titles(self):
+        return [e for e in self.metadata.findall(EM_DC + "title") if not self._is_subtitle(e)]
+
+    def _subtitle_el(self):
+        for e in self.metadata.findall(EM_DC + "title"):
+            if self._is_subtitle(e):
+                return e
+        return None
+
+    def get_title_sort(self):
+        mains = self._main_titles()
+        if mains:
+            v = mains[0].get(EM_OPF + "file-as") or self._refine_value(mains[0], "file-as")
+            if v:
+                return v
+        m = self._named_meta("calibre:title_sort")
+        return m.get("content") if m is not None else None
+
+    def get_dates(self):
+        return [{"value": (e.text or "").strip(), "event": e.get(EM_OPF + "event")}
+                for e in self.metadata.findall(EM_DC + "date")]
+
+    def get_direction(self):
+        spine = self.root.find("{*}spine")
+        return spine.get("page-progression-direction") if spine is not None else None
+
+    def get_properties(self):
+        out = {}
+        for dest, (prop, _prefix, multi, _choices, _help) in EM_PROPERTY_FIELDS.items():
+            vals = [(m.text or "").strip() for m in self._property_metas(prop)]
+            if vals:
+                out[dest] = vals if multi else vals[0]
+        cert = next(iter(self._property_metas("a11y:certifiedBy")), None)
+        if cert is not None:
+            for dest, (prop, _h) in EM_CERTIFIER_FIELDS.items():
+                v = self._refine_value(cert, prop)
+                if v:
+                    out[dest] = v
+        return out
+
+    def get_rating(self):
+        m = self._named_meta("calibre:rating")
+        if m is None:
+            return None
+        try:
+            return float(m.get("content")) / 2.0
+        except (TypeError, ValueError):
+            return None
+
+    def info(self):
+        cover = self.get_cover_item()
+        handled_names = {"cover", "calibre:series", "calibre:series_index",
+                         "calibre:title_sort", "calibre:rating", "calibre:timestamp"}
+        handled_props = {"dcterms:modified", "belongs-to-collection"}
+        handled_props |= {v[0] for v in EM_PROPERTY_FIELDS.values()}
+        other = []
+        for m in self._metas():
+            if m.get("refines"):
+                continue
+            if m.get("property") and m.get("property") not in handled_props:
+                other.append({"name": m.get("property"), "value": (m.text or "").strip()})
+            elif m.get("name") and m.get("name") not in handled_names \
+                    and not m.get("name").startswith(EM_USER_META_PREFIX):
+                other.append({"name": m.get("name"), "value": m.get("content")})
+        modified = self._property_metas("dcterms:modified")
+        sub = self._subtitle_el()
+        ts = self._named_meta("calibre:timestamp")
+        dates = self.get_dates()
+        return {
+            "file": os.path.basename(self.path),
+            "opf": self.opf_path,
+            "declared_version": self.root.get("version"),
+            "version": self.version,
+            "version_source": self.version_source,
+            "metadata_style": "EPUB 3 refinements" if self.uses_refines() else "opf: attributes",
+            "features": self.features(),
+            "titles": [(e.text or "").strip() for e in self._main_titles()],
+            "subtitle": (sub.text or "").strip() if sub is not None else None,
+            "title_sort": self.get_title_sort(),
+            "authors": self._people("creator"),
+            "contributors": self._people("contributor"),
+            "publisher": self._first("publisher"),
+            "language": self._texts("language"),
+            "date": dates[0]["value"] if dates else None,
+            "dates": dates,
+            "modified": (modified[0].text or "").strip() if modified else None,
+            "description": self._first("description"),
+            "subjects": self._texts("subject"),
+            "types": self._texts("type"),
+            "sources": self._texts("source"),
+            "relations": self._texts("relation"),
+            "coverage": self._texts("coverage"),
+            "formats": self._texts("format"),
+            "rights": self._first("rights"),
+            "identifiers": self.get_identifiers(),
+            "series": self.get_series(),
+            "direction": self.get_direction(),
+            "properties": self.get_properties(),
+            "rating": self.get_rating(),
+            "timestamp": ts.get("content") if ts is not None else None,
+            "user_metadata": self.get_user_metadata(),
+            "cover": self.get_cover_zip_path(cover) if cover is not None else None,
+            "other_meta": other,
+        }
+
+    # ----------------------------------------------------------------- write
+    def set_single(self, tag, value):
+        """Set/replace/clear the first dc:<tag>. Empty string clears it."""
+        els = self.metadata.findall(EM_DC + tag)
+        if value == "":
+            if tag == "title":
+                raise EpubMetaError("A title is required; it cannot be cleared.")
+            for el in els:
+                self._drop(el)
+        elif els:
+            els[0].text = value
+        else:
+            self._new_dc(tag, value)
+
+    def set_multi(self, tag, values):
+        """Replace all dc:<tag> elements (e.g. subjects)."""
+        for el in self.metadata.findall(EM_DC + tag):
+            self._drop(el)
+        for v in values:
+            if v.strip():
+                self._new_dc(tag, v.strip())
+
+    def set_people(self, tag, specs, default_role=None):
+        """Replace all dc:<tag> (creator/contributor).
+
+        specs: "Name", "Name|File As" or "Name|File As|role" (MARC relator code
+        such as aut, trl, edt, ill, pbl). Empty list clears.
+        """
+        refines = self.uses_refines()  # decide BEFORE removing anything
+        for el in self.metadata.findall(EM_DC + tag):
+            self._drop(el)
+        for spec in specs:
+            parts = [x.strip() for x in spec.split("|")]
+            name = parts[0]
+            file_as = parts[1] if len(parts) > 1 else ""
+            role = (parts[2] if len(parts) > 2 else "") or default_role
+            if not name:
+                continue
+            el = self._new_dc(tag, name)
+            if refines:
+                eid = self._ensure_id(el, tag)
+                if role:
+                    self._add_meta_property("role", role, refines=eid, scheme="marc:relators")
+                if file_as:
+                    self._add_meta_property("file-as", file_as, refines=eid)
+            else:
+                if role:
+                    el.set(EM_OPF + "role", role)
+                if file_as:
+                    el.set(EM_OPF + "file-as", file_as)
+
+    def set_authors(self, specs):
+        self.set_people("creator", specs, default_role="aut")
+
+    def set_contributors(self, specs):
+        self.set_people("contributor", specs)
+
+    # ------------------------------------------------------------ identifiers
+    @staticmethod
+    def _split_identifier(spec):
+        """'isbn:978...' -> ('isbn', '978...'); 'urn:uuid:x' / plain -> (None, value)."""
+        spec = spec.strip()
+        head, sep, rest = spec.partition(":")
+        if sep and head.lower() != "urn" and rest and head.replace("-", "").isalnum() \
+                and not rest.startswith("//") and len(head) <= 12:
+            return head, rest.strip()
+        return None, spec
+
+    def _write_identifier(self, el, scheme, value, refines):
+        """Fill an existing/new dc:identifier in the style the book uses."""
+        for m in self._refines_of(el):
+            if m.get("property") == "identifier-type":
+                self.metadata.remove(m)
+        for key in (EM_OPF + "scheme",):
+            if key in el.attrib:
+                del el.attrib[key]
+        if refines:
+            if scheme and scheme.lower() in ("isbn", "uuid", "doi") and not value.lower().startswith("urn:"):
+                value = "urn:%s:%s" % (scheme.lower(), value)
+            elif scheme:
+                eid = self._ensure_id(el, "identifier")
+                self._add_meta_property("identifier-type", scheme, refines=eid)
+            el.text = value
+        else:
+            el.text = value
+            if scheme:
+                el.set(EM_OPF + "scheme", scheme.upper() if scheme.lower() in ("isbn", "uuid", "doi") else scheme)
+
+    def set_identifiers(self, specs):
+        """Replace every identifier EXCEPT the package's unique one.
+
+        specs: "isbn:978...", "doi:10.x/y", "urn:uuid:...", or a bare value.
+        An empty list removes all non-unique identifiers. The unique identifier
+        (the one the package's unique-identifier attribute points at) is left
+        alone; change it with set_unique_identifier().
+        """
+        refines = self.uses_refines()
+        uid = self.root.get("unique-identifier")
+        for el in self.metadata.findall(EM_DC + "identifier"):
+            if not (uid and el.get("id") == uid):
+                self._drop(el)
+        for spec in specs:
+            if not spec.strip():
+                continue
+            scheme, value = self._split_identifier(spec)
+            el = self._new_dc("identifier", value)
+            self._write_identifier(el, scheme, value, refines)
+
+    def set_unique_identifier(self, spec):
+        """Change the package's unique identifier (creates one if missing)."""
+        if not spec.strip():
+            raise EpubMetaError("The unique identifier cannot be cleared.")
+        refines = self.uses_refines()
+        scheme, value = self._split_identifier(spec)
+        uid = self.root.get("unique-identifier")
+        el = None
+        for cand in self.metadata.findall(EM_DC + "identifier"):
+            if uid and cand.get("id") == uid:
+                el = cand
+                break
+        if el is None:
+            el = self._new_dc("identifier", value)
+            self.root.set("unique-identifier", self._ensure_id(el, "bookid"))
+        self._write_identifier(el, scheme, value, refines)
+
+    def set_series(self, name, index=None):
+        """Empty name clears the series."""
+        had_calibre = self._named_meta("calibre:series") is not None
+        # remove whatever exists, in either style
+        for m in self._property_metas("belongs-to-collection"):
+            self._drop(m)
+        for n in ("calibre:series", "calibre:series_index"):
+            m = self._named_meta(n)
+            if m is not None:
+                self.metadata.remove(m)
+        if not name:
+            return
+        idx = _fmt_number(index) if index not in (None, "") else None
+        if self.version == "3" or self.uses_refines():
+            m = self._add_meta_property("belongs-to-collection", name)
+            mid = self._ensure_id(m, "series")
+            self._add_meta_property("collection-type", "series", refines=mid)
+            if idx:
+                self._add_meta_property("group-position", idx, refines=mid)
+        # Calibre pair: always valid, read by most apps, so write it for EPUB 2
+        # and keep it alongside EPUB 3 data.
+        self._add_meta_named("calibre:series", name)
+        if idx:
+            self._add_meta_named("calibre:series_index", idx)
+
+    def set_custom(self, name, value):
+        """Set a free-form meta in whichever form it already exists in."""
+        v3 = self._property_metas(name)
+        legacy = [m for m in self._metas() if m.get("name") == name]
+        if value == "":
+            for m in v3:
+                self._drop(m)
+            for m in legacy:
+                self.metadata.remove(m)
+            return
+        if v3:
+            v3[0].text = value
+        if legacy:
+            legacy[0].set("content", value)
+        if not v3 and not legacy:
+            if self.version == "3" or self.uses_refines():
+                self._prefix_for(name)
+                self._add_meta_property(name, value)
+            else:
+                self._add_meta_named(name, value)
+
+    def set_cover(self, image_path):
+        if not os.path.isfile(image_path):
+            raise EpubMetaError("Cover image not found: %s" % image_path)
+        ext = os.path.splitext(image_path)[1].lower()
+        if ext not in EM_IMAGE_TYPES:
+            raise EpubMetaError("Unsupported cover type %r (use %s)" % (ext, ", ".join(EM_IMAGE_TYPES)))
+        with open(image_path, "rb") as fh:
+            data = fh.read()
+
+        item = self.get_cover_item()
+        old_zip = None
+        if item is not None:
+            old_href = unquote(item.get("href"))
+            old_zip = self.get_cover_zip_path(item)
+            if _same_ext(posixpath.splitext(old_href)[1], ext):
+                new_href = old_href
+            else:
+                new_href = posixpath.splitext(old_href)[0] + ext
+                print("note: cover extension changed (%s -> %s); any XHTML cover page that "
+                      "references the old file name is not rewritten."
+                      % (posixpath.splitext(old_href)[1], ext), file=sys.stderr)
+        else:
+            new_href = "images/cover" + ext
+            item = etree.SubElement(self.manifest, EM_OPF + "item")
+            item.set("id", self._new_id("cover-image"))
+
+        item.set("href", quote(new_href))
+        item.set("media-type", EM_IMAGE_TYPES[ext])
+
+        new_zip = posixpath.normpath(posixpath.join(self.opf_dir, new_href))
+        self.replacements[new_zip] = data
+        self.removed.discard(new_zip)
+        if old_zip and old_zip != new_zip:
+            still_used = any(
+                posixpath.normpath(posixpath.join(self.opf_dir, unquote(i.get("href", "")))) == old_zip
+                for i in self._manifest_items() if i is not item
+            )
+            if not still_used:
+                self.removed.add(old_zip)
+
+        legacy = self._named_meta("cover")
+        if self.version == "3":
+            # exactly one item may carry cover-image
+            for other in self._manifest_items():
+                props = (other.get("properties") or "").split()
+                if other is not item and "cover-image" in props:
+                    props.remove("cover-image")
+                    if props:
+                        other.set("properties", " ".join(props))
+                    else:
+                        del other.attrib["properties"]
+            props = set((item.get("properties") or "").split())
+            props.add("cover-image")
+            item.set("properties", " ".join(sorted(props)))
+        if self.version == "2" or legacy is not None or self.version == "3":
+            # EPUB 2 needs it; EPUB 3 keeps it for older reading systems.
+            if legacy is None:
+                legacy = self._add_meta_named("cover", item.get("id"))
+            else:
+                legacy.set("content", item.get("id"))
+
+    # ------------------------------------------------------ extended writers
+    def _warn(self, msg):
+        print("warning: " + msg, file=sys.stderr)
+
+    def _ensure_prefix(self, prefix, uri):
+        """Declare an EPUB 3 vocabulary prefix on <package> if not declared yet."""
+        tokens = (self.root.get("prefix") or "").split()
+        declared = {}
+        for i in range(0, len(tokens) - 1, 2):
+            declared[tokens[i].rstrip(":")] = tokens[i + 1]
+        if prefix not in declared:
+            declared[prefix] = uri
+            self.root.set("prefix", " ".join("%s: %s" % kv for kv in declared.items()))
+
+    def _prefix_for(self, name):
+        head = name.split(":", 1)[0] if ":" in name else None
+        if head in EM_PREFIX_URIS and self.version == "3":
+            self._ensure_prefix(head, EM_PREFIX_URIS[head])
+
+    def set_list(self, tag, values, required=False):
+        """Replace the values of dc:<tag> by position, keeping the attributes and
+        refinements of elements that stay. [] / [""] clears."""
+        vals = [v.strip() for v in values if v and v.strip()]
+        if required and not vals:
+            raise EpubMetaError("%s is required; it cannot be cleared." % tag.capitalize())
+        els = self.metadata.findall(EM_DC + tag)
+        for i, v in enumerate(vals):
+            if i < len(els):
+                els[i].text = v
+            else:
+                self._new_dc(tag, v)
+        for e in els[len(vals):]:
+            self._drop(e)
+
+    def set_titles(self, values):
+        vals = [v.strip() for v in values if v and v.strip()]
+        if not vals:
+            raise EpubMetaError("A title is required; it cannot be cleared.")
+        els = self._main_titles()
+        for i, v in enumerate(vals):
+            if i < len(els):
+                els[i].text = v
+            else:
+                self._new_dc("title", v)
+        for e in els[len(vals):]:
+            self._drop(e)
+        # the first dc:title is the main one: keep a subtitle behind the main titles
+        sub, mains = self._subtitle_el(), self._main_titles()
+        if sub is not None and mains and \
+                list(self.metadata).index(sub) < list(self.metadata).index(mains[0]):
+            self.metadata.remove(sub)
+            self._append(sub)
+
+    def set_subtitle(self, value):
+        el = self._subtitle_el()
+        if value == "":
+            if el is not None:
+                self._drop(el)
+            return
+        if el is not None:
+            el.text = value
+            return
+        el = self._new_dc("title", value)
+        if self.version == "3":
+            eid = self._ensure_id(el, "subtitle")
+            self._add_meta_property("title-type", "subtitle", refines=eid)
+            self._add_meta_property("display-seq", "2", refines=eid)
+        else:
+            el.set("id", self._new_id("subtitle"))
+            self._warn("EPUB 2 has no title types; the subtitle is stored as a second "
+                       "dc:title (id=\"subtitle\"). Some readers may show it oddly.")
+
+    def set_title_sort(self, value):
+        mains = self._main_titles()
+        if not mains:
+            raise EpubMetaError("No title to attach a sort name to.")
+        main = mains[0]
+        for m in self._refines_of(main):
+            if m.get("property") == "file-as":
+                self.metadata.remove(m)
+        main.attrib.pop(EM_OPF + "file-as", None)
+        legacy = self._named_meta("calibre:title_sort")
+        if legacy is not None:
+            self.metadata.remove(legacy)
+        if value == "":
+            return
+        if self.version == "3":
+            eid = self._ensure_id(main, "title")
+            self._add_meta_property("file-as", value, refines=eid)
+        else:
+            main.set(EM_OPF + "file-as", value)
+        if self.version == "2" or legacy is not None:
+            self._add_meta_named("calibre:title_sort", value)
+
+    def set_date(self, value=None, event=None):
+        els = self.metadata.findall(EM_DC + "date")
+        if value == "":
+            for e in els:
+                self._drop(e)
+            return
+        if value is not None:
+            if els:
+                els[0].text = value
+            else:
+                els = [self._new_dc("date", value)]
+        if event is not None:
+            if not els:
+                raise EpubMetaError("There is no dc:date to attach an event to; pass --date too.")
+            if self.uses_refines():
+                self._warn("EPUB 3 style metadata has no date events; --date-event ignored.")
+            elif event == "":
+                els[0].attrib.pop(EM_OPF + "event", None)
+            else:
+                els[0].set(EM_OPF + "event", event)
+
+    def set_modified(self, value):
+        if self.version != "3":
+            raise EpubMetaError("EPUB 2 has no dcterms:modified; --modified needs an EPUB 3 book.")
+        if value.lower() == "now":
+            value = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not EM_MODIFIED_RE.match(value):
+            raise EpubMetaError("--modified must be 'now' or CCYY-MM-DDThh:mm:ssZ (UTC), got %r" % value)
+        self._modified = value
+
+    def keep_modified(self):
+        self._keep_modified = True
+
+    def set_direction(self, value):
+        spine = self.root.find("{*}spine")
+        if spine is None:
+            raise EpubMetaError("EM_OPF has no <spine>.")
+        if self.version != "3":
+            self._warn("page-progression-direction is EPUB 3 only; --direction ignored.")
+            return
+        v = value.strip().lower()
+        if v in ("", "default", "auto"):
+            spine.attrib.pop("page-progression-direction", None)
+        elif v in ("ltr", "rtl"):
+            spine.set("page-progression-direction", v)
+        else:
+            raise EpubMetaError("--direction must be ltr, rtl or default, got %r" % value)
+
+    def set_property_field(self, dest, values):
+        prop, prefix, multi, choices, _h = EM_PROPERTY_FIELDS[dest]
+        if self.version != "3":
+            self._warn("%s is EPUB 3 metadata; ignored on an EPUB 2 book." % prop)
+            return
+        if isinstance(values, str):
+            values = [values]
+        vals = [v.strip() for v in values if v and v.strip()]
+        if not multi:
+            vals = vals[:1]
+        if choices:
+            for v in vals:
+                if v not in choices:
+                    raise EpubMetaError("%s must be one of: %s (got %r)" % (prop, ", ".join(choices), v))
+        for m in self._property_metas(prop):
+            self._drop(m)
+        if vals and prefix:
+            self._ensure_prefix(prefix, EM_PREFIX_URIS[prefix])
+        for v in vals:
+            self._add_meta_property(prop, v)
+
+    def set_certifier_field(self, dest, value):
+        prop = EM_CERTIFIER_FIELDS[dest][0]
+        if self.version != "3":
+            self._warn("%s is EPUB 3 metadata; ignored on an EPUB 2 book." % prop)
+            return
+        cert = next(iter(self._property_metas("a11y:certifiedBy")), None)
+        if cert is None:
+            raise EpubMetaError("%s refines a11y:certifiedBy; set --certified-by first." % prop)
+        for m in self._refines_of(cert):
+            if m.get("property") == prop:
+                self.metadata.remove(m)
+        if value.strip():
+            eid = self._ensure_id(cert, "certifier")
+            self._add_meta_property(prop, value.strip(), refines=eid)
+
+    def set_named_meta(self, name, value):
+        """<meta name= content=> in every EPUB version (the Calibre convention)."""
+        for m in self._metas():
+            if m.get("name") == name:
+                self.metadata.remove(m)
+        if value != "":
+            self._add_meta_named(name, value)
+
+    def set_rating(self, value):
+        if value == "":
+            return self.set_named_meta("calibre:rating", "")
+        try:
+            stars = float(value)
+        except ValueError:
+            raise EpubMetaError("--rating must be a number from 0 to 5, got %r" % value)
+        if not 0 <= stars <= 5:
+            raise EpubMetaError("--rating must be between 0 and 5 stars")
+        self.set_named_meta("calibre:rating", "%.1f" % (stars * 2))
+
+    def set_timestamp(self, value):
+        if value == "":
+            return self.set_named_meta("calibre:timestamp", "")
+        if value.lower() == "now":
+            value = datetime.now(timezone.utc).isoformat()
+        else:
+            try:
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise EpubMetaError("--timestamp must be 'now' or an ISO date/time, got %r" % value)
+        self.set_named_meta("calibre:timestamp", value)
+
+    def add_custom(self, name, value):
+        """Add one more <meta> with this name (does not replace existing ones)."""
+        if self.version == "3" or self.uses_refines():
+            self._prefix_for(name)
+            self._add_meta_property(name, value)
+        else:
+            self._add_meta_named(name, value)
+
+    def remove_custom(self, spec):
+        """'name' removes every entry of that name; 'name=value' only matching ones."""
+        name, sep, value = spec.partition("=")
+        name = name.strip()
+        removed = 0
+        for m in list(self._metas()):
+            if m.get("refines"):
+                continue
+            is_prop = bool(m.get("property"))
+            key = m.get("property") if is_prop else m.get("name")
+            val = (m.text or "").strip() if is_prop else m.get("content")
+            if key == name and (not sep or val == value):
+                self._drop(m)
+                removed += 1
+        if not removed:
+            self._warn("no meta entry matched %r" % spec)
+
+    # ---------------------------------------------- calibre custom columns
+    def _user_meta_els(self):
+        return [m for m in self._metas() if (m.get("name") or "").startswith(EM_USER_META_PREFIX)]
+
+    def get_user_metadata(self):
+        out = {}
+        for m in self._user_meta_els():
+            col = m.get("name")[len(EM_USER_META_PREFIX):]
+            try:
+                d = json.loads(m.get("content") or "")
+            except ValueError:
+                d = None
+            if isinstance(d, dict):
+                out[col] = {"name": d.get("name"), "datatype": d.get("datatype"),
+                            "value": d.get("#value#")}
+            else:
+                out[col] = {"name": None, "datatype": None, "value": m.get("content")}
+        return out
+
+    def set_user_metadata(self, spec):
+        """'#column=value' edits an EXISTING Calibre custom column (its definition
+        lives in the same JSON, so a brand-new column can't be created here)."""
+        col, sep, val = spec.partition("=")
+        if not sep:
+            raise EpubMetaError("--user-meta expects #column=value, got %r" % spec)
+        col = col.strip()
+        if not col.startswith("#"):
+            col = "#" + col
+        el = next((m for m in self._user_meta_els()
+                   if m.get("name") == EM_USER_META_PREFIX + col), None)
+        if el is None:
+            have = ", ".join(sorted(k for k in self.get_user_metadata())) or "none"
+            raise EpubMetaError("No Calibre custom column %s in this book (have: %s)." % (col, have))
+        try:
+            d = json.loads(el.get("content"))
+        except ValueError:
+            raise EpubMetaError("Custom column %s holds unreadable JSON." % col)
+        old, dt = d.get("#value#"), d.get("datatype")
+        val = val.strip()
+        try:
+            if val == "":
+                new = None
+            elif isinstance(old, list):
+                new = [x.strip() for x in val.split(",") if x.strip()]
+            elif dt == "int":
+                new = int(val)
+            elif dt == "float":
+                new = float(val)
+            elif dt == "bool":
+                if val.lower() in ("true", "yes", "1"):
+                    new = True
+                elif val.lower() in ("false", "no", "0"):
+                    new = False
+                else:
+                    raise ValueError
+            else:
+                new = val
+        except ValueError:
+            raise EpubMetaError("%r is not a valid %s value for column %s." % (val, dt, col))
+        d["#value#"] = new
+        el.set("content", json.dumps(d, ensure_ascii=False))
+
+    # ------------------------------------------- toc / landmarks / guide
+    def _zip_path(self, item):
+        return posixpath.normpath(posixpath.join(self.opf_dir, unquote(item.get("href", ""))))
+
+    def _nav_name(self):
+        for i in self._manifest_items():
+            if "nav" in (i.get("properties") or "").split():
+                return self._zip_path(i)
+        return None
+
+    def _ncx_name(self):
+        for i in self._manifest_items():
+            if i.get("media-type") == "application/x-dtbncx+xml":
+                return self._zip_path(i)
+        return None
+
+    def _doc(self, name):
+        if name not in self._docs:
+            with zipfile.ZipFile(self.path) as zf:
+                if name not in zf.namelist():
+                    raise EpubMetaError("%s is listed in the manifest but missing from the file." % name)
+                raw = self.replacements.get(name) or zf.read(name)
+            parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+            try:
+                self._docs[name] = etree.parse(io.BytesIO(raw), parser)
+            except etree.XMLSyntaxError as exc:
+                raise EpubMetaError("Cannot parse %s as XML: %s" % (name, exc))
+        return self._docs[name]
+
+    def _flush_docs(self):
+        for name in self._dirty:
+            self.replacements[name] = etree.tostring(
+                self._docs[name], encoding="utf-8", xml_declaration=True)
+
+    def _nav_sections(self, name):
+        """{'toc'|'landmarks'|'page-list': (nav element, [entries])} from a nav document."""
+        out = {}
+        root = self._doc(name).getroot()
+        for nav in root.iter(_q(EM_XHTML_NS, "nav")):
+            types = (nav.get(_q(EM_OPS_NS, "type")) or nav.get("type") or "").split()
+            for sec in ("toc", "landmarks", "page-list"):
+                if sec in types and sec not in out:
+                    entries = []
+                    for li in nav.iter(_q(EM_XHTML_NS, "li")):
+                        label = next((c for c in li if c.tag in (_q(EM_XHTML_NS, "a"), _q(EM_XHTML_NS, "span"))), None)
+                        if label is None:
+                            continue
+                        depth = sum(1 for a in li.iterancestors(_q(EM_XHTML_NS, "li")))
+                        entries.append({"kind": "nav", "doc": name, "section": sec, "node": li,
+                                        "label": label, "depth": depth,
+                                        "title": _clean("".join(label.itertext())),
+                                        "href": label.get("href") or ""})
+                    out[sec] = (nav, entries)
+        return out
+
+    def _ncx_sections(self, name):
+        out = {}
+        root = self._doc(name).getroot()
+        for sec, container, tag in (("toc", "navMap", "navPoint"), ("page-list", "pageList", "pageTarget")):
+            cont = root.find(_q(EM_NCX_NS, container))
+            if cont is None:
+                continue
+            entries = []
+            for np_ in cont.iter(_q(EM_NCX_NS, tag)):
+                text = np_.find("%s/%s" % (_q(EM_NCX_NS, "navLabel"), _q(EM_NCX_NS, "text")))
+                content = np_.find(_q(EM_NCX_NS, "content"))
+                if text is None:
+                    continue
+                depth = sum(1 for a in np_.iterancestors(_q(EM_NCX_NS, "navPoint")))
+                entries.append({"kind": "ncx", "doc": name, "section": sec, "node": np_,
+                                "label": text, "depth": depth, "title": _clean(text.text),
+                                "href": content.get("src") if content is not None else ""})
+            out[sec] = (cont, entries)
+        return out
+
+    def _guide_entries(self):
+        guide = self.root.find("{*}guide")
+        if guide is None:
+            return []
+        return [{"kind": "guide", "doc": self.opf_path, "section": "guide", "node": r,
+                 "label": r, "depth": 0, "title": r.get("title") or "",
+                 "href": r.get("href") or "", "type": r.get("type")}
+                for r in guide.findall("{*}reference")]
+
+    def outline(self):
+        """Primary entries (nav if there is one, else NCX) plus the mirror document's."""
+        nav, ncx = self._nav_name(), self._ncx_name()
+        primary, mirror = {}, {}
+        nav_s = self._nav_sections(nav) if nav else {}
+        ncx_s = self._ncx_sections(ncx) if ncx else {}
+        base, other = (nav_s, ncx_s) if nav_s else (ncx_s, {})
+        for sec, (_c, entries) in base.items():
+            primary[sec] = entries
+        for sec, (_c, entries) in other.items():
+            mirror[sec] = entries
+        g = self._guide_entries()
+        if g:
+            primary["guide"] = g
+        for sec, entries in primary.items():
+            for n, e in enumerate(entries, 1):
+                e["id"] = "%s.%d" % (sec, n)
+        return {"primary": primary, "mirror": mirror,
+                "sources": [x for x, y in (("nav", nav_s), ("NCX", ncx_s)) if y]}
+
+    def _set_entry_title(self, e, title):
+        if e["kind"] == "guide":
+            e["node"].set("title", title)
+        elif e["kind"] == "ncx":
+            e["label"].text = title
+            self._dirty.add(e["doc"])
+        else:
+            lab = e["label"]
+            for c in list(lab):
+                lab.remove(c)
+            lab.text = title
+            self._dirty.add(e["doc"])
+
+    def _remove_entry(self, e):
+        node = e["node"]
+        parent = node.getparent()
+        parent.remove(node)
+        if e["kind"] != "guide":
+            self._dirty.add(e["doc"])
+
+    def _renumber_ncx(self, name):
+        root = self._doc(name).getroot()
+        navmap = root.find(_q(EM_NCX_NS, "navMap"))
+        if navmap is None:
+            return
+        points = list(navmap.iter(_q(EM_NCX_NS, "navPoint")))
+        if not any(p.get("playOrder") for p in points):
+            return
+        for other in ("pageList", "navList"):
+            c = root.find(_q(EM_NCX_NS, other))
+            if c is not None and any(x.get("playOrder") for x in c.iter()):
+                self._warn("NCX %s has playOrder values; navMap playOrder was not renumbered." % other)
+                return
+        seen = {}
+        for p in points:
+            c = p.find(_q(EM_NCX_NS, "content"))
+            src = c.get("src") if c is not None else str(id(p))
+            seen.setdefault(src, len(seen) + 1)
+            p.set("playOrder", str(seen[src]))
+
+    def edit_outline(self, renames=(), removes=(), add_landmarks=(), add_guides=()):
+        out = self.outline()
+        byid = {e["id"]: e for ents in out["primary"].values() for e in ents}
+
+        def find(raw):
+            key = raw.strip()
+            if key.isdigit():
+                key = "toc." + key
+            if key not in byid:
+                raise EpubMetaError("No entry %r. Run the toc command without edits to list ids." % raw)
+            return byid[key]
+
+        def mirrors(e):
+            return [m for m in out["mirror"].get(e["section"], []) if m["href"] == e["href"]]
+
+        jobs_r = []
+        for spec in renames:
+            key, sep, title = spec.partition("=")
+            if not sep or not title.strip():
+                raise EpubMetaError("--rename expects ID=New title, got %r" % spec)
+            jobs_r.append((find(key), title.strip()))
+        jobs_d = [find(r) for r in removes]
+        # validate before touching anything
+        for e in jobs_d:
+            if e["section"] == "toc":
+                sec = out["primary"]["toc"]
+                gone = {x["id"] for x in jobs_d if x["section"] == "toc"}
+                if len(gone) >= len(sec):
+                    raise EpubMetaError("That would remove every table-of-contents entry.")
+        for e, title in jobs_r:
+            self._set_entry_title(e, title)
+            for m in mirrors(e):
+                self._set_entry_title(m, title)
+        done = set()
+        for e in jobs_d:
+            if e["id"] in done:
+                continue
+            done.add(e["id"])
+            for m in mirrors(e):
+                if m["node"].getparent() is not None:
+                    self._remove_entry(m)
+            if e["node"].getparent() is not None:
+                self._remove_entry(e)
+        # tidy nav lists left without <li>, and NCX numbering
+        for name in {e["doc"] for e in byid.values() if e["kind"] == "nav"} & self._dirty:
+            root = self._doc(name).getroot()
+            for ol in list(root.iter(_q(EM_XHTML_NS, "ol"))):
+                if not any(c.tag == _q(EM_XHTML_NS, "li") for c in ol):
+                    par = ol.getparent()
+                    if par is not None and par.tag == _q(EM_XHTML_NS, "li"):
+                        par.remove(ol)
+        ncx = self._ncx_name()
+        if ncx and ncx in self._dirty and jobs_d:
+            self._renumber_ncx(ncx)
+        for spec in add_landmarks:
+            self._add_landmark(spec)
+        for spec in add_guides:
+            self._add_guide(spec)
+
+    @staticmethod
+    def _split_ref(spec):
+        parts = [x.strip() for x in spec.split("|")]
+        if len(parts) != 3 or not all(parts):
+            raise EpubMetaError('Expected "type|title|href", got %r' % spec)
+        return parts
+
+    def _add_guide(self, spec):
+        rtype, title, href = self._split_ref(spec)
+        guide = self.root.find("{*}guide")
+        if guide is None:
+            guide = etree.SubElement(self.root, EM_OPF + "guide", nsmap={None: EM_NS["opf"]})
+        ref = etree.SubElement(guide, EM_OPF + "reference", nsmap={None: EM_NS["opf"]})
+        ref.set("type", rtype)
+        ref.set("title", title)
+        ref.set("href", href)
+
+    def _add_landmark(self, spec):
+        if self.version != "3":
+            raise EpubMetaError("Landmarks are EPUB 3; use --add-guide for an EPUB 2 book.")
+        rtype, title, href = self._split_ref(spec)
+        nav_name = self._nav_name()
+        if not nav_name:
+            raise EpubMetaError("This book has no EPUB 3 nav document to hold landmarks.")
+        sections = self._nav_sections(nav_name)
+        if "landmarks" in sections:
+            nav = sections["landmarks"][0]
+            ol = nav.find(".//" + _q(EM_XHTML_NS, "ol"))
+        else:
+            body = self._doc(nav_name).getroot().find(_q(EM_XHTML_NS, "body"))
+            if body is None:
+                raise EpubMetaError("Nav document has no <body>.")
+            nav = etree.SubElement(body, _q(EM_XHTML_NS, "nav"))
+            nav.set(_q(EM_OPS_NS, "type"), "landmarks")
+            nav.set("hidden", "hidden")
+            h = etree.SubElement(nav, _q(EM_XHTML_NS, "h2"))
+            h.text = "Landmarks"
+            ol = etree.SubElement(nav, _q(EM_XHTML_NS, "ol"))
+        li = etree.SubElement(ol, _q(EM_XHTML_NS, "li"))
+        a = etree.SubElement(li, _q(EM_XHTML_NS, "a"))
+        a.set(_q(EM_OPS_NS, "type"), rtype)
+        a.set("href", href)
+        a.text = title
+        self._dirty.add(nav_name)
+
+    # ---------------------------------------------------- content language
+    _ROOT_TAG = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?(html|ncx)\b[^>]*>", re.S | re.I)
+
+    @staticmethod
+    def _set_root_lang(raw, lang, add_lang_attr):
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:8]:
+            return None  # UTF-16: leave untouched
+        m = EpubMeta._ROOT_TAG.search(raw)
+        if not m:
+            return None
+        tag = m.group(0)
+        value = lang.encode("ascii")
+        new = tag
+
+        def put(tag, attr, val, force):
+            pat = re.compile(rb"(\s)" + re.escape(attr) + rb"\s*=\s*(\"[^\"]*\"|'[^']*')")
+            if pat.search(tag):
+                return pat.sub(lambda mm: mm.group(1) + attr + b'="' + val + b'"', tag, count=1)
+            if not force:
+                return tag
+            name_end = re.match(rb"<[^\s>/]+", tag).end()
+            return tag[:name_end] + b" " + attr + b'="' + val + b'"' + tag[name_end:]
+
+        new = put(new, b"xml:lang", value, True)
+        new = put(new, b"lang", value, add_lang_attr)
+        if new == tag:
+            return raw
+        return raw[:m.start()] + new + raw[m.end():]
+
+    def sync_content_language(self):
+        """Write the book's first dc:language into the XHTML/NCX root elements."""
+        lang = self._first("language")
+        if not lang or not re.match(r"^[A-Za-z0-9-]+$", lang):
+            raise EpubMetaError("Cannot sync content language: dc:language is missing or not a "
+                            "plain language tag (%r)." % lang)
+        wanted = {"application/xhtml+xml": self.version == "3",
+                  "application/x-dtbncx+xml": False, "text/html": False}
+        changed = 0
+        with zipfile.ZipFile(self.path) as zf:
+            names = set(zf.namelist())
+            for item in self._manifest_items():
+                mt = item.get("media-type")
+                if mt not in wanted:
+                    continue
+                name = posixpath.normpath(posixpath.join(self.opf_dir, unquote(item.get("href", ""))))
+                if name not in names:
+                    continue
+                raw = self.replacements.get(name) or zf.read(name)
+                new = self._set_root_lang(raw, lang, wanted[mt])
+                if new is not None and new != raw:
+                    self.replacements[name] = new
+                    changed += 1
+        return changed
+
+    def _touch_modified(self):
+        if self._keep_modified and not self._modified:
+            return
+        now = self._modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        existing = self._property_metas("dcterms:modified")
+        if existing:
+            existing[0].text = now
+        elif self.version == "3":
+            self._add_meta_property("dcterms:modified", now)
+
+    # ------------------------------------------------------------------ save
+    def save(self, out=None, backup=True):
+        out = out or self.path
+        self._touch_modified()
+        self._flush_docs()
+        opf_bytes = etree.tostring(self.root, xml_declaration=True, encoding="utf-8")
+        if self.root.nsmap.get(None) == EM_NS["opf"]:
+            # lxml may serialise new elements as <opf:meta> when an opf: prefix is
+            # also declared; that is the same namespace, but plain <meta> is what
+            # EPUB 2 readers (some not namespace-aware) expect.
+            opf_bytes = opf_bytes.replace(b"<opf:meta", b"<meta").replace(b"</opf:meta>", b"</meta>")
+        out_dir = os.path.dirname(os.path.abspath(out))
+        fd, tmp_path = tempfile.mkstemp(suffix=".epub", dir=out_dir)
+        os.close(fd)
+        try:
+            written = set()
+            with zipfile.ZipFile(self.path) as zin, zipfile.ZipFile(tmp_path, "w") as zout:
+                infos = zin.infolist()
+                # 'mimetype' must be first and uncompressed
+                for info in infos:
+                    if info.filename == "mimetype":
+                        zout.writestr("mimetype", zin.read(info), compress_type=zipfile.ZIP_STORED)
+                        written.add("mimetype")
+                for info in infos:
+                    name = info.filename
+                    if name in written or name in self.removed:
+                        continue
+                    if name == self.opf_path:
+                        data = opf_bytes
+                    elif name in self.replacements:
+                        data = self.replacements[name]
+                    else:
+                        data = zin.read(info)
+                    zout.writestr(info, data, compress_type=info.compress_type)
+                    written.add(name)
+                for name, data in self.replacements.items():
+                    if name not in written:
+                        zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            if backup and os.path.abspath(out) == os.path.abspath(self.path):
+                bak = self.path + ".bak"
+                if not os.path.exists(bak):
+                    os.replace(self.path, bak)
+                else:
+                    os.remove(self.path)
+            os.replace(tmp_path, out)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+        return out
+
+
+# ------------------------------------------------------------------ display
+def _person_str(p):
+    extras = []
+    if p["file_as"]:
+        extras.append("file-as: %s" % p["file_as"])
+    if p["role"]:
+        extras.append("role: %s" % p["role"])
+    return p["name"] + ("  (%s)" % ", ".join(extras) if extras else "")
+
+
+def print_info(info):
+    ver = "EPUB %s  (%s%s)" % (
+        info["version"], info["version_source"],
+        ", package version=%r" % info["declared_version"] if info["declared_version"] else "")
+    print("File        :", info["file"])
+    print("Format      :", ver)
+    print("EM_OPF         :", info["opf"])
+    print("Meta style  :", info["metadata_style"])
+    if info["features"]:
+        print("Detected    :")
+        for f in info["features"]:
+            print("   -", f)
+    print()
+    for t in info["titles"] or ["(none)"]:
+        print("Title       :", t)
+    if info["subtitle"]:
+        print("Subtitle    :", info["subtitle"])
+    if info["title_sort"]:
+        print("Title sort  :", info["title_sort"])
+    for p in info["authors"]:
+        print("Author      :", _person_str(p))
+    for p in info["contributors"]:
+        print("Contributor :", _person_str(p))
+    print("Publisher   :", info["publisher"] or "")
+    print("Language    :", ", ".join(info["language"]))
+    if info["dates"]:
+        for d in info["dates"]:
+            print("Date        : %s%s" % (d["value"], "  (%s)" % d["event"] if d["event"] else ""))
+    else:
+        print("Date        :")
+    if info["modified"]:
+        print("Modified    :", info["modified"])
+    for label, key in (("Type", "types"), ("Source", "sources"), ("Relation", "relations"),
+                       ("Coverage", "coverage"), ("Format", "formats")):
+        for v in info[key]:
+            print("%-12s: %s" % (label, v))
+    print("Subjects    :", ", ".join(info["subjects"]))
+    print("Rights      :", info["rights"] or "")
+    for i in info["identifiers"]:
+        tag = " [unique id]" if i["unique"] else ""
+        sch = " (%s)" % i["scheme"] if i["scheme"] else ""
+        print("Identifier  : %s%s%s" % (i["value"], sch, tag))
+    s = info["series"]
+    if s:
+        idx = " #%s" % _fmt_number(s["index"]) if s["index"] else ""
+        print("Series      : %s%s   [%s]" % (s["name"], idx, s["source"]))
+    else:
+        print("Series      :")
+    print("Cover       :", info["cover"] or "(none)")
+    if info["direction"]:
+        print("Direction   :", info["direction"])
+    if info["rating"] is not None:
+        print("Rating      : %s stars" % _fmt_number(info["rating"]))
+    if info["timestamp"]:
+        print("Timestamp   :", info["timestamp"])
+    for col, d in info["user_metadata"].items():
+        v = d["value"]
+        v = ", ".join(map(str, v)) if isinstance(v, list) else v
+        label = " (%s)" % d["name"] if d.get("name") else ""
+        print("Custom col  : %s%s = %s" % (col, label, "" if v is None else v))
+    props = info["properties"]
+    if props:
+        print("EPUB 3 properties:")
+        for dest, val in props.items():
+            name = EM_PROPERTY_FIELDS[dest][0] if dest in EM_PROPERTY_FIELDS else EM_CERTIFIER_FIELDS[dest][0]
+            print("   %s = %s" % (name, "; ".join(val) if isinstance(val, list) else val))
+    desc = info["description"]
+    if desc:
+        short = desc if len(desc) < 300 else desc[:297] + "..."
+        print("Description :", short.replace("\n", " "))
+    if info["other_meta"]:
+        print("Other meta  :")
+        for m in info["other_meta"]:
+            print("   %s = %s" % (m["name"], m["value"]))
+
+
+# ---------------------------------------------------------------- commands
+def _g(a, name):
+    return getattr(a, name, None)
+
+
+def apply_changes(book, a):
+    if _g(a, "title") is not None:
+        book.set_titles(a.title)
+    if _g(a, "subtitle") is not None:
+        book.set_subtitle(a.subtitle)
+    if _g(a, "title_sort") is not None:
+        book.set_title_sort(a.title_sort)
+    if _g(a, "author") is not None:
+        book.set_authors([x for x in a.author if x != ""])
+    if _g(a, "contributor") is not None:
+        book.set_contributors([x for x in a.contributor if x != ""])
+    if _g(a, "unique_id") is not None:
+        book.set_unique_identifier(a.unique_id)
+    if _g(a, "identifier") is not None:
+        book.set_identifiers([x for x in a.identifier if x != ""])
+    if _g(a, "language") is not None:
+        book.set_list("language", a.language, required=True)
+    for tag in EM_EXTRA_DC:
+        if _g(a, tag) is not None:
+            book.set_list(tag, getattr(a, tag))
+    for attr in ("publisher", "description", "rights"):
+        if _g(a, attr) is not None:
+            book.set_single(attr, getattr(a, attr))
+    if _g(a, "date") is not None or _g(a, "date_event") is not None:
+        book.set_date(_g(a, "date"), _g(a, "date_event"))
+    if _g(a, "modified") is not None:
+        book.set_modified(a.modified)
+    if _g(a, "keep_modified"):
+        book.keep_modified()
+    if _g(a, "subject") is not None:
+        book.set_multi("subject", [x for x in a.subject])
+    if _g(a, "series") is not None or _g(a, "series_index") is not None:
+        current = book.get_series()
+        name = a.series if a.series is not None else (current["name"] if current else "")
+        index = a.series_index if a.series_index is not None else (current["index"] if current else None)
+        book.set_series(name, index)
+    if _g(a, "direction") is not None:
+        book.set_direction(a.direction)
+    for dest in EM_PROPERTY_FIELDS:
+        if _g(a, dest) is not None:
+            book.set_property_field(dest, getattr(a, dest))
+    for dest in EM_CERTIFIER_FIELDS:
+        if _g(a, dest) is not None:
+            book.set_certifier_field(dest, getattr(a, dest))
+    if _g(a, "rating") is not None:
+        book.set_rating(a.rating)
+    if _g(a, "timestamp") is not None:
+        book.set_timestamp(a.timestamp)
+    for pair in _g(a, "meta") or []:
+        if "=" not in pair:
+            raise EpubMetaError("--meta expects name=value, got %r" % pair)
+        k, v = pair.split("=", 1)
+        book.set_custom(k.strip(), v)
+    for spec in _g(a, "user_meta") or []:
+        book.set_user_metadata(spec)
+    for pair in _g(a, "add_meta") or []:
+        if "=" not in pair:
+            raise EpubMetaError("--add-meta expects name=value, got %r" % pair)
+        k, v = pair.split("=", 1)
+        book.add_custom(k.strip(), v)
+    for spec in _g(a, "remove_meta") or []:
+        book.remove_custom(spec)
+    if _g(a, "cover"):
+        book.set_cover(a.cover)
+    if _g(a, "sync_content_language"):
+        n = book.sync_content_language()
+        print("Updated the language of %d content file(s)." % n)
+
+
+def cmd_show(a):
+    book = EpubMeta(a.epub)
+    info = book.info()
+    if a.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print_info(info)
+
+
+def cmd_set(a):
+    book = EpubMeta(a.epub)
+    apply_changes(book, a)
+    out = book.save(a.output, backup=not a.no_backup)
+    print("Saved:", out)
+
+
+def cmd_toc(a):
+    book = EpubMeta(a.epub)
+    editing = a.rename or a.remove or a.add_landmark or a.add_guide
+    if editing:
+        book.edit_outline(a.rename or (), a.remove or (), a.add_landmark or (), a.add_guide or ())
+        print("Saved:", book.save(a.output, backup=not a.no_backup))
+        return
+    out = book.outline()
+    if a.json:
+        print(json.dumps({sec: [{k: e[k] for k in ("id", "depth", "title", "href")} for e in ents]
+                          for sec, ents in out["primary"].items()}, indent=2, ensure_ascii=False))
+        return
+    if not out["primary"]:
+        print("No table of contents, landmarks, page list or guide found.")
+        return
+    print("Sources     :", " + ".join(out["sources"] + (["guide"] if "guide" in out["primary"] else [])))
+    for sec, ents in out["primary"].items():
+        mir = out["mirror"].get(sec)
+        note = "  (mirrored in NCX, %d entries)" % len(mir) if mir is not None else ""
+        print("\n[%s]%s" % (sec, note))
+        for e in ents:
+            kind = "  <%s>" % e["type"] if e.get("type") else ""
+            print("  %-12s %s%s%s  ->  %s" % (e["id"], "    " * e["depth"], e["title"], kind, e["href"]))
+
+
+def _ask(label, current):
+    shown = current if current else ""
+    raw = input("%s [%s]: " % (label, shown)).strip()
+    if raw == "":
+        return None          # keep
+    if raw == "-":
+        return ""            # clear
+    return raw
+
+
+def _split(v, sep):
+    return [x.strip() for x in v.split(sep)] if v else []
+
+
+def cmd_edit(a):
+    book = EpubMeta(a.epub)
+    info = book.info()
+    print("EPUB %s (%s). Enter = keep, '-' = clear.\n" % (info["version"], info["metadata_style"]))
+    ns = argparse.Namespace()
+    v = _ask("Title(s) (separate with ';')", "; ".join(info["titles"]))
+    if v:
+        ns.title = _split(v, ";")
+    elif v == "":
+        print("  (a title is required; kept)")
+    if book.version == "3" or info["subtitle"]:
+        ns.subtitle = _ask("Subtitle", info["subtitle"])
+    ns.title_sort = _ask("Title sort name", info["title_sort"])
+    authors_now = "; ".join(
+        p["name"] + ("|" + p["file_as"] if p["file_as"] else "") for p in info["authors"])
+    v = _ask("Authors (separate with ';', optional 'Name|File As')", authors_now)
+    if v is not None:
+        ns.author = _split(v, ";")
+    contribs_now = "; ".join(
+        "|".join([p["name"], p["file_as"] or "", p["role"] or ""]).rstrip("|")
+        for p in info["contributors"])
+    v = _ask("Contributors ('Name|File As|role', separate with ';')", contribs_now)
+    if v is not None:
+        ns.contributor = _split(v, ";")
+    others = [i for i in info["identifiers"] if not i["unique"]]
+    ids_now = "; ".join(
+        ("%s:%s" % (i["scheme"], i["value"]) if i["scheme"] and not i["value"].lower().startswith("urn:")
+         else i["value"]) for i in others)
+    v = _ask("Other identifiers (e.g. isbn:978..., separate with ';')", ids_now)
+    if v is not None:
+        ns.identifier = _split(v, ";")
+    uniq = next((i["value"] for i in info["identifiers"] if i["unique"]), "")
+    ns.unique_id = _ask("Unique identifier (book identity - change with care)", uniq)
+    if ns.unique_id == "":
+        ns.unique_id = None
+    ns.publisher = _ask("Publisher", info["publisher"])
+    v = _ask("Language(s) (separate with ';')", "; ".join(info["language"]))
+    if v:
+        ns.language = _split(v, ";")
+    ns.date = _ask("Date", info["date"])
+    ns.rights = _ask("Rights", info["rights"])
+    ns.description = _ask("Description", (info["description"] or "")[:60])
+    v = _ask("Subjects (comma separated)", ", ".join(info["subjects"]))
+    if v is not None:
+        ns.subject = _split(v, ",")
+    for label, key, tag in (("Type", "types", "type"), ("Source", "sources", "source"),
+                            ("Relation", "relations", "relation"),
+                            ("Coverage", "coverage", "coverage"), ("Format", "formats", "format")):
+        v = _ask("%s (separate with ';')" % label, "; ".join(info[key]))
+        if v is not None:
+            setattr(ns, tag, _split(v, ";"))
+    s = info["series"] or {}
+    ns.series = _ask("Series", s.get("name"))
+    ns.series_index = _ask("Series index", s.get("index"))
+    ns.rating = _ask("Rating, 0-5 stars", info["rating"])
+    if book.version == "3":
+        ns.direction = _ask("Reading direction (ltr / rtl / default)", info["direction"])
+    ns.cover = _ask("New cover image path", info["cover"])
+    if ns.cover == "":
+        ns.cover = None
+    if book.version == "3" and input("Edit accessibility / rendition fields? [y/N]: ").strip().lower() == "y":
+        print("  (several values: separate with ';')")
+        for dest, (prop, _pf, multi, _ch, hint) in EM_PROPERTY_FIELDS.items():
+            cur = info["properties"].get(dest)
+            cur = "; ".join(cur) if isinstance(cur, list) else cur
+            v = _ask("%s  [%s]" % (prop, hint), cur)
+            if v is not None:
+                setattr(ns, dest, _split(v, ";") if multi else v)
+    if getattr(ns, "language", None) and input(
+            "Also set the language inside the content files (xml:lang / lang)? [y/N]: "
+            ).strip().lower() == "y":
+        ns.sync_content_language = True
+    if all(v is None for v in vars(ns).values()):
+        print("\nNothing changed.")
+        return
+    apply_changes(book, ns)
+    print("\nSaved:", book.save(backup=True))
+
+
+# ------------------------------------------------------------------ web UI
+# `epub_meta.py web [book.epub]` starts a small server on 127.0.0.1 and opens a
+# form with every editable field. The form sends only what you changed; the
+# edits are applied by the very same code as the command line.
+WEB_TOC_KEYS = ("rename", "remove", "add_landmark", "add_guide")
+WEB_LIST_KEYS = {"title", "language", "type", "source", "relation", "coverage", "format", "subject",
+                 "author", "contributor", "identifier", "add_meta", "remove_meta", "meta", "user_meta"}
+WEB_LIST_KEYS |= {d for d, v in EM_PROPERTY_FIELDS.items() if v[2]}
+WEB_LIST_KEYS |= set(WEB_TOC_KEYS)
+WEB_STR_KEYS = {"subtitle", "title_sort", "unique_id", "publisher", "description", "rights", "date",
+                "date_event", "modified", "series", "series_index", "direction", "rating", "timestamp",
+                "cover_name", "cover_b64"}
+WEB_STR_KEYS |= {d for d, v in EM_PROPERTY_FIELDS.items() if not v[2]}
+WEB_STR_KEYS |= set(EM_CERTIFIER_FIELDS)
+WEB_BOOL_KEYS = {"keep_modified", "sync_content_language"}
+
+
+def web_clean_changes(raw):
+    """Validate the JSON the page sends; return a dict with only known keys/types."""
+    if not isinstance(raw, dict):
+        raise EpubMetaError("Malformed request.")
+    out = {}
+    for k, v in raw.items():
+        if k in WEB_LIST_KEYS:
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise EpubMetaError("Field %r must be a list of text values." % k)
+        elif k in WEB_STR_KEYS:
+            if not isinstance(v, str):
+                raise EpubMetaError("Field %r must be text." % k)
+        elif k in WEB_BOOL_KEYS:
+            if not isinstance(v, bool):
+                raise EpubMetaError("Field %r must be true/false." % k)
+        else:
+            raise EpubMetaError("Unknown field %r." % k)
+        out[k] = v
+    return out
+
+
+def _shell_quote(s, shell):
+    if shell == "powershell":
+        return "'" + s.replace("'", "''") + "'"
+    if shell == "cmd":
+        return '"' + s.replace('"', '""') + '"'
+    return shlex.quote(s)
+
+
+def web_build_command(epub, changes, shell="bash"):
+    """Turn a validated changes dict into the equivalent command line(s)."""
+    cont = {"bash": " \\\n  ", "powershell": " `\n  ", "cmd": " ^\n  "}.get(shell, " \\\n  ")
+    q = lambda s: _shell_quote(s, shell)
+    prog = "python epub_meta.py" if shell != "bash" else "python3 epub_meta.py"
+    set_parts, toc_parts = [], []
+    for k, v in changes.items():
+        if k in ("cover_b64",):
+            continue
+        flag = "--" + k.replace("_", "-")
+        target = toc_parts if k in WEB_TOC_KEYS else set_parts
+        if k == "cover_name":
+            set_parts.append("--cover " + q(v))
+        elif isinstance(v, bool):
+            if v:
+                target.append(flag)
+        elif isinstance(v, list):
+            if not v:
+                target.append(flag + ' ""' if shell == "cmd" else flag + " ''" if shell == "powershell" else flag + " ''")
+            for x in v:
+                target.append("%s %s" % (flag, q(x)))
+        else:
+            target.append("%s %s" % (flag, q(v)))
+    cmds = []
+    if set_parts:
+        cmds.append(cont.join(["%s set %s" % (prog, q(epub))] + set_parts))
+    if toc_parts:
+        cmds.append(cont.join(["%s toc %s" % (prog, q(epub))] + toc_parts))
+    return "\n".join(cmds)
+
+
+def web_apply(path, changes, out=None, backup=True):
+    """Apply a changes dict to the EPUB at `path`; returns (saved_path, messages)."""
+    book = EpubMeta(path)
+    meta = {k: v for k, v in changes.items()
+            if k not in WEB_TOC_KEYS and k not in ("cover_name", "cover_b64")}
+    ns = argparse.Namespace(**meta)
+    tmpdir = None
+    err, outbuf = io.StringIO(), io.StringIO()
+    try:
+        if changes.get("cover_b64"):
+            ext = os.path.splitext(changes.get("cover_name", ""))[1].lower()
+            if ext not in EM_IMAGE_TYPES:
+                raise EpubMetaError("Unsupported cover type %r (use %s)" % (ext, ", ".join(EM_IMAGE_TYPES)))
+            try:
+                data = base64.b64decode(changes["cover_b64"], validate=True)
+            except ValueError:
+                raise EpubMetaError("The cover image could not be read.")
+            tmpdir = tempfile.mkdtemp(prefix="epubmeta_cover_")
+            cover = os.path.join(tmpdir, "cover" + ext)
+            with open(cover, "wb") as fh:
+                fh.write(data)
+            ns.cover = cover
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(outbuf):
+            apply_changes(book, ns)
+            toc = {k: changes[k] for k in WEB_TOC_KEYS if changes.get(k)}
+            if toc:
+                book.edit_outline(toc.get("rename", ()), toc.get("remove", ()),
+                                  toc.get("add_landmark", ()), toc.get("add_guide", ()))
+        saved = book.save(out, backup=backup)
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    msgs = [l.strip() for l in (err.getvalue() + outbuf.getvalue()).splitlines() if l.strip()]
+    return saved, [m.replace("warning: ", "", 1) for m in msgs]
+
+
+class _WebSession:
+    def __init__(self, path=None):
+        self.lock = threading.Lock()
+        self.tmp = tempfile.mkdtemp(prefix="epubmeta_web_")
+        self.path = path
+        self.name = os.path.basename(path) if path else None
+        self.mode = "file" if path else "upload"
+        self.downloads = {}
+
+
+def web_state(sess):
+    if not sess.path:
+        return {"loaded": False}
+    book = EpubMeta(sess.path)
+    info = book.info()
+    out = book.outline()
+    toc = [{"id": e["id"], "section": sec, "depth": e["depth"], "title": e["title"],
+            "href": e["href"], "type": e.get("type")}
+           for sec, ents in out["primary"].items() for e in ents]
+    schema = {d: {"prop": v[0], "multi": v[2], "choices": v[3], "hint": v[4]}
+              for d, v in EM_PROPERTY_FIELDS.items()}
+    return {"loaded": True, "name": sess.name, "mode": sess.mode, "info": info, "toc": toc,
+            "sources": out["sources"], "schema": schema,
+            "certifier": {d: {"prop": v[0]} for d, v in EM_CERTIFIER_FIELDS.items()}}
+
+
+def _make_web_handler():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "epub-meta-web"
+
+        def log_message(self, *a):
+            pass
+
+        # -- helpers
+        def _send(self, code, body, ctype, headers=None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
+        def _fail(self, msg, code=400):
+            self._json({"error": msg}, code)
+
+        def _guard(self, need_token=True):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+            if host not in ("127.0.0.1", "localhost"):
+                self._fail("Forbidden host.", 403)
+                return False
+            if need_token:
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
+                if not secrets.compare_digest(tok, self.server.token):
+                    self._fail("Forbidden.", 403)
+                    return False
+            return True
+
+        def _body(self, limit):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > limit:
+                raise EpubMetaError("File too large (limit %d MB)." % (limit // (1024 * 1024)))
+            return self.rfile.read(n)
+
+        # -- routes
+        def do_GET(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route == "/":
+                if not self._guard(need_token=False):
+                    return
+                page = WEB_HTML.replace("__TOKEN__", self.server.token)
+                return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
+                                  {"Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; "
+                                   "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"})
+            if not self._guard():
+                return
+            sess = self.server.sess
+            try:
+                if route == "/api/state":
+                    with sess.lock:
+                        return self._json(web_state(sess))
+                if route == "/api/cover":
+                    with sess.lock:
+                        book = EpubMeta(sess.path)
+                        name = book.get_cover_zip_path()
+                        if not name:
+                            return self._fail("No cover.", 404)
+                        with zipfile.ZipFile(sess.path) as zf:
+                            data = zf.read(name)
+                    ext = os.path.splitext(name)[1].lower()
+                    return self._send(200, data, EM_IMAGE_TYPES.get(ext, "application/octet-stream"))
+                if route.startswith("/api/download/"):
+                    tok = route.rsplit("/", 1)[1]
+                    item = sess.downloads.get(tok)
+                    if not item:
+                        return self._fail("Download expired.", 404)
+                    with open(item[0], "rb") as fh:
+                        data = fh.read()
+                    fname = urllib.parse.quote(item[1])
+                    return self._send(200, data, "application/epub+zip",
+                                      {"Content-Disposition": "attachment; filename*=UTF-8''" + fname})
+            except EpubMetaError as exc:
+                return self._fail(str(exc))
+            self._fail("Not found.", 404)
+
+        def do_POST(self):
+            route = urllib.parse.urlparse(self.path).path
+            if not self._guard():
+                return
+            sess = self.server.sess
+            try:
+                if route == "/api/upload":
+                    data = self._body(400 * 1024 * 1024)
+                    name = os.path.basename(urllib.parse.unquote(self.headers.get("X-Filename") or "book.epub"))
+                    name = re.sub(r"[^\w .()-]", "_", name) or "book.epub"
+                    if not name.lower().endswith(".epub"):
+                        name += ".epub"
+                    dest = os.path.join(sess.tmp, "up_%s_%s" % (secrets.token_hex(4), name))
+                    with open(dest, "wb") as fh:
+                        fh.write(data)
+                    try:
+                        EpubMeta(dest)
+                    except Exception:
+                        os.remove(dest)
+                        raise
+                    with sess.lock:
+                        sess.path, sess.name, sess.mode = dest, name, "upload"
+                        return self._json(web_state(sess))
+                if route == "/api/quit":
+                    self._json({"ok": True})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    return
+                try:
+                    req = json.loads(self._body(60 * 1024 * 1024) or b"{}")
+                except ValueError:
+                    raise EpubMetaError("Malformed request.")
+                if route == "/api/command":
+                    changes = web_clean_changes(req.get("changes") or {})
+                    shell = req.get("shell") if req.get("shell") in ("bash", "powershell", "cmd") else "bash"
+                    return self._json({"command": web_build_command(sess.name or "book.epub", changes, shell)})
+                if route == "/api/save":
+                    changes = web_clean_changes(req.get("changes") or {})
+                    if not changes:
+                        raise EpubMetaError("Nothing to save.")
+                    if not sess.path:
+                        raise EpubMetaError("No book is open.")
+                    with sess.lock:
+                        if req.get("mode") == "inplace":
+                            if sess.mode != "file":
+                                raise EpubMetaError("This book was uploaded; use 'Download edited copy'.")
+                            _p, msgs = web_apply(sess.path, changes, out=None, backup=True)
+                            return self._json({"saved": sess.path, "messages": msgs})
+                        stem = os.path.splitext(sess.name)[0]
+                        fname = stem + "-edited.epub"
+                        out = os.path.join(sess.tmp, "dl_%s.epub" % secrets.token_hex(6))
+                        _p, msgs = web_apply(sess.path, changes, out=out, backup=False)
+                        tok = secrets.token_urlsafe(12)
+                        sess.downloads[tok] = (out, fname)
+                        return self._json({"download": "/api/download/" + tok, "filename": fname,
+                                           "messages": msgs})
+            except EpubMetaError as exc:
+                return self._fail(str(exc))
+            except Exception as exc:  # keep the server alive, show the reason in the page
+                return self._fail("%s: %s" % (type(exc).__name__, exc), 500)
+            self._fail("Not found.", 404)
+
+    return Handler
+
+
+def cmd_web(a):
+    path = None
+    if a.epub:
+        path = os.path.abspath(a.epub)
+        EpubMeta(path)  # fail early with a clear message if it is not an EPUB
+    sess = _WebSession(path)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), _make_web_handler())
+    srv.token = secrets.token_urlsafe(18)
+    srv.sess = sess
+    url = "http://127.0.0.1:%d/" % srv.server_address[1]
+    print("EPUB metadata editor is running at", url, flush=True)
+    print("Only this computer can reach it. Press Ctrl+C (or use Quit in the page) to stop.", flush=True)
+    if not a.no_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        shutil.rmtree(sess.tmp, ignore_errors=True)
+        print("Stopped.", flush=True)
+
+
+WEB_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EPUB metadata editor</title>
+<style>
+:root{
+  --bg:#f6f5f2; --panel:#ffffff; --ink:#1c1b19; --muted:#6b6963; --line:#dedbd3;
+  --accent:#2f5d50; --accent-ink:#ffffff; --accent-soft:#e3eee9; --warn:#8a5a00; --warn-bg:#fff4dc;
+  --err:#a12622; --err-bg:#fde9e7; --chip:#ece9e1; --radius:10px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{ --bg:#161614; --panel:#201f1d; --ink:#ecebe6; --muted:#a09d95; --line:#38362f;
+    --accent:#6fb59f; --accent-ink:#0f1a16; --accent-soft:#22332d; --warn:#e8b64d; --warn-bg:#33290f;
+    --err:#f09a95; --err-bg:#3a1a18; --chip:#302e29; }
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:84px}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:14px 20px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;font-weight:650}
+.badge{font-size:12px;padding:2px 9px;border-radius:99px;background:var(--accent-soft);color:var(--accent);font-weight:600}
+.fname{color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40vw}
+.spacer{flex:1}
+button,.btn{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:7px 14px;border-radius:8px;cursor:pointer}
+button:hover,.btn:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button.primary:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+button.small{padding:3px 9px;font-size:13px}
+button.danger:hover{border-color:var(--err);color:var(--err)}
+.layout{display:grid;grid-template-columns:200px minmax(0,1fr);gap:20px;max-width:1100px;margin:20px auto;padding:0 20px}
+nav.tabs{display:flex;flex-direction:column;gap:2px;position:sticky;top:78px;align-self:start}
+nav.tabs button{text-align:left;border:0;background:transparent;padding:8px 12px;border-radius:8px;color:var(--muted)}
+nav.tabs button.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+nav.tabs .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-left:6px;vertical-align:middle}
+main{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px;min-height:300px}
+main h2{margin:0 0 4px;font-size:18px}
+main .lead{margin:0 0 18px;color:var(--muted);font-size:13.5px}
+.field{margin-bottom:16px}
+.field>label{display:block;font-weight:600;font-size:13.5px;margin-bottom:5px}
+.hint{color:var(--muted);font-size:12.5px;margin-top:4px}
+input[type=text],input[type=number],input:not([type]),textarea,select{width:100%;font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+input:focus,textarea:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:transparent}
+textarea{resize:vertical}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:7px}
+.row input,.row select{flex:1;min-width:0}
+.row .tag{font-size:11px;color:var(--muted);width:44px;flex:none}
+.row.people input:nth-child(1){flex:2}
+.tags{display:flex;flex-wrap:wrap;gap:6px;border:1px solid var(--line);border-radius:8px;padding:6px;background:var(--bg)}
+.tags:focus-within{outline:2px solid var(--accent);outline-offset:-1px}
+.tags input{flex:1;min-width:140px;border:0;background:transparent;padding:3px 4px}
+.tags input:focus{outline:none}
+.chip{background:var(--chip);border-radius:99px;padding:2px 4px 2px 11px;font-size:13px;display:inline-flex;align-items:center;gap:4px}
+.chip button{border:0;background:transparent;padding:0 6px;color:var(--muted);font-size:15px;line-height:1}
+.note{padding:9px 12px;border-radius:8px;background:var(--warn-bg);color:var(--warn);font-size:13px;margin-bottom:16px}
+.note.err{background:var(--err-bg);color:var(--err)}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+fieldset:disabled{opacity:.45}
+.cover{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}
+.cover img{max-width:180px;max-height:260px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.dropzone{border:2px dashed var(--line);border-radius:var(--radius);padding:60px 20px;text-align:center;color:var(--muted)}
+.dropzone.over{border-color:var(--accent);background:var(--accent-soft)}
+.toc-row{display:flex;gap:8px;align-items:center;margin-bottom:6px}
+.toc-row input[type=text]{flex:1}
+.toc-row .href{color:var(--muted);font-size:12px;font-family:var(--mono);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toc-row.gone input[type=text]{text-decoration:line-through;opacity:.5}
+.toc-sec{margin:20px 0 8px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.chg{border-left:3px solid var(--accent);padding-left:10px}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:12px 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;z-index:6}
+.bar .count{color:var(--muted);font-size:13.5px}
+.drawer{position:fixed;left:0;right:0;bottom:61px;background:var(--panel);border-top:1px solid var(--line);padding:14px 20px;z-index:5;max-height:46vh;overflow:auto;box-shadow:0 -8px 24px rgba(0,0,0,.12)}
+.drawer pre{margin:8px 0;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font:12.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-all}
+.toasts{position:fixed;right:16px;bottom:78px;display:flex;flex-direction:column;gap:8px;z-index:9;max-width:min(440px,90vw)}
+.toast{padding:10px 14px;border-radius:8px;background:var(--ink);color:var(--bg);font-size:13.5px;box-shadow:0 6px 20px rgba(0,0,0,.25);white-space:pre-wrap}
+.toast.err{background:var(--err);color:#fff}
+.toast.warn{background:var(--warn);color:#fff}
+.hidden{display:none!important}
+@media(max-width:760px){
+  .layout{grid-template-columns:1fr}
+  nav.tabs{flex-direction:row;overflow-x:auto;position:static}
+  nav.tabs button{white-space:nowrap}
+  .grid2{grid-template-columns:1fr}
+  main{padding:16px}
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>EPUB metadata editor</h1>
+  <span class="badge hidden" id="ver"></span>
+  <span class="fname" id="fname"></span>
+  <span class="spacer"></span>
+  <button id="openBtn" type="button">Open another EPUB…</button>
+  <input id="openInput" type="file" accept=".epub,application/epub+zip" class="hidden">
+  <button id="quitBtn" type="button" class="ghost" title="Stop the local server">Quit</button>
+</header>
+
+<div class="layout" id="layout">
+  <nav class="tabs" id="tabs"></nav>
+  <main id="pane"></main>
+</div>
+
+<div class="drawer hidden" id="drawer">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <strong>Equivalent command</strong>
+    <select id="shell" style="width:auto">
+      <option value="bash">bash / zsh</option>
+      <option value="powershell">PowerShell</option>
+      <option value="cmd">Windows cmd</option>
+    </select>
+    <span class="spacer"></span>
+    <button type="button" class="small" id="copyCmd">Copy</button>
+    <button type="button" class="small" id="dlCmd">Download script</button>
+    <button type="button" class="small ghost" id="closeDrawer">Close</button>
+  </div>
+  <pre id="cmdText"></pre>
+  <div class="hint">Runs the same edits from a terminal. The cover file name is a placeholder: put your image next to the book or adjust the path.</div>
+</div>
+
+<div class="bar" id="bar">
+  <button class="primary" id="saveBtn" type="button">Save to file</button>
+  <button id="dlBtn" type="button">Download edited copy</button>
+  <button id="cmdBtn" type="button">Show command</button>
+  <span class="count" id="count"></span>
+  <span class="spacer"></span>
+  <button id="resetBtn" type="button" class="ghost">Discard changes</button>
+</div>
+<div class="toasts" id="toasts"></div>
+
+<script>
+"use strict";
+const TOKEN = "__TOKEN__";
+let S = null;      // server state
+let V = {};        // current form values
+let V0 = {};       // values as loaded
+let current = "basics";
+
+const ROLES = [["aut","Author"],["trl","Translator"],["edt","Editor"],["ill","Illustrator"],["pbl","Publisher"],
+  ["cov","Cover designer"],["cre","Creator"],["ctb","Contributor"],["adp","Adapter"],["aft","Afterword"],
+  ["aui","Foreword"],["pht","Photographer"],["nrt","Narrator"],["com","Compiler"],["prt","Printer"],["bkp","Book producer"]];
+const SCHEMES = ["isbn","doi","uuid","issn","asin","uri","oclc","lccn"];
+const A11Y_FEATURES = ["alternativeText","annotations","bookmarks","braille","captions","ChemML","describedMath","displayTransformability","highContrastDisplay","index","largePrint","latex","longDescription","MathML","none","printPageNumbers","readingOrder","rubyAnnotations","signLanguage","structuralNavigation","synchronizedAudioText","tableOfContents","taggedPDF","tactileGraphic","tactileObject","timingControl","transcript","ttsMarkup","unknown","unlocked"];
+const HAZARDS = ["none","flashing","noFlashingHazard","motionSimulation","noMotionSimulationHazard","sound","noSoundHazard","unknown","unknownFlashingHazard","unknownMotionSimulationHazard","unknownSoundHazard"];
+const ACCESS_MODES = ["textual","visual","auditory","tactile","chartOnVisual","chemOnVisual","diagramOnVisual","mathOnVisual","musicOnVisual","textOnVisual","colorDependent"];
+const TYPES = ["Novel","Short stories","Non-fiction","Poetry","Textbook","Comic","Manual","Magazine"];
+const FORMATS = ["application/epub+zip"];
+
+/* ---------- tiny DOM helper ---------- */
+function h(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs || {})){
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, "");
+    else e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(3)){
+    if (kid == null || kid === false) continue;
+    e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return e;
+}
+const $ = (s) => document.querySelector(s);
+async function api(path, opts = {}){
+  const r = await fetch(path, {...opts, headers: {"X-Token": TOKEN, ...(opts.headers || {})}});
+  const t = await r.text();
+  let j; try { j = JSON.parse(t); } catch { j = {error: t}; }
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+function toast(msg, kind = "", ms = 5200){
+  const t = h("div", {class: "toast " + kind}, msg);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), ms);
+}
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const isV3 = () => S && S.info.version === "3";
+
+/* ---------- widgets ---------- */
+let dlCount = 0;
+function datalist(options){
+  const id = "dl" + (++dlCount);
+  const dl = h("datalist", {id}, options.map(o => Array.isArray(o) ? h("option", {value:o[0]}, o[1]) : h("option", {value:o})));
+  return [id, dl];
+}
+function textIn(k, o = {}){
+  const e = h(o.area ? "textarea" : "input", {type: o.area ? null : (o.type || "text"), rows: o.area ? 5 : null,
+    placeholder: o.placeholder || "", step: o.step, min: o.min, max: o.max, list: o.list});
+  e.value = V[k] ?? "";
+  e.addEventListener("input", () => { V[k] = e.value; refresh(); });
+  return e;
+}
+function selIn(k, opts){
+  const e = h("select", {}, opts.map(([v, l]) => h("option", {value: v}, l)));
+  e.value = V[k] ?? "";
+  e.addEventListener("change", () => { V[k] = e.value; refresh(); });
+  return e;
+}
+function checkIn(k, label){
+  const c = h("input", {type: "checkbox"});
+  c.checked = !!V[k];
+  c.addEventListener("change", () => { V[k] = c.checked; refresh(); });
+  return h("label", {style: "display:flex;gap:8px;align-items:center;font-weight:400"}, c, label);
+}
+function field(label, widget, hint, cls = ""){
+  return h("div", {class: "field " + cls}, label ? h("label", {}, label) : null, widget, hint ? h("div", {class: "hint"}, hint) : null);
+}
+function tags(k, suggest = [], placeholder = "type and press Enter", store = V){
+  const wrap = h("div", {class: "tags"});
+  const [id, dl] = datalist(suggest);
+  const input = h("input", {type: "text", placeholder, list: id});
+  const get = () => store[k];
+  const set = (a) => { store[k] = a; refresh(); };
+  function draw(){
+    wrap.querySelectorAll(".chip").forEach(c => c.remove());
+    get().forEach((t, i) => wrap.insertBefore(
+      h("span", {class: "chip"}, t, h("button", {type: "button", title: "remove", onclick: () => { const a = get().slice(); a.splice(i, 1); set(a); draw(); }}, "×")), input));
+  }
+  function add(raw){
+    const parts = raw.split(/\n/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    set([...get(), ...parts.filter(p => !get().includes(p))]);
+    input.value = ""; draw();
+  }
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter"){ e.preventDefault(); add(input.value); }
+    else if (e.key === "Backspace" && !input.value && get().length){ const a = get().slice(); a.pop(); set(a); draw(); }
+  });
+  input.addEventListener("blur", () => add(input.value));
+  input.addEventListener("paste", e => {
+    const t = (e.clipboardData || window.clipboardData).getData("text");
+    if (t.includes("\n")){ e.preventDefault(); add(t); }
+  });
+  wrap.append(input, dl);
+  draw();
+  return wrap;
+}
+function listRows(k, o = {}){
+  const box = h("div");
+  function draw(){
+    box.replaceChildren();
+    V[k].forEach((val, i) => {
+      const inp = h("input", {type: "text", placeholder: o.placeholder || ""});
+      inp.value = val;
+      inp.addEventListener("input", () => { V[k][i] = inp.value; refresh(); });
+      box.append(h("div", {class: "row"},
+        o.labels ? h("span", {class: "tag"}, i === 0 ? o.labels[0] : o.labels[1]) : null, inp,
+        h("button", {type: "button", class: "small danger", title: "remove", onclick: () => { V[k].splice(i, 1); draw(); refresh(); }}, "−")));
+    });
+    box.append(h("button", {type: "button", class: "small", onclick: () => { V[k].push(""); draw(); box.querySelector(".row:last-of-type input").focus(); }}, "+ add"));
+  }
+  draw();
+  return box;
+}
+function rowsWidget(k, cols, newRow, o = {}){
+  const box = h("div");
+  function draw(){
+    box.replaceChildren();
+    V[k].forEach((row, i) => {
+      const r = h("div", {class: "row " + (o.cls || "")});
+      cols.forEach(c => {
+        let inp;
+        if (c.select){ inp = h("select", {}, c.select.map(([v, l]) => h("option", {value: v}, l))); }
+        else { const [id, dl] = c.list ? datalist(c.list) : [null, null]; inp = h("input", {type: "text", placeholder: c.ph || "", list: id}); if (dl) r.append(dl); }
+        inp.value = row[c.key] ?? "";
+        inp.addEventListener("input", () => { row[c.key] = inp.value; refresh(); });
+        inp.addEventListener("change", () => { row[c.key] = inp.value; refresh(); });
+        r.append(inp);
+      });
+      r.append(h("button", {type: "button", class: "small danger", title: "remove", onclick: () => { V[k].splice(i, 1); draw(); refresh(); }}, "−"));
+      box.append(r);
+    });
+    box.append(h("button", {type: "button", class: "small", onclick: () => { V[k].push(newRow()); draw(); refresh(); }}, "+ add"));
+  }
+  draw();
+  return box;
+}
+
+/* ---------- loading ---------- */
+const personRow = (p) => ({name: p.name || "", file_as: p.file_as || "", role: p.role || ""});
+function idRow(x){
+  const urn = /^urn:/i.test(x.value);
+  return {scheme: urn ? "" : (x.scheme || ""), value: x.value};
+}
+function initValues(){
+  const i = S.info, p = i.properties || {};
+  const arr = (x) => Array.isArray(x) ? x.slice() : (x ? [x] : []);
+  V = {
+    title: i.titles.slice(), subtitle: i.subtitle || "", title_sort: i.title_sort || "", language: i.language.slice(),
+    date: i.date || "", date_event: (i.dates[0] && i.dates[0].event) || "",
+    author: i.authors.map(personRow), contributor: i.contributors.map(personRow),
+    identifier: i.identifiers.filter(x => !x.unique).map(idRow),
+    unique_id: (i.identifiers.find(x => x.unique) || {}).value || "",
+    publisher: i.publisher || "", rights: i.rights || "", description: i.description || "",
+    subject: i.subjects.slice(), type: i.types.slice(), source: i.sources.slice(), relation: i.relations.slice(),
+    coverage: i.coverage.slice(), format: i.formats.slice(),
+    series: (i.series && i.series.name) || "", series_index: (i.series && i.series.index != null) ? String(i.series.index) : "",
+    rating: i.rating == null ? "" : String(i.rating), timestamp: i.timestamp || "",
+    direction: i.direction || "", modified: "", keep_modified: false, sync_content_language: false,
+    meta: i.other_meta.map((m, n) => ({id: n, name: m.name, value: m.value == null ? "" : String(m.value)})),
+    user: Object.fromEntries(Object.entries(i.user_metadata || {}).map(([c, d]) =>
+      [c, Array.isArray(d.value) ? d.value.slice() : (d.value == null ? "" : String(d.value))])),
+    tocTitles: {}, tocRemoved: [], newLandmarks: [], newGuides: [], cover: null,
+  };
+  for (const [dest, d] of Object.entries(S.schema)) V[dest] = d.multi ? arr(p[dest]) : (p[dest] || "");
+  for (const dest of Object.keys(S.certifier)) V[dest] = p[dest] || "";
+  V0 = clone(V);
+}
+async function loadState(keepTab){
+  S = await api("/api/state");
+  if (S.loaded){ initValues(); if (!keepTab) current = "basics"; }
+  render();
+}
+
+/* ---------- diff -> changes ---------- */
+function personSpec(r){
+  const parts = [r.name.trim(), r.file_as.trim(), r.role.trim()];
+  while (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
+  return parts.join("|");
+}
+const idSpec = (r) => r.scheme.trim() ? r.scheme.trim() + ":" + r.value.trim() : r.value.trim();
+function collect(){
+  if (!S || !S.loaded) return {};
+  const c = {}, v3 = isV3();
+  const simple = ["subtitle","title_sort","date","publisher","rights","description","series","series_index","rating","timestamp","unique_id"];
+  const lists = ["title","language","subject","type","source","relation","coverage","format"];
+  const v3only = {subtitle:1};
+  for (const k of simple) if (V[k] !== V0[k] && (v3 || !v3only[k])) c[k] = V[k];
+  if (!v3 && V.date_event !== V0.date_event) c.date_event = V.date_event;
+  for (const k of lists){
+    const cur = V[k].map(s => s.trim()).filter(Boolean), old = V0[k].map(s => s.trim()).filter(Boolean);
+    if (!same(cur, old)) c[k] = cur;
+  }
+  for (const k of ["author","contributor"]){
+    const cur = V[k].filter(r => r.name.trim());
+    if (!same(cur, V0[k].filter(r => r.name.trim()))) c[k] = cur.map(personSpec);
+  }
+  const ids = V.identifier.filter(r => r.value.trim());
+  if (!same(ids, V0.identifier.filter(r => r.value.trim()))) c.identifier = ids.map(idSpec);
+  if (v3){
+    if (V.direction !== V0.direction) c.direction = V.direction || "default";
+    if (V.modified.trim()) c.modified = V.modified.trim();
+    for (const [dest, d] of Object.entries(S.schema)){
+      if (d.multi){
+        const cur = V[dest].map(s => s.trim()).filter(Boolean), old = V0[dest].map(s => s.trim()).filter(Boolean);
+        if (!same(cur, old)) c[dest] = cur;
+      } else if (V[dest] !== V0[dest]) c[dest] = V[dest];
+    }
+    for (const dest of Object.keys(S.certifier)) if (V[dest] !== V0[dest]) c[dest] = V[dest];
+  }
+  if (V.keep_modified && v3) c.keep_modified = true;
+  if (V.sync_content_language) c.sync_content_language = true;
+  // other meta entries
+  const add = [], rem = [];
+  for (const o of V0.meta){
+    const now = V.meta.find(r => r.id === o.id);
+    if (!now || now.name.trim() !== o.name || now.value !== o.value) rem.push(o.name + "=" + o.value);
+  }
+  for (const r of V.meta){
+    const o = V0.meta.find(x => x.id === r.id);
+    if (r.name.trim() && (!o || o.name !== r.name.trim() || o.value !== r.value)) add.push(r.name.trim() + "=" + r.value);
+  }
+  if (add.length) c.add_meta = add;
+  if (rem.length) c.remove_meta = rem;
+  const um = [];
+  for (const [col, val] of Object.entries(V.user)) if (!same(val, V0.user[col])) um.push(col + "=" + (Array.isArray(val) ? val.join(", ") : val));
+  if (um.length) c.user_meta = um;
+  if (V.cover) { c.cover_name = V.cover.name; c.cover_b64 = V.cover.b64; }
+  // table of contents
+  const ren = [], rm = V.tocRemoved.slice();
+  for (const e of S.toc){
+    const t = V.tocTitles[e.id];
+    if (t !== undefined && t.trim() && t.trim() !== e.title && !rm.includes(e.id)) ren.push(e.id + "=" + t.trim());
+  }
+  if (ren.length) c.rename = ren;
+  if (rm.length) c.remove = rm;
+  const lm = V.newLandmarks.filter(r => r.type.trim() && r.title.trim() && r.href.trim()).map(r => [r.type, r.title, r.href].map(s => s.trim()).join("|"));
+  const gd = V.newGuides.filter(r => r.type.trim() && r.title.trim() && r.href.trim()).map(r => [r.type, r.title, r.href].map(s => s.trim()).join("|"));
+  if (lm.length) c.add_landmark = lm;
+  if (gd.length) c.add_guide = gd;
+  return c;
+}
+const countChanges = (c) => Object.keys(c).filter(k => k !== "cover_b64" && k !== "cover_name").length + (c.cover_name ? 1 : 0);
+
+/* ---------- panes ---------- */
+function v3Note(){ return isV3() ? null : h("div", {class: "note"}, "This is an EPUB 2 book. EPUB 3-only fields on this page are shown but cannot be saved."); }
+function wrapV3(...kids){ return h("fieldset", {disabled: !isV3()}, kids); }
+
+function paneBasics(){
+  return [
+    h("h2", {}, "Basics"), h("p", {class: "lead"}, "Title, language and date."),
+    field("Title(s)", listRows("title", {labels: ["main", "also"], placeholder: "Title"}), "The first row is the book’s main title."),
+    isV3() ? field("Subtitle", textIn("subtitle"), "Stored as title-type “subtitle”. Leave empty to remove it.") : null,
+    field("Title sort name", textIn("title_sort"), "How libraries sort the book, e.g. “Hobbit, The”."),
+    field("Language(s)", listRows("language", {labels: ["main", "also"], placeholder: "en, fr-CA, de …"}), "BCP 47 codes. The first row is the main language."),
+    field("", checkIn("sync_content_language", "Also write the language into every chapter file (xml:lang / lang)"), "Tick this after changing the main language so the text agrees with the metadata."),
+    h("div", {class: "grid2"},
+      field("Publication date", textIn("date", {placeholder: "2024-05-01"}), "Year, or full date YYYY-MM-DD."),
+      isV3() ? null : field("Date event", selIn("date_event", [["", "(none)"], ["publication", "publication"], ["creation", "creation"], ["modification", "modification"]]), "EPUB 2 only (opf:event).")),
+  ];
+}
+function panePeople(){
+  const roleList = ROLES.map(([c, l]) => [c, c + " – " + l]);
+  const cols = [{key: "name", ph: "Name"}, {key: "file_as", ph: "File as (Doe, Jane)"}, {key: "role", ph: "role", list: roleList}];
+  return [
+    h("h2", {}, "People"), h("p", {class: "lead"}, "Authors and other contributors. “File as” is the sort form; role is a MARC code."),
+    field("Authors", rowsWidget("author", cols, () => ({name: "", file_as: "", role: "aut"}), {cls: "people"}), "Leave role empty to get the default “aut”."),
+    field("Contributors", rowsWidget("contributor", cols, () => ({name: "", file_as: "", role: "trl"}), {cls: "people"}), "Translators, editors, illustrators…"),
+  ];
+}
+function paneIds(){
+  return [
+    h("h2", {}, "Identifiers & series"), h("p", {class: "lead"}, "ISBNs and other IDs, plus the series the book belongs to."),
+    field("Other identifiers", rowsWidget("identifier", [{key: "scheme", ph: "isbn / doi / uuid", list: SCHEMES}, {key: "value", ph: "value"}], () => ({scheme: "isbn", value: ""})),
+      "Replaces every identifier except the unique one below."),
+    h("div", {class: "note"}, "Unique identifier: this is the book’s identity. Some readers will treat the book as new if you change it."),
+    field("Unique identifier", textIn("unique_id"), "e.g. urn:uuid:… or isbn:978…"),
+    h("div", {class: "grid2"},
+      field("Series", textIn("series"), "Written in both EPUB 3 and Calibre form."),
+      field("Number in series", textIn("series_index", {placeholder: "1, 2, 2.5 …"}))),
+  ];
+}
+function paneAbout(){
+  return [
+    h("h2", {}, "Description"), h("p", {class: "lead"}, "Publisher, blurb, subjects and the other Dublin Core fields."),
+    h("div", {class: "grid2"}, field("Publisher", textIn("publisher")), field("Rights", textIn("rights"), "e.g. © 2024 Jane Doe")),
+    field("Description", textIn("description", {area: true}), "Plain text blurb."),
+    field("Subjects", tags("subject", [], "genre, topic … press Enter"), ""),
+    h("div", {class: "grid2"},
+      field("Type", tags("type", TYPES), ""), field("Format", tags("format", FORMATS), "")),
+    field("Source", listRows("source", {placeholder: "e.g. the original edition"})),
+    field("Relation", listRows("relation", {placeholder: "e.g. Sequel to …"})),
+    field("Coverage", listRows("coverage", {placeholder: "place or period"})),
+  ];
+}
+function paneCover(){
+  const img = h("img", {alt: "cover", src: S.info.cover ? "/api/cover?t=" + TOKEN + "&r=" + Date.now() : ""});
+  if (!S.info.cover) img.classList.add("hidden");
+  const file = h("input", {type: "file", accept: "image/jpeg,image/png,image/gif,image/svg+xml,image/webp"});
+  file.addEventListener("change", () => {
+    const f = file.files[0]; if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => {
+      V.cover = {name: f.name, b64: String(rd.result).split(",")[1]};
+      img.src = rd.result; img.classList.remove("hidden"); refresh();
+    };
+    rd.readAsDataURL(f);
+  });
+  return [
+    h("h2", {}, "Cover"), h("p", {class: "lead"}, S.info.cover ? "Current file: " + S.info.cover : "This book has no cover image yet."),
+    h("div", {class: "cover"}, img, h("div", {}, field("Replace the cover", file, "JPG, PNG, GIF, SVG or WebP."),
+      V.cover ? h("button", {type: "button", class: "small", onclick: () => { V.cover = null; render(); }}, "Keep the old cover") : null)),
+  ];
+}
+function paneA11y(){
+  const sch = S.schema, hint = (d) => sch[d] ? sch[d].hint : "";
+  return [
+    h("h2", {}, "Accessibility"), h("p", {class: "lead"}, "EPUB Accessibility metadata (schema.org / a11y vocabulary)."), v3Note(),
+    wrapV3(
+      field("Conformance", listRows("conforms_to", {placeholder: "EPUB Accessibility 1.1 - WCAG 2.1 Level AA"}), "dcterms:conformsTo"),
+      field("Access modes", tags("access_mode", ACCESS_MODES), "How the content can be perceived."),
+      field("Sufficient access modes", tags("access_mode_sufficient", ["textual","visual","textual,visual","auditory"]), "A combination that is enough on its own, e.g. “textual,visual”."),
+      field("Accessibility features", tags("a11y_feature", A11Y_FEATURES), ""),
+      field("Hazards", tags("a11y_hazard", HAZARDS), ""),
+      field("Summary", textIn("a11y_summary", {area: true}), "Human-readable accessibility summary."),
+      h("div", {class: "grid2"},
+        field("Certified by", listRows("certified_by", {placeholder: "organisation"}), ""),
+        h("div", {}, field("Certifier credential", textIn("certifier_credential"), "Needs “Certified by”."), field("Certifier report URL", textIn("certifier_report"), ""))))
+  ];
+}
+function paneLayout(){
+  return [
+    h("h2", {}, "Layout & reading"), h("p", {class: "lead"}, "Reading direction, fixed-layout settings and the modified date."), v3Note(),
+    wrapV3(
+      field("Reading direction", selIn("direction", [["", "default"], ["ltr", "left to right"], ["rtl", "right to left"]]), "Use right to left for Arabic, Hebrew and manga."),
+      h("div", {class: "grid2"},
+        field("Layout", selIn("layout", [["", "(not set)"], ["reflowable", "reflowable"], ["pre-paginated", "fixed layout (pre-paginated)"]])),
+        field("Orientation", selIn("orientation", [["", "(not set)"], ["auto", "auto"], ["landscape", "landscape"], ["portrait", "portrait"]]))),
+      field("Spread", selIn("spread", [["", "(not set)"], ["none", "none"], ["landscape", "landscape"], ["portrait", "portrait"], ["both", "both"], ["auto", "auto"]])),
+      h("div", {class: "field"},
+        h("label", {}, "Modified date"),
+        h("div", {class: "row"}, textIn("modified", {placeholder: "now  or  2024-01-01T00:00:00Z"}),
+          h("button", {type: "button", class: "small", onclick: () => { V.modified = "now"; render(); refresh(); }}, "now")),
+        h("div", {class: "hint"}, "Currently " + (S.info.modified || "not set") + ". Normally refreshed automatically on save."),
+        checkIn("keep_modified", "Don’t refresh the modified date on save"))),
+  ];
+}
+function paneCalibre(){
+  const cols = Object.keys(V.user);
+  return [
+    h("h2", {}, "Calibre"), h("p", {class: "lead"}, "Rating, timestamp and custom columns."),
+    h("div", {class: "grid2"},
+      field("Rating (0–5 stars)", textIn("rating", {type: "number", step: "0.5", min: "0", max: "5"}), "Half stars allowed."),
+      field("Timestamp", textIn("timestamp", {placeholder: "2024-01-02T03:04:05+00:00"}), "calibre:timestamp")),
+    h("h3", {style: "margin:22px 0 10px;font-size:15px"}, "Custom columns"),
+    cols.length ? cols.map(col => {
+      const d = S.info.user_metadata[col];
+      const w = Array.isArray(V.user[col])
+        ? tags(col, [], "type and press Enter", V.user)
+        : (() => { const e = h("input", {type: "text"}); e.value = V.user[col]; e.addEventListener("input", () => { V.user[col] = e.value; refresh(); }); return e; })();
+      return field(col + (d.name ? " (" + d.name + ")" : ""), w, d.datatype ? "type: " + d.datatype : "");
+    }) : h("div", {class: "hint"}, "This book has no Calibre custom columns. (Columns can only be edited, not created, because their definition lives in Calibre.)"),
+  ];
+}
+function paneMeta(){
+  return [
+    h("h2", {}, "Other metadata"), h("p", {class: "lead"}, "Any other <meta> entries in the book. Edit values, remove rows or add your own (name = value)."),
+    field("", rowsWidget("meta", [{key: "name", ph: "name or property"}, {key: "value", ph: "value"}], () => ({id: -1 - (V.meta.length + Math.random()), name: "", value: ""})), ""),
+  ];
+}
+function paneToc(){
+  const secs = {};
+  S.toc.forEach(e => (secs[e.section] = secs[e.section] || []).push(e));
+  const out = [h("h2", {}, "Contents"),
+    h("p", {class: "lead"}, S.sources.length ? "Sources: " + S.sources.join(" + ") + ". Renames and removals are applied to the nav and the NCX together." : "This book has no table of contents.")];
+  const names = {toc: "Table of contents", landmarks: "Landmarks", "page-list": "Page list", guide: "Guide (EPUB 2)"};
+  for (const [sec, ents] of Object.entries(secs)){
+    out.push(h("div", {class: "toc-sec"}, names[sec] || sec));
+    ents.forEach(e => {
+      const gone = V.tocRemoved.includes(e.id);
+      const inp = h("input", {type: "text"});
+      inp.value = V.tocTitles[e.id] !== undefined ? V.tocTitles[e.id] : e.title;
+      inp.addEventListener("input", () => { V.tocTitles[e.id] = inp.value; refresh(); });
+      out.push(h("div", {class: "toc-row" + (gone ? " gone" : ""), style: "padding-left:" + (e.depth * 22) + "px"},
+        inp, h("span", {class: "href", title: e.href}, (e.type ? "<" + e.type + "> " : "") + e.href),
+        h("button", {type: "button", class: "small " + (gone ? "" : "danger"), onclick: () => {
+          const i = V.tocRemoved.indexOf(e.id); if (i >= 0) V.tocRemoved.splice(i, 1); else V.tocRemoved.push(e.id); render(); refresh();
+        }}, gone ? "undo" : "remove")));
+    });
+  }
+  const trio = [{key: "type", ph: "type (bodymatter)"}, {key: "title", ph: "title"}, {key: "href", ph: "href (ch1.xhtml#a)"}];
+  if (isV3()) out.push(h("div", {class: "toc-sec"}, "Add landmark"), rowsWidget("newLandmarks", trio, () => ({type: "", title: "", href: ""})));
+  out.push(h("div", {class: "toc-sec"}, "Add guide reference"), rowsWidget("newGuides", trio, () => ({type: "", title: "", href: ""})));
+  out.push(h("div", {class: "hint", style: "margin-top:14px"}, "Removing an entry also removes the entries nested under it. Links (href) can’t be edited here."));
+  return out;
+}
+const TABS = [
+  ["basics", "Basics", paneBasics], ["people", "People", panePeople], ["ids", "Identifiers & series", paneIds],
+  ["about", "Description", paneAbout], ["cover", "Cover", paneCover], ["a11y", "Accessibility", paneA11y],
+  ["layout", "Layout & reading", paneLayout], ["calibre", "Calibre", paneCalibre], ["meta", "Other metadata", paneMeta],
+  ["toc", "Contents", paneToc],
+];
+
+/* ---------- render ---------- */
+function render(){
+  const loaded = S && S.loaded;
+  $("#bar").classList.toggle("hidden", !loaded);
+  $("#ver").classList.toggle("hidden", !loaded);
+  $("#fname").textContent = loaded ? S.name : "";
+  if (!loaded){
+    $("#tabs").replaceChildren();
+    const dz = h("div", {class: "dropzone", id: "dz"}, h("p", {style: "font-size:17px;margin:0 0 10px;color:var(--ink)"}, "Drop an EPUB here"),
+      h("p", {style: "margin:0 0 16px"}, "or"), h("button", {type: "button", class: "primary", onclick: () => $("#openInput").click()}, "Choose a file…"));
+    dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+    dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("over"); if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]); });
+    $("#pane").replaceChildren(h("h2", {}, "Open a book"), h("p", {class: "lead"}, "Everything stays on this computer; nothing is sent over the internet."), dz);
+    return;
+  }
+  $("#ver").textContent = "EPUB " + S.info.version;
+  $("#saveBtn").classList.toggle("hidden", S.mode !== "file");
+  const nav = $("#tabs"); nav.replaceChildren();
+  for (const [id, label] of TABS){
+    const b = h("button", {type: "button", class: id === current ? "on" : "", onclick: () => { current = id; render(); }}, label);
+    nav.append(b);
+  }
+  const tab = TABS.find(t => t[0] === current) || TABS[0];
+  $("#pane").replaceChildren(...tab[2]().flat(4).filter(Boolean));
+  refresh();
+}
+let cmdTimer = null;
+function refresh(){
+  if (!S || !S.loaded) return;
+  const c = collect(), n = countChanges(c);
+  $("#count").textContent = n ? n + " change" + (n === 1 ? "" : "s") + " pending" : "No changes yet";
+  $("#saveBtn").disabled = $("#dlBtn").disabled = !n;
+  $("#resetBtn").classList.toggle("hidden", !n);
+  const dirty = { basics: ["title","subtitle","title_sort","language","date","date_event","sync_content_language"], people: ["author","contributor"],
+    ids: ["identifier","unique_id","series","series_index"], about: ["publisher","rights","description","subject","type","source","relation","coverage","format"],
+    cover: ["cover_name"], a11y: ["conforms_to","access_mode","access_mode_sufficient","a11y_feature","a11y_hazard","a11y_summary","certified_by","certifier_credential","certifier_report"],
+    layout: ["direction","layout","orientation","spread","modified","keep_modified"], calibre: ["rating","timestamp","user_meta"],
+    meta: ["add_meta","remove_meta"], toc: ["rename","remove","add_landmark","add_guide"] };
+  document.querySelectorAll("#tabs button").forEach((b, i) => {
+    const id = TABS[i][0], on = dirty[id].some(k => k in c);
+    b.querySelector(".dot")?.remove();
+    if (on) b.append(h("span", {class: "dot"}));
+  });
+  if (!$("#drawer").classList.contains("hidden")){ clearTimeout(cmdTimer); cmdTimer = setTimeout(updateCommand, 250); }
+}
+async function updateCommand(){
+  const c = collect(); delete c.cover_b64;
+  try {
+    const r = await api("/api/command", {method: "POST", body: JSON.stringify({changes: c, shell: $("#shell").value})});
+    $("#cmdText").textContent = r.command || "(no changes yet)";
+  } catch (e){ $("#cmdText").textContent = "Error: " + e.message; }
+}
+
+/* ---------- actions ---------- */
+function validate(c){
+  if (c.title && !c.title.length) return "A book needs at least one title.";
+  if (c.language && !c.language.length) return "A book needs at least one language.";
+  return null;
+}
+async function save(mode){
+  const c = collect(), bad = validate(c);
+  if (bad) return toast(bad, "err");
+  try {
+    const r = await api("/api/save", {method: "POST", body: JSON.stringify({changes: c, mode})});
+    (r.messages || []).forEach(m => toast(m, "warn", 9000));
+    if (mode === "download"){
+      const a = h("a", {href: r.download + "?t=" + TOKEN, download: r.filename}); document.body.append(a); a.click(); a.remove();
+      toast("Edited copy downloaded as " + r.filename);
+    } else {
+      toast("Saved. A backup was kept next to the book (.bak).");
+      await loadState(true);
+    }
+  } catch (e){ toast(e.message, "err", 9000); }
+}
+async function uploadFile(f){
+  try {
+    toast("Opening " + f.name + "…");
+    S = await api("/api/upload", {method: "POST", body: f, headers: {"X-Filename": encodeURIComponent(f.name)}});
+    initValues(); current = "basics"; render();
+  } catch (e){ toast(e.message, "err", 9000); }
+}
+$("#openBtn").addEventListener("click", () => $("#openInput").click());
+$("#openInput").addEventListener("change", e => { if (e.target.files[0]) uploadFile(e.target.files[0]); e.target.value = ""; });
+$("#saveBtn").addEventListener("click", () => save("inplace"));
+$("#dlBtn").addEventListener("click", () => save("download"));
+$("#resetBtn").addEventListener("click", () => { if (confirm("Discard all unsaved changes?")){ initValues(); render(); } });
+$("#cmdBtn").addEventListener("click", () => { $("#drawer").classList.toggle("hidden"); updateCommand(); });
+$("#closeDrawer").addEventListener("click", () => $("#drawer").classList.add("hidden"));
+$("#shell").addEventListener("change", updateCommand);
+$("#copyCmd").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("#cmdText").textContent); toast("Command copied"); }
+  catch { const r = document.createRange(); r.selectNodeContents($("#cmdText")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Select-all done; press Ctrl+C"); }
+});
+$("#dlCmd").addEventListener("click", () => {
+  const sh = $("#shell").value, ext = sh === "bash" ? "sh" : sh === "powershell" ? "ps1" : "bat";
+  const head = sh === "bash" ? "#!/bin/sh\n" : "";
+  const a = h("a", {href: URL.createObjectURL(new Blob([head + $("#cmdText").textContent + "\n"], {type: "text/plain"})), download: "epub_meta_edit." + ext});
+  document.body.append(a); a.click(); a.remove();
+});
+$("#quitBtn").addEventListener("click", async () => {
+  if (!confirm("Stop the local server? Unsaved changes will be lost.")) return;
+  try { await api("/api/quit", {method: "POST"}); } catch {}
+  document.body.innerHTML = "<p style='padding:40px;font:16px system-ui'>Server stopped. You can close this tab.</p>";
+});
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s"){ e.preventDefault(); if (S && S.loaded && !$("#saveBtn").disabled) save(S.mode === "file" ? "inplace" : "download"); }
+});
+window.addEventListener("beforeunload", e => { if (S && S.loaded && countChanges(collect())){ e.preventDefault(); e.returnValue = ""; } });
+loadState().catch(e => toast(e.message, "err", 12000));
+</script>
+</body>
+</html>
+"""
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="View and edit EPUB 2 / EPUB 3 metadata.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("show", help="print metadata")
+    s.add_argument("epub")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("set", help="change metadata")
+    s.add_argument("epub")
+    s.add_argument("--title", action="append",
+                   help='repeatable; replaces the main title(s) by position ("" is refused)')
+    s.add_argument("--subtitle", help='EPUB 3 title-type=subtitle ("" removes it)')
+    s.add_argument("--title-sort", dest="title_sort",
+                   help="sort name for the main title (file-as / calibre:title_sort)")
+    s.add_argument("--author", action="append",
+                   help='repeatable; "Name" or "Name|File As". Use "" to clear all')
+    s.add_argument("--contributor", action="append",
+                   help='repeatable; "Name", "Name|File As" or "Name|File As|role" '
+                        '(role = MARC code: trl, edt, ill, pbl...). "" clears all')
+    s.add_argument("--identifier", action="append",
+                   help='repeatable; "isbn:978...", "doi:10.x/y", "urn:uuid:..." or a bare '
+                        'value. Replaces all identifiers except the unique one. "" clears them')
+    s.add_argument("--unique-id", dest="unique_id",
+                   help="change the package's unique identifier (this is the book's "
+                        "identity; some readers will treat the book as a new one)")
+    s.add_argument("--publisher")
+    s.add_argument("--language", action="append",
+                   help="repeatable, e.g. en, fr-CA; replaces the language list by position")
+    s.add_argument("--date")
+    s.add_argument("--date-event", dest="date_event",
+                   help="EPUB 2 opf:event of the date: publication, creation, modification")
+    s.add_argument("--modified", help="set dcterms:modified: 'now' or CCYY-MM-DDThh:mm:ssZ (EPUB 3)")
+    s.add_argument("--keep-modified", dest="keep_modified", action="store_true",
+                   help="don't refresh dcterms:modified on save")
+    for tag in EM_EXTRA_DC:
+        s.add_argument("--" + tag, action="append",
+                       help="repeatable; replaces all dc:%s values (\"\" clears)" % tag)
+    s.add_argument("--description")
+    s.add_argument("--rights")
+    s.add_argument("--subject", action="append", help="repeatable; replaces all subjects")
+    s.add_argument("--series", help='series name ("" to clear)')
+    s.add_argument("--series-index", dest="series_index")
+    s.add_argument("--meta", action="append", metavar="NAME=VALUE",
+                   help="free-form meta, written in the style the book uses")
+    s.add_argument("--cover", help="path to a jpg/png/gif/svg/webp image")
+    s.add_argument("--direction", help="reading direction: ltr, rtl or default (EPUB 3)")
+    for dest, (prop, _pf, multi, choices, hint) in EM_PROPERTY_FIELDS.items():
+        s.add_argument("--" + dest.replace("_", "-"), dest=dest,
+                       action="append" if multi else "store",
+                       help="%s (%s)%s" % (prop, hint, "; repeatable" if multi else "") + '; "" clears')
+    for dest, (prop, hint) in EM_CERTIFIER_FIELDS.items():
+        s.add_argument("--" + dest.replace("_", "-"), dest=dest,
+                       help="%s (%s); refines --certified-by" % (prop, hint))
+    s.add_argument("--rating", help="0-5 stars (stored as calibre:rating)")
+    s.add_argument("--timestamp", help="calibre:timestamp: 'now' or an ISO date/time")
+    s.add_argument("--user-meta", dest="user_meta", action="append", metavar="#COLUMN=VALUE",
+                   help="edit the value of an existing Calibre custom column")
+    s.add_argument("--add-meta", dest="add_meta", action="append", metavar="NAME=VALUE",
+                   help="add another meta entry without replacing existing ones")
+    s.add_argument("--remove-meta", dest="remove_meta", action="append", metavar="NAME[=VALUE]",
+                   help="remove every entry called NAME, or only the one with that VALUE")
+    s.add_argument("--sync-content-language", dest="sync_content_language", action="store_true",
+                   help="also write the book's language into the XHTML/NCX root elements "
+                        "(xml:lang, plus lang on EPUB 3)")
+    s.add_argument("-o", "--output", help="write to a new file instead of in place")
+    s.add_argument("--no-backup", action="store_true", help="don't keep book.epub.bak")
+    s.set_defaults(func=cmd_set)
+
+    s = sub.add_parser("toc", help="list or edit table of contents, landmarks, page list, guide")
+    s.add_argument("epub")
+    s.add_argument("--json", action="store_true", help="list as JSON")
+    s.add_argument("--rename", action="append", metavar="ID=TITLE",
+                   help='rename an entry; ids come from the listing (e.g. toc.3, landmarks.1, '
+                        'guide.2; a bare number means toc.N). Mirrored into the NCX by href.')
+    s.add_argument("--remove", action="append", metavar="ID",
+                   help="remove an entry (and its sub-entries)")
+    s.add_argument("--add-landmark", dest="add_landmark", action="append", metavar="TYPE|TITLE|HREF",
+                   help="EPUB 3 landmark, e.g. 'bodymatter|Start reading|ch1.xhtml'")
+    s.add_argument("--add-guide", dest="add_guide", action="append", metavar="TYPE|TITLE|HREF",
+                   help="EPUB 2 <guide> reference, e.g. 'cover|Cover|cover.xhtml'")
+    s.add_argument("-o", "--output", help="write to a new file instead of in place")
+    s.add_argument("--no-backup", action="store_true")
+    s.set_defaults(func=cmd_toc)
+
+    s = sub.add_parser("web", help="open a form-based editor in your browser (local only)")
+    s.add_argument("epub", nargs="?", help="book to edit; omit to choose or drop one in the page")
+    s.add_argument("--port", type=int, default=0, help="port to listen on (default: pick a free one)")
+    s.add_argument("--no-browser", dest="no_browser", action="store_true",
+                   help="don't open a browser window; just print the address")
+    s.set_defaults(func=cmd_web)
+
+    s = sub.add_parser("edit", help="interactive editor")
+    s.add_argument("epub")
+    s.set_defaults(func=cmd_edit)
+    return p
+
+
+def epub_meta_main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.func(args)
+    except EpubMetaError as exc:
+        sys.exit("error: %s" % exc)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__" and False:
+    epub_meta_main()
+
+
 class EditError(Exception):
     """Something that stops the edit of one file; the message says what, in plain words."""
 
@@ -11444,6 +14370,12 @@ Examples
     python booktools.py metadata "My Book.epub" --edit               # asks for each detail, one by one
     python booktools.py metadata scan.pdf --title "Report 2026" --subject report --subject finance
     python booktools.py metadata "My Book.epub" --clear publisher    # remove a detail
+    python booktools.py metadata "My Book.epub" --subtitle "A Tale" --title-sort "Tale, A"
+    python booktools.py metadata "My Book.epub" --contributor "Marie Curie|Curie, Marie|trl"
+    python booktools.py metadata "My Book.epub" --unique-id "isbn:9780000000002"
+    python booktools.py metadata "My Book.epub" --json               # full dump
+    python booktools.py metadata --web book.epub                     # browser form (needs lxml)
+    python booktools.py toc book.epub                                # list / edit contents
 
 With nothing to change the details are only shown. A change is saved in the same file, after a safety copy
 named "file.epub.bak" is made next to it (--no-backup skips the copy; -o saves a changed copy elsewhere
@@ -12156,6 +15088,23 @@ def build_metadata_parser():
     parser.add_argument("--series", help="series the book belongs to (EPUB)")
     parser.add_argument("--series-index", metavar="NUMBER", help="number of the book in its series (EPUB)")
     parser.add_argument("--isbn", help="ISBN of the book (EPUB)")
+    parser.add_argument("--subtitle", help="EPUB 3 subtitle (title-type=subtitle); empty string removes it")
+    parser.add_argument("--title-sort", dest="title_sort",
+                        help="sort name for the main title (file-as / calibre:title_sort)")
+    parser.add_argument("--contributor", action="append", metavar="SPEC",
+                        help='EPUB contributor: "Name", "Name|File As" or "Name|File As|role" (MARC code); repeatable')
+    parser.add_argument("--identifier", action="append", metavar="SPEC",
+                        help='EPUB identifier: "isbn:978...", "doi:10.x/y", "urn:uuid:..." (non-unique); repeatable')
+    parser.add_argument("--unique-id", dest="unique_id",
+                        help="EPUB package unique identifier (the book's identity)")
+    parser.add_argument("--direction", help="EPUB 3 reading direction: ltr, rtl or default")
+    parser.add_argument("--modified", help="EPUB 3 dcterms:modified: 'now' or CCYY-MM-DDThh:mm:ssZ")
+    parser.add_argument("--keep-modified", dest="keep_modified", action="store_true",
+                        help="do not refresh dcterms:modified on save")
+    parser.add_argument("--rating", help="Calibre rating 0-5 stars")
+    parser.add_argument("--json", action="store_true", help="print details as JSON (show only)")
+    parser.add_argument("--web", action="store_true",
+                        help="open a local browser form to edit EPUB metadata (needs lxml)")
     parser.add_argument("--clean-names", action="store_true",
                         help="EPUB: rename files inside the book whose names some systems cannot store (CON.xhtml, "
                              "pic?.jpg, a name ending in a dot, names that differ only in capitals ...) and fix every "
@@ -12242,10 +15191,141 @@ EPUB_ONLY = {"publisher", "date", "rights", "series", "series_index", "isbn"}
 PDF_ONLY = {"creator", "producer"}
 
 
+
+def toc_main(argv=None):
+    """List or edit EPUB table of contents / landmarks / guide (needs lxml)."""
+    _require_lxml()
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} toc",
+        description="List or edit an EPUB's table of contents, landmarks, page list and guide.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Ids in --rename / --remove come from the listing (toc.3, landmarks.1, guide.2; "
+               "a bare number means toc.N). Needs lxml.")
+    parser.add_argument("epub", help="EPUB file")
+    parser.add_argument("--json", action="store_true", help="list as JSON")
+    parser.add_argument("--rename", action="append", metavar="ID=TITLE",
+                        help="rename an entry (e.g. toc.3=The Storm)")
+    parser.add_argument("--remove", action="append", metavar="ID",
+                        help="remove an entry and its children")
+    parser.add_argument("--add-landmark", dest="add_landmark", action="append", metavar="TYPE|TITLE|HREF",
+                        help="EPUB 3 landmark, e.g. bodymatter|Start|ch1.xhtml")
+    parser.add_argument("--add-guide", dest="add_guide", action="append", metavar="TYPE|TITLE|HREF",
+                        help="EPUB 2 guide reference")
+    parser.add_argument("-o", "--output", help="write to a new file instead of in place")
+    parser.add_argument("--no-backup", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        return cmd_toc(args) or 0
+    except EpubMetaError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _epub_meta_show(path, as_json=False):
+    book = EpubMeta(path)
+    info = book.info()
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return
+    print_info(info)
+
+
+def _epub_meta_apply(path, args, changes, mode):
+    """Apply basic + advanced metadata changes to one EPUB via EpubMeta. Returns True if saved."""
+    book = EpubMeta(path)
+    # Map booktools-style changes onto EpubMeta setters
+    if "title" in changes:
+        book.set_titles([changes["title"]] if isinstance(changes["title"], str) else changes["title"])
+    if "author" in changes:
+        specs = changes["author"] if isinstance(changes["author"], list) else [changes["author"]]
+        book.set_authors([s for s in specs if s is not None])
+    if "publisher" in changes:
+        book.set_single("publisher", changes["publisher"] or "")
+    if "language" in changes:
+        langs = changes["language"] if isinstance(changes["language"], list) else [changes["language"]]
+        book.set_list("language", [x for x in langs if x], required=True)
+    if "description" in changes:
+        book.set_single("description", changes["description"] or "")
+    if "date" in changes:
+        book.set_date(changes["date"] or "")
+    if "rights" in changes:
+        book.set_single("rights", changes["rights"] or "")
+    if "subject" in changes:
+        book.set_multi("subject", changes["subject"] or [])
+    if "series" in changes or "series_index" in changes:
+        name = changes.get("series", book.get_series() and book.get_series().get("name"))
+        idx = changes.get("series_index")
+        if "series" in changes and not changes["series"]:
+            book.set_series("")
+        else:
+            book.set_series(name or "", idx)
+    if "isbn" in changes:
+        if changes["isbn"]:
+            book.set_identifiers([f"isbn:{changes['isbn']}"])
+        else:
+            book.set_identifiers([])
+    # Advanced flags
+    if getattr(args, "subtitle", None) is not None:
+        book.set_subtitle(args.subtitle)
+    if getattr(args, "title_sort", None) is not None:
+        book.set_title_sort(args.title_sort)
+    if getattr(args, "contributor", None):
+        book.set_contributors(args.contributor)
+    if getattr(args, "identifier", None) is not None:
+        book.set_identifiers(args.identifier if args.identifier != [""] else [])
+    if getattr(args, "unique_id", None):
+        book.set_unique_identifier(args.unique_id)
+    if getattr(args, "direction", None) is not None:
+        book.set_direction(args.direction)
+    if getattr(args, "modified", None):
+        book.set_modified(args.modified)
+    if getattr(args, "keep_modified", False):
+        book.keep_modified()
+    if getattr(args, "rating", None) is not None:
+        book.set_rating(args.rating)
+    if args.cover:
+        book.set_cover(args.cover)
+    out = None
+    if args.output:
+        if args.output.lower().endswith(".epub"):
+            out = args.output
+        else:
+            os.makedirs(args.output, exist_ok=True)
+            out = os.path.join(args.output, os.path.basename(path))
+    if args.dry_run:
+        print(f"{path}")
+        print("  (preview only via advanced EPUB engine - nothing was saved)")
+        return True
+    saved = book.save(out, backup=not args.no_backup)
+    print(f"{path}: saved" + (f" as {saved}" if saved and saved != path else ""))
+    return True
+
+
+def _advanced_epub_args(args):
+    """True when the user asked for an epub_meta feature that the basic path does not cover."""
+    for name in ("subtitle", "title_sort", "contributor", "identifier", "unique_id",
+                 "direction", "modified", "keep_modified", "rating", "json", "web"):
+        if getattr(args, name, None):
+            return True
+    return False
+
+
 def metadata_main(argv=None):
     parser = build_metadata_parser()
     args = parse_with_settings(parser, "metadata", argv)
     mode = answer_mode(args)
+    # Browser form for EPUB metadata (local only).
+    if getattr(args, "web", False):
+        _require_lxml()
+        class A:
+            pass
+        a = A()
+        a.epub = args.paths[0] if args.paths else None
+        a.port = 0
+        a.no_browser = False
+        if a.epub and not a.epub.lower().endswith(".epub"):
+            parser.error("--web only works with EPUB files")
+        return cmd_web(a) or 0
     changes = metadata_changes(args)
     if args.edit and (changes or args.cover):
         parser.error("--edit asks for the details itself; do not combine it with --title, --author ... or --cover")
@@ -12255,7 +15335,7 @@ def metadata_main(argv=None):
     if not targets:
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
-    changing = bool(changes or args.cover or args.edit or args.clean_names)
+    changing = bool(changes or args.cover or args.edit or args.clean_names or _advanced_epub_args(args))
     if args.cover and not os.path.isfile(args.cover):
         parser.error(f"the cover file {args.cover} was not found")
     if args.output and not changing:
@@ -12294,7 +15374,24 @@ def metadata_main(argv=None):
 def metadata_one(path, kind, changes, args, mode, count):
     """Show, or change, the details of one file. True when the file was (or would be) changed."""
     passwords = args.password or []
-    changing = bool(changes or args.cover or args.edit or args.clean_names)
+    changing = bool(changes or args.cover or args.edit or args.clean_names or _advanced_epub_args(args))
+    # Rich EPUB path (epub_meta engine) when lxml is available and useful
+    if kind == "epub" and etree is not None and (
+            _advanced_epub_args(args) or (not changing and getattr(args, "json", False))
+            or (changing and not args.edit and not args.clean_names)):
+        try:
+            if not changing:
+                _epub_meta_show(path, as_json=getattr(args, "json", False))
+                return False
+            if args.edit:
+                # Interactive edit via epub_meta's cmd_edit when advanced
+                class A: pass
+                a = A(); a.epub = path
+                cmd_edit(a)
+                return True
+            return _epub_meta_apply(path, args, changes, mode)
+        except EpubMetaError as exc:
+            raise EditError(str(exc))
     reader = None
     if kind == "epub":
         try:
@@ -13478,7 +16575,8 @@ COMMANDS = {
     "compress": (compress_main, "make EPUBs and PDFs smaller (lossless, or lighter pictures)"),
     "strip-exif": (strip_exif_main, "remove GPS, camera and other hidden details from pictures and videos"),
     "check-links": (check_links_main, "check that linked files (html, css, js, images) exist, in EPUBs, pages or folders"),
-    "metadata": (metadata_main, "see and change the title, author, cover ... of EPUBs and PDFs"),
+    "metadata": (metadata_main, "see and change the title, author, cover ... of EPUBs and PDFs (rich EPUB 2/3 support)"),
+    "toc": (toc_main, "list or edit an EPUB's table of contents, landmarks, page list and guide"),
     "reorder": (reorder_main, "move chapters or books around, also into another parent (EPUB and PDF)"),
     "serve": (serve_main, "read an EPUB, or browse PDFs, in your browser (a local website)"),
 }
@@ -13489,7 +16587,8 @@ def usage():
     lines = [f"usage: {PROG} COMMAND [options]", "", "commands:"]
     lines += [f"  {name:<{width}}  {text}" for name, (_, text) in COMMANDS.items()]
     lines += ["", f"Run '{PROG} help COMMAND' (or '{PROG} COMMAND --help') for what one command does, all its",
-              "options and examples, for instance:  python booktools.py help compress"]
+              "options and examples, for instance:  python booktools.py help compress",
+              f"Version: {__version__}  ({PROG} --version)"]
     return "\n".join(lines)
 
 
@@ -13498,6 +16597,9 @@ def main(argv=None):
     make_console_safe()
     if not argv or argv[0] in ("-h", "--help"):
         print(usage())
+        return 0
+    if argv[0] in ("-V", "--version"):
+        print(f"booktools {__version__}")
         return 0
     if argv[0] == "help":                       # "help" alone lists the commands; "help compress" explains one
         if len(argv) == 1:

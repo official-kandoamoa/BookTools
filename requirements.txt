@@ -1,0 +1,20 @@
+# Optional Python packages used by booktools.
+# Install only what you need, or use the extras in pyproject.toml:
+#   pip install -e ".[all]"
+#   pip install -e ".[pdf,images]"
+#
+# Core PDF work (merge, metadata, reorder, pdf2epub --pages, …)
+pypdf>=3.0
+cryptography>=3.0
+
+# Unlock, compress, and deeper PDF image handling
+pikepdf>=6.0
+
+# Covers, collage (--cover all), image compression, WebP/AVIF conversion
+Pillow>=9.0
+
+# Full EPUB validation (also needs a Java runtime)
+# epubcheck
+
+# Advanced EPUB metadata / toc / web form
+lxml>=4.9

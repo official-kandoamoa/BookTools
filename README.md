@@ -4,7 +4,7 @@ Fourteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
-| `merge` | Joins several EPUB books into one, or several PDFs into one. It sees which kind you gave it. An EPUB gets a table of contents with one entry per book (plus cover, description and details pages when the book has them); a PDF gets a bookmark per file, and you can take only some pages of a file. (`merge-epubs` and `merge-pdfs` still work as older names.) |
+| `merge` | Joins several EPUB books into one, or several PDFs into one. It sees which kind you gave it. An EPUB gets a table of contents with one entry per book (plus cover, description and details pages when the book has them); a PDF gets a bookmark per file, and you can take only some pages of a file. `--cover all` builds a collage of covers (or of first pages for PDFs). (`merge-epubs` and `merge-pdfs` still work as older names.) |
 | `convert` | Converts one file (many only with `--batch`) between PDF, EPUB, TXT, HTML, MOBI, AZW3, DOCX and FB2 with Calibre; can repair damaged PDFs and badly encoded text and OCR scanned pages; keeps a log. |
 | `fast-epub` | Makes a text-only EPUB from a huge PDF or TXT without Calibre. |
 | `install` | Installs or updates Calibre (package or newest from its website) and the repair/OCR tools. `install check` changes nothing and lists what is found, missing or broken. |
@@ -15,7 +15,8 @@ Fourteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 | `compress` | Makes EPUBs and PDFs smaller. `--level safe` changes nothing you can see; `balanced` (default) lightens photos; `strong` makes the smallest file. Your originals are never changed; the small copy is saved as `name.small.epub` / `name.small.pdf`. |
 | `strip-exif` | Removes GPS, camera, date and other hidden details from pictures and videos. |
 | `check-links` | Checks that the files a book or web page links (css, js, images, other pages, "#places") really exist. Works on an EPUB, one page, or a whole folder. |
-| `metadata` | Shows and changes the details of an EPUB or PDF: title, authors, publisher, language, description, date, subjects, series, ISBN and cover. |
+| `metadata` | Shows and changes the details of an EPUB or PDF: title, authors, publisher, language, description, date, subjects, series, ISBN, cover, subtitle, contributors, identifiers, accessibility fields; `--web` opens a local form (EPUB, needs lxml). |
+| `toc` | Lists or edits an EPUB's table of contents, landmarks, page list and guide (needs lxml). |
 | `reorder` | Moves chapters or whole books around (also into another book), in an EPUB's contents list and reading order or in a PDF's bookmarks and pages. Works in the terminal or on a page in your browser (`--ui`). |
 | `serve` | Opens an EPUB, or a folder of PDFs, as a small website you read in your browser. |
 
@@ -26,7 +27,7 @@ Python 3.8 or newer. Each command needs only what it uses. (With [uv](https://do
 | Command | Install first |
 |---|---|
 | `merge` (EPUBs), `rename-epubs`, `check-links`, `serve` | nothing |
-| `metadata`, `reorder` | nothing for EPUBs; `pip install pypdf` for PDFs (`pillow` only to convert a new cover picture) |
+| `metadata`, `reorder` | nothing for basic EPUBs; `pip install lxml` for rich EPUB metadata / `--web` / `toc`; `pip install pypdf` for PDFs (`pillow` only to convert a new cover picture) |
 | `validate` | nothing for the basic EPUB check; `pip install epubcheck` (+ Java) for the full one; `pip install pikepdf pypdf` for PDFs |
 | `compress` | nothing for the safe part of EPUBs; `pip install pillow` for pictures; `pip install pikepdf` for PDFs |
 | `strip-exif` | nothing for pictures; `ffmpeg` for videos |
@@ -37,7 +38,7 @@ Python 3.8 or newer. Each command needs only what it uses. (With [uv](https://do
 | `install` | nothing |
 | `unlock-pdfs` | `pip install pikepdf` |
 
-(`pip install pillow` is optional: it lets `merge` turn a WebP/AVIF cover into PNG or JPG. It always asks first: see "WebP and AVIF covers" below.)
+(`pip install pillow` is optional for most uses: it lets `merge` turn a WebP/AVIF cover into PNG or JPG, and is required for `--cover all`. It always asks first for WebP/AVIF conversion: see "WebP and AVIF covers" below. For PDF `--cover all`, `pdftoppm` from poppler is preferred for rendering first pages.)
 
 ### On Android (Termux)
 
@@ -56,6 +57,19 @@ Building `pikepdf` can take a while. Then run `python booktools.py install check
 uv does not install Calibre, Ghostscript, qpdf, OCRmyPDF, Tesseract or pdftotext, and `epubcheck` is not on the list: add it with `uv run --with epubcheck booktools.py validate book.epub`.
 
 PDFs protected with AES encryption need `cryptography`, whichever way you run the script.
+
+### Install as a package (optional)
+
+The script is one file and needs no install. If you prefer a normal package with a `booktools` command on your PATH:
+
+```
+pip install -e ".[all]"          # editable, all Python extras
+# or pick what you need:
+pip install -e ".[pdf,images]"   # merge/validate/compress PDFs + covers
+pip install -r requirements.txt  # same packages without the extras machinery
+```
+
+Version: see `booktools --version` or the `__version__` constant in `booktools.py` / `pyproject.toml`.
 
 ## How to use it
 
@@ -168,14 +182,15 @@ python booktools.py compress book.epub --level safe --remove-blank-pictures
 ```
 
 ### `merge`: one cover from all covers
-**All covers on one cover (EPUB)**
+**All covers on one cover (EPUB and PDF)**
 
 ```
 python booktools.py merge my_series --cover all                        # covers side by side, wrapping into rows
 python booktools.py merge my_series --cover all --cover-columns 100    # one single row
+python booktools.py merge my_pdfs --cover all -o collection.pdf        # same for PDFs
 ```
 
-The picture becomes the merged book's cover and first page. Up to three covers sit in one row; more make a roughly square grid so each stays visible. Books without a readable cover are left out. Needs Pillow. Not for PDF merging.
+The picture becomes the merged book's cover and first page. Up to three covers sit in one row; more make a roughly square grid so each stays visible. Books without a readable cover (or PDFs whose first page cannot be rendered) are left out. Needs Pillow. For PDFs it prefers `pdftoppm` (from poppler) for a full-page render of each first page; if that is missing it falls back to the largest embedded image on the page.
 
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.

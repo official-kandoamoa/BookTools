@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "booktools"
+version = "1.0.0"
+description = "Fourteen small tools for ebooks and PDFs in one file"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+authors = [
+    { name = "official-kandoamoa" },
+]
+keywords = ["ebook", "epub", "pdf", "calibre", "merge", "convert"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+# Core runtime stays optional so pure-EPUB commands need nothing extra.
+# Install what you need via extras (or the plain list in requirements.txt).
+dependencies = []
+
+[project.optional-dependencies]
+pdf = [
+    "pypdf>=3.0",
+    "cryptography>=3.0",   # AES-encrypted PDFs
+]
+pdf-full = [
+    "booktools[pdf]",
+    "pikepdf>=6.0",        # unlock, compress, image work
+]
+images = [
+    "Pillow>=9.0",         # covers, compress, --cover all
+]
+epub = [
+    "lxml>=4.9",           # advanced EPUB metadata, toc, web form
+]
+validate = [
+    "epubcheck",           # full EPUBCheck (also needs Java)
+]
+# Everything useful for day-to-day use
+all = [
+    "booktools[pdf-full,images,validate,epub]",
+]
+dev = [
+    "booktools[all]",
+    "ruff",
+]
+
+[project.scripts]
+booktools = "booktools:main"
+
+[project.urls]
+Homepage = "https://github.com/official-kandoamoa/BookTools"
+Repository = "https://github.com/official-kandoamoa/BookTools"
+
+[tool.setuptools]
+py-modules = ["booktools"]
+
+[tool.ruff]
+# Keep the existing ruff.toml behaviour; this section is only a hint for tools
+# that look at pyproject.toml.
+line-length = 120
