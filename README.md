@@ -217,6 +217,24 @@ python booktools.py metadata my_series --fix-first-chapter
 
 It looks only for a bold "Chapter 1" (or "Ch. 1") heading. If the book lists Chapter 2 in its contents but not Chapter 1, the entry is added.
 
+### Chapter headings missing? (Calibre 9)
+
+Calibre 9 removes lines that repeat at the top of pages. Headings that differ only in the number, such as `Chapter 1`, `Chapter 2`, can be mistaken for such headers. To keep them:
+
+```
+python booktools.py convert book.pdf -t epub -- --pdf-header-skip 0
+```
+
+Real page headers and page numbers at the top then stay in the text too.
+
+### Testing with your Calibre
+
+```
+python -m unittest tests.test_real_calibre -v
+```
+
+This converts a small sample PDF with the Calibre on your device and checks the cover, Chapter 1, EPUB 3 and passed-through options. It needs `pdftoppm`.
+
 ### Sending options to Calibre
 
 ```
