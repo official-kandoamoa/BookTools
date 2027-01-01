@@ -4000,6 +4000,29 @@ def clean_converted_epub(path):
         print(f"  Removed {count} tiny blank picture{'s' if count != 1 else ''} left over from the PDF")
 
 
+PAGE_COVER_TYPES = ("epub", "azw3", "mobi", "fb2")
+
+
+def pdf_page_cover(pdf, folder):
+    """Page 1 of `pdf` as a JPEG in `folder`, to be the book's cover; None (with a warning) if that fails."""
+    target = os.path.join(str(folder), "page-cover.jpg")
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([pdftoppm, "-jpeg", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "1600",
+                            os.path.abspath(str(pdf)), target[:-4]], capture_output=True, timeout=120, check=True)
+    elif importlib.util.find_spec("PIL") is not None:
+        with contextlib.suppress(Exception):
+            picture = _pdf_page_to_picture(str(pdf), 0)
+            if picture is not None:
+                picture.save(target, "JPEG", quality=90)
+    if os.path.isfile(target) and os.path.getsize(target):
+        return target
+    warn("the first page could not be made into a cover, so Calibre makes its own "
+         "(install poppler: pkg install poppler, or apt install poppler-utils)")
+    return None
+
+
 def convert_book(tool, book, target, args, work, timeout):
     """Convert (or only repair) one book into `target`. None on success, otherwise (reason, details)."""
     source, reason = convert_prepare(book, work, timeout, args)
@@ -4016,7 +4039,13 @@ def convert_book(tool, book, target, args, work, timeout):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(target))
         return None
-    problem = convert_one(tool, source, target, args.to, work, timeout, args.extra, not args.no_heuristics)
+    extra = args.extra
+    if (book.suffix.lower() == ".pdf" and args.to in PAGE_COVER_TYPES and not args.calibre_cover
+            and not any(option == "--cover" or option.startswith("--cover=") for option in extra)):
+        cover = pdf_page_cover(book, work)
+        if cover:
+            extra = [*extra, "--cover", cover]
+    problem = convert_one(tool, source, target, args.to, work, timeout, extra, not args.no_heuristics)
     if not problem and args.to == "epub" and (book.suffix.lower() == ".pdf" or args.fix) \
             and not args.keep_blank_pictures:
         clean_converted_epub(target)
@@ -4206,6 +4235,8 @@ def build_convert_parser():
     parser.add_argument("--ocr-lang", default="eng", metavar="CODE", help="OCR language, such as eng or hin+eng")
     parser.add_argument("--keep-blank-pictures", action="store_true",
                         help="keep tiny single-colour pictures (dots) that PDFs leave in an EPUB")
+    parser.add_argument("--calibre-cover", action="store_true",
+                        help="from a PDF: let Calibre draw its own cover instead of using page 1")
     parser.add_argument("--no-heuristics", action="store_true",
                         help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
@@ -4541,6 +4572,8 @@ Needs Calibre (its ebook-convert program); --pages also needs: pip install pypdf
 examples:
   python booktools.py pdf2epub book.pdf
   python booktools.py pdf2epub book.pdf --pages 500
+
+Page 1 of the PDF becomes the cover (--calibre-cover keeps the one Calibre draws).
   python booktools.py pdf2epub book.pdf --pages 200 -o "My Book.epub" -a "Jane Doe"
 """
 
@@ -4563,6 +4596,8 @@ def build_pdf2epub_parser():
                         help="keep tiny single-colour pictures (dots) that PDFs leave in an EPUB")
     parser.add_argument("--heuristics", action="store_true",
                         help="Calibre's extra clean-up of the text (much slower)")
+    parser.add_argument("--calibre-cover", action="store_true",
+                        help="let Calibre draw its own cover instead of using page 1 of the PDF")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
                         help="stop a piece after this long (default: no limit)")
     parser.add_argument("--keep-pieces", action="store_true", help="do not delete the pieces afterwards")
@@ -4645,6 +4680,9 @@ def pdf2epub_whole(args, source, output, calibre):
         command = pdf2epub_command(args, calibre, os.path.abspath(source), result, title)
         if args.author:
             command += ["--authors", args.author]
+        cover = None if args.calibre_cover else pdf_page_cover(source, temp)
+        if cover:
+            command += ["--cover", cover]
         reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
         if reason or not zipfile.is_zipfile(result):
             with open(log_path, encoding="utf-8", errors="replace") as log:
@@ -4698,6 +4736,12 @@ def pdf2epub_run(args, source, output, calibre):
         with open(pdf_part, "wb") as handle:
             writer.write(handle)
         command = pdf2epub_command(args, calibre, pdf_part, epub_part, name)
+        if not args.calibre_cover:      # page 1 of the whole PDF is the cover; other pieces need none
+            cover = pdf_page_cover(source, work) if number == 1 else None
+            if cover:
+                command += ["--cover", cover]
+            elif number > 1:
+                command += ["--no-default-epub-cover"]
         reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
         if reason or not zipfile.is_zipfile(epub_part):
             print(f"FAILED: {reason or 'the result is damaged'}", flush=True)
@@ -4730,7 +4774,8 @@ def pdf2epub_run(args, source, output, calibre):
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     if not args.keep_pieces:
         # Only the files this command made; anything else in the folder stays, and then so does the folder.
-        for leftover in pieces + [os.path.join(work, "piece.pdf"), os.path.join(work, "partial.epub")]:
+        for leftover in pieces + [os.path.join(work, name) for name in ("piece.pdf", "partial.epub",
+                                                                        "page-cover.jpg")]:
             with contextlib.suppress(OSError):
                 os.remove(leftover)
         for leftover in glob.glob(os.path.join(glob.escape(work), "pages *.log")):
@@ -14273,6 +14318,55 @@ def epub_package(zf):
         raise EditError(f"the book's package (.opf) file is damaged ({exc})")
 
 
+def picture_dimensions(data):
+    """(width, height) of a JPEG or PNG from its header, or (0, 0)."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:2] == b"\xff\xd8":
+        at = 2
+        while at + 9 < len(data) and data[at] == 0xFF:
+            marker = data[at + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                return int.from_bytes(data[at + 7:at + 9], "big"), int.from_bytes(data[at + 5:at + 7], "big")
+            at += 1 if marker == 0xFF else 2 + int.from_bytes(data[at + 2:at + 4], "big")
+    return 0, 0
+
+
+def first_page_picture(path):
+    """(name, bytes, is it the cover already) of the first large JPEG or PNG in reading order, not looking at the
+    cover page; None when there is none. In a book converted from a PDF that is the picture of page 1."""
+    with zipfile.ZipFile(path) as zf:
+        opf_path, _raw, root = epub_package(zf)
+        base, names = posixpath.dirname(opf_path), set(zf.namelist())
+
+        def inside(folder, href):
+            return posixpath.normpath(posixpath.join(folder, unquote(href.split("#")[0])))
+
+        items = {e.get("id"): e for e in root.iter() if local(e.tag) == "item" and e.get("href")}
+        cover_ids = {e.get("content") for e in root.iter() if local(e.tag) == "meta" and e.get("name") == "cover"}
+        current = {inside(base, e.get("href")) for i, e in items.items()
+                if i in cover_ids or "cover-image" in (e.get("properties") or "").split()}
+        cover_pages = {inside(base, e.get("href")) for e in root.iter()
+                       if local(e.tag) == "reference" and e.get("type") == "cover" and e.get("href")}
+        for ref in (e for e in root.iter() if local(e.tag) == "itemref"):
+            item = items.get(ref.get("idref"))
+            if item is None:
+                continue
+            page = inside(base, item.get("href"))
+            if page in cover_pages or page not in names:
+                continue
+            text = zf.read(page).decode("utf-8", "replace")
+            for match in re.finditer(r"""<(?:img|image)\b[^>]*?\s(?:src|xlink:href|href)\s*=\s*["']([^"']+)["']""",
+                                     text, re.I):
+                name = inside(posixpath.dirname(page), html.unescape(match.group(1)))
+                if name not in names:
+                    continue
+                data = zf.read(name)
+                if min(picture_dimensions(data)) >= 300:     # not a dot, rule or small logo
+                    return name, data, name in current
+    return None
+
+
 def _plain(el):
     return " ".join("".join(el.itertext()).split())
 
@@ -14903,6 +14997,9 @@ def build_metadata_parser():
                              "link to them")
     parser.add_argument("--cover", metavar="PICTURE", help="a JPG or PNG that becomes the cover (EPUB); one is added "
                                                            "when the book has none")
+    parser.add_argument("--cover-first-picture", dest="cover_first_picture", action="store_true",
+                        help="EPUB: make the first large picture in the text the cover (for books converted from "
+                             "PDF, where Calibre drew its own)")
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
     parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
     parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
@@ -15068,7 +15165,9 @@ def metadata_main(argv=None):
     if not targets:
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
-    changing = bool(changes or advanced or args.cover or args.edit or args.clean_names)
+    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.edit or args.clean_names)
+    if args.cover_first_picture and (args.cover or args.edit):
+        parser.error("--cover-first-picture picks the cover itself; do not combine it with --cover or --edit")
     if args.cover and not os.path.isfile(args.cover):
         parser.error(f"the cover file {args.cover} was not found")
     if args.output and not changing:
@@ -15076,7 +15175,7 @@ def metadata_main(argv=None):
     if args.edit and (not sys.stdin or not sys.stdin.isatty()):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
-        names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover else set()) | ({"clean-names"} if args.clean_names else set())))
+        names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -15108,7 +15207,7 @@ def metadata_one(path, kind, changes, args, mode, count):
     """Show, or change, the details of one file. True when the file was (or would be) changed."""
     passwords = args.password or []
     advanced = advanced_changes(args)
-    changing = bool(changes or advanced or args.cover or args.edit or args.clean_names)
+    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -15144,6 +15243,15 @@ def metadata_one(path, kind, changes, args, mode, count):
         print()
         return False
     todo = dict(changes)
+    picked = None
+    if args.cover_first_picture and kind == "epub":
+        try:
+            picked = first_page_picture(path)
+        except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
+            raise EditError(f"not a readable EPUB ({exc})")
+    already = bool(picked and picked[2])
+    if already:
+        picked = None
     if args.edit:
         print(f"\n{path}")
         todo = ask_details(info, kind)
@@ -15155,6 +15263,11 @@ def metadata_one(path, kind, changes, args, mode, count):
         todo.pop(name)
     cover = args.cover if kind == "epub" else None
     notes = []
+    if already:
+        notes.append("the first picture in the text is the cover already")
+    elif args.cover_first_picture and not picked:
+        notes.append("no large JPEG or PNG picture was found in the text, so the cover stays as it is"
+                     if kind == "epub" else "--cover-first-picture is for EPUBs; skipped")
     if skipped:
         notes.append(f"not available for {kind.upper()}s, skipped: {', '.join(skipped)}")
     if args.cover and kind == "pdf":
@@ -15170,6 +15283,8 @@ def metadata_one(path, kind, changes, args, mode, count):
     todo = real
     if cover:
         lines.append(f"  cover: {info['cover'] or '(none)'}  ->  {cover}")
+    elif picked:
+        lines.append(f"  cover: {info['cover'] or '(none)'}  ->  the picture {posixpath.basename(picked[0])}")
     clean = bool(args.clean_names and kind == "epub")
     if clean:
         with zipfile.ZipFile(path) as names_zf:
@@ -15208,6 +15323,13 @@ def metadata_one(path, kind, changes, args, mode, count):
         return False
     tmp = (path if in_place else final) + ".part"
     note_old_leftovers(os.path.dirname(os.path.abspath(tmp)))
+    picked_folder = None
+    if picked:
+        picked_folder = tempfile.TemporaryDirectory(prefix="booktools-cover-")
+        ending = ".png" if picked[1][:4] == b"\x89PNG" else ".jpg"
+        cover = os.path.join(picked_folder.name, "cover" + ending)
+        with open(cover, "wb") as handle:
+            handle.write(picked[1])
     try:
         if kind == "epub":
             if todo or cover or clean:
@@ -15232,6 +15354,8 @@ def metadata_one(path, kind, changes, args, mode, count):
             verify_pdf_pages(tmp, info["pages"])
         saved = commit_edit(tmp, path, final, in_place, not args.no_backup)
     finally:
+        if picked_folder:
+            picked_folder.cleanup()
         if os.path.exists(tmp):
             os.remove(tmp)
     for note in done:

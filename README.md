@@ -192,6 +192,20 @@ python booktools.py merge my_pdfs --cover all -o collection.pdf        # same fo
 
 The picture becomes the merged book's cover and first page. Up to three covers sit in one row; more make a roughly square grid so each stays visible. Books without a readable cover (or PDFs whose first page cannot be rendered) are left out. Needs Pillow. For PDFs it prefers `pdftoppm` (from poppler) for a full-page render of each first page; if that is missing it falls back to the largest embedded image on the page.
 
+### The cover of a converted PDF
+
+`convert` and `pdf2epub` use **page 1 of the PDF** as the book's cover (`--calibre-cover` gives Calibre's drawn one instead). This needs `pdftoppm` (Termux: `pkg install poppler`).
+
+Books you converted earlier can be repaired without converting again:
+
+```
+python booktools.py metadata my_series --cover-first-picture --dry-run   # see which picture each book would get
+python booktools.py metadata my_series --cover-first-picture             # asks once, keeps .bak copies
+python booktools.py merge my_series --cover all -o series.epub
+```
+
+The first option takes the first large JPEG or PNG in the text. In a PDF made of page pictures that is page 1; in a text PDF it may be another illustration, so look at the preview.
+
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
 
