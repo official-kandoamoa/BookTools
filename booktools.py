@@ -4,7 +4,7 @@
 # dependencies = ["pypdf", "cryptography", "pikepdf", "pillow"]
 # ///
 """
-booktools.py - fourteen small tools for ebooks and PDFs in one file.
+booktools.py - fifteen small tools for ebooks and PDFs in one file.
 
     python booktools.py merge        a.epub b.epub [-o out.epub] [-t TITLE] [-a AUTHOR] ...   (EPUBs or PDFs)
     python booktools.py merge        a.pdf b.pdf [-o out.pdf] ["c.pdf:1-3,7"] [-p PASSWORD] ...
@@ -68,6 +68,10 @@ if __name__ == "__main__":
     _early_signal.signal(_early_signal.SIGINT, lambda *_: _early_os._exit(130))
 
 import argparse
+import base64
+import http.server
+import secrets
+import urllib.parse
 import importlib.util
 from itertools import groupby
 from collections import Counter
@@ -2763,7 +2767,7 @@ def pdf_cover_pictures(sources, passwords=None):
     return pictures, left_out
 
 
-def make_cover_page_pdf(collage_jpeg_bytes):
+def make_cover_page_pdf(collage_jpeg_bytes, page_width=595.0):
     """One-page PDF whose only content is the given JPEG (returned as a PdfReader)."""
     require_pypdf()
     from PIL import Image
@@ -2771,8 +2775,8 @@ def make_cover_page_pdf(collage_jpeg_bytes):
     img.load()
     # Pillow can write a single-page PDF directly from an image.
     buf = io.BytesIO()
-    # Use a reasonable resolution so the page size is sensible (approx A4-ish at 72 dpi for typical collages)
-    img.save(buf, format="PDF", resolution=72.0)
+    # the picture keeps all its pixels; the page is only as wide as the pages that follow it
+    img.save(buf, format="PDF", resolution=img.width * 72.0 / max(page_width, 72.0))
     buf.seek(0)
     return PdfReader(buf)
 
@@ -2801,7 +2805,8 @@ def merge_pdfs(sources, output, title=None, author=None, bookmarks="files", fold
                       file=sys.stderr)
             print(f"  Combined cover made from {len(pictures)} first pages", flush=True)
             collage = make_collage(pictures, cover_columns, jpg_quality)
-            cover_reader = make_cover_page_pdf(collage)
+            first = sources[0].reader.pages[sources[0].pages[0]].mediabox
+            cover_reader = make_cover_page_pdf(collage, float(first.width))
             writer.append(cover_reader)
             # Optional outline entry for the collage page
             if bookmarks == "files":
@@ -2923,15 +2928,17 @@ def merge_pdfs_run(args, parser):
             print("Stopped: the existing file was left as it is.", file=sys.stderr)
             return 1
 
-    cover_all = getattr(args, "cover", 1) == "all"
+    cover_all = args.cover == "all"
     if cover_all and importlib.util.find_spec("PIL") is None:
         parser.error(f"--cover all needs Pillow: {pip_command('pillow')}")
-    if getattr(args, "cover_columns", 0) < 0:
+    if not cover_all and args.cover != 1:
+        parser.error("--cover N works only for EPUBs; for PDFs use --cover all")
+    if args.cover_columns < 0:
         parser.error("--cover-columns cannot be negative")
-    if not cover_all and getattr(args, "cover", 1) != 1:
-        # A numeric --cover N is meaningful only for EPUB; for PDF we ignore it with a note.
-        print("note: --cover N is ignored when merging PDFs (only --cover all adds a combined cover page)",
-              file=sys.stderr)
+    if not cover_all and (args.cover_columns or args.jpg_quality != 90):
+        parser.error("--cover-columns and --jpg-quality apply to PDFs only with --cover all")
+    if not 1 <= args.jpg_quality <= 95:
+        parser.error("--jpg-quality must be between 1 and 95")
 
     bookmarks = "none" if args.no_bookmarks else "own" if args.keep_bookmarks_only else "files"
     try:
@@ -2975,9 +2982,9 @@ Examples:
     python booktools.py merge Saga --type pdf               # only the PDFs of a folder that has both kinds
     python booktools.py merge --each-folder Library -y      # every sub-folder becomes its own file
 
-Options that belong to one kind only (EPUB: -d, --cover-format; PDF: -p, --password,
+Options that belong to one kind only (EPUB: -d, --cover-format and --cover N; PDF: -p, --password,
 --password-env, --password-file, --no-bookmarks) are refused when the files are of the other kind.
---cover, --cover-columns and --jpg-quality work for both (for PDF, --cover all makes a first page that is a collage of the first pages of the input files; a single number N is treated as the ordinary first page of the N-th file and is not changed).
+--cover, --cover-columns and --jpg-quality work for both (for PDF, --cover all makes a first page that is a collage of the first pages of the input files; a number N is for EPUB only).
 --flat means "no nesting" for both kinds (a contents list or bookmarks without one entry per file).
 
 The older commands merge-epubs and merge-pdfs still work exactly as before.
@@ -3111,6 +3118,8 @@ def merge_main(argv=None):
         if dest in typed:
             parser.error(f"{flag} only works when merging {'PDF' if kind == 'epub' else 'EPUB'} files, "
                          f"and these are {kind.upper()} files")
+    if kind == "pdf" and args.cover not in (1, "all"):
+        parser.error("--cover N only works when merging EPUB files, and these are PDF files (--cover all works for both)")
     if not 1 <= getattr(args, "jpg_quality", 90) <= 95:
         parser.error("--jpg-quality must be between 1 and 95")
     if kind == "epub":
@@ -11586,28 +11595,6 @@ def validate_run(args, ap) -> int:
 # Requires optional dependency: lxml  (pip install lxml)
 # ===========================================================================
 
-import argparse
-import base64
-import contextlib
-import http.server
-import io
-import json
-import os
-import posixpath
-import re
-import sys
-import secrets
-import shlex
-import shutil
-import tempfile
-import threading
-import urllib.parse
-import webbrowser
-import uuid
-import zipfile
-from datetime import datetime, timezone
-from urllib.parse import quote, unquote
-
 try:
     from lxml import etree as _lxml_etree
     etree = _lxml_etree
@@ -11693,7 +11680,8 @@ class EpubMetaError(Exception):
 
 
 def _same_ext(a, b):
-    norm = lambda e: ".jpg" if e.lower() == ".jpeg" else e.lower()
+    def norm(e):
+        return ".jpg" if e.lower() == ".jpeg" else e.lower()
     return norm(a) == norm(b)
 
 
@@ -11715,7 +11703,12 @@ class EpubMeta:
         self._keep_modified = False
         self._docs = {}          # zip name -> parsed nav/NCX tree
         self._dirty = set()      # parsed docs that must be written back
-        self._load()
+        try:
+            self._load()
+        except EpubMetaError:
+            raise
+        except (KeyError, ValueError, etree.LxmlError, *ZIP_READ_ERRORS) as exc:
+            raise EpubMetaError(f"not a readable EPUB ({exc})")
 
     # ------------------------------------------------------------------ load
     def _load(self):
@@ -12200,7 +12193,6 @@ class EpubMeta:
 
     def set_series(self, name, index=None):
         """Empty name clears the series."""
-        had_calibre = self._named_meta("calibre:series") is not None
         # remove whatever exists, in either style
         for m in self._property_metas("belongs-to-collection"):
             self._drop(m)
@@ -12424,7 +12416,7 @@ class EpubMeta:
         if self.version != "3":
             raise EpubMetaError("EPUB 2 has no dcterms:modified; --modified needs an EPUB 3 book.")
         if value.lower() == "now":
-            value = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            value = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if not EM_MODIFIED_RE.match(value):
             raise EpubMetaError("--modified must be 'now' or CCYY-MM-DDThh:mm:ssZ (UTC), got %r" % value)
         self._modified = value
@@ -12506,10 +12498,10 @@ class EpubMeta:
         if value == "":
             return self.set_named_meta("calibre:timestamp", "")
         if value.lower() == "now":
-            value = datetime.now(timezone.utc).isoformat()
+            value = datetime.datetime.now(datetime.timezone.utc).isoformat()
         else:
             try:
-                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
             except ValueError:
                 raise EpubMetaError("--timestamp must be 'now' or an ISO date/time, got %r" % value)
         self.set_named_meta("calibre:timestamp", value)
@@ -12906,7 +12898,7 @@ class EpubMeta:
     def _touch_modified(self):
         if self._keep_modified and not self._modified:
             return
-        now = self._modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = self._modified or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         existing = self._property_metas("dcterms:modified")
         if existing:
             existing[0].text = now
@@ -12915,7 +12907,9 @@ class EpubMeta:
 
     # ------------------------------------------------------------------ save
     def save(self, out=None, backup=True):
+        """Write the book; returns where. The file is only replaced once the new one is complete."""
         out = out or self.path
+        in_place = same_file(out, self.path)
         self._touch_modified()
         self._flush_docs()
         opf_bytes = etree.tostring(self.root, xml_declaration=True, encoding="utf-8")
@@ -12924,44 +12918,44 @@ class EpubMeta:
             # also declared; that is the same namespace, but plain <meta> is what
             # EPUB 2 readers (some not namespace-aware) expect.
             opf_bytes = opf_bytes.replace(b"<opf:meta", b"<meta").replace(b"</opf:meta>", b"</meta>")
-        out_dir = os.path.dirname(os.path.abspath(out))
-        fd, tmp_path = tempfile.mkstemp(suffix=".epub", dir=out_dir)
-        os.close(fd)
+        tmp = out + ".part"
+        self.skipped_unsafe = []
         try:
             written = set()
-            with zipfile.ZipFile(self.path) as zin, zipfile.ZipFile(tmp_path, "w") as zout:
-                infos = zin.infolist()
+            with zipfile.ZipFile(self.path) as zin, zipfile.ZipFile(tmp, "w") as zout:
                 # 'mimetype' must be first and uncompressed
-                for info in infos:
-                    if info.filename == "mimetype":
-                        zout.writestr("mimetype", zin.read(info), compress_type=zipfile.ZIP_STORED)
-                        written.add("mimetype")
+                infos = sorted(zin.infolist(), key=lambda i: i.filename != "mimetype")
                 for info in infos:
                     name = info.filename
                     if name in written or name in self.removed:
                         continue
-                    if name == self.opf_path:
-                        data = opf_bytes
-                    elif name in self.replacements:
-                        data = self.replacements[name]
+                    if unsafe_member_name(name):
+                        self.skipped_unsafe.append(name)    # could write outside the folder when unpacked
+                        continue
+                    if name == "mimetype":
+                        zout.writestr("mimetype", zin.read(info), compress_type=zipfile.ZIP_STORED)
                     else:
-                        data = zin.read(info)
-                    zout.writestr(info, data, compress_type=info.compress_type)
+                        if name == self.opf_path:
+                            data = opf_bytes
+                        elif name in self.replacements:
+                            data = self.replacements[name]
+                        else:
+                            data = zin.read(info)
+                        zout.writestr(info, data, compress_type=info.compress_type)
                     written.add(name)
                 for name, data in self.replacements.items():
                     if name not in written:
                         zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-            if backup and os.path.abspath(out) == os.path.abspath(self.path):
-                bak = self.path + ".bak"
-                if not os.path.exists(bak):
-                    os.replace(self.path, bak)
-                else:
-                    os.remove(self.path)
-            os.replace(tmp_path, out)
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            raise
+            commit_edit(tmp, self.path, out, in_place, backup)
+        except ZIP_READ_ERRORS as exc:
+            if isinstance(exc, OSError):
+                raise EpubMetaError(f"could not save: {explain_os_error(exc)}. Nothing was changed")
+            raise EpubMetaError(f"not a readable EPUB ({exc}). Nothing was changed")
+        except OSError as exc:
+            raise EpubMetaError(f"could not save: {explain_os_error(exc)}. Nothing was changed")
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         return out
 
 
@@ -13125,22 +13119,6 @@ def apply_changes(book, a):
         print("Updated the language of %d content file(s)." % n)
 
 
-def cmd_show(a):
-    book = EpubMeta(a.epub)
-    info = book.info()
-    if a.json:
-        print(json.dumps(info, indent=2, ensure_ascii=False))
-    else:
-        print_info(info)
-
-
-def cmd_set(a):
-    book = EpubMeta(a.epub)
-    apply_changes(book, a)
-    out = book.save(a.output, backup=not a.no_backup)
-    print("Saved:", out)
-
-
 def cmd_toc(a):
     book = EpubMeta(a.epub)
     editing = a.rename or a.remove or a.add_landmark or a.add_guide
@@ -13164,99 +13142,6 @@ def cmd_toc(a):
         for e in ents:
             kind = "  <%s>" % e["type"] if e.get("type") else ""
             print("  %-12s %s%s%s  ->  %s" % (e["id"], "    " * e["depth"], e["title"], kind, e["href"]))
-
-
-def _ask(label, current):
-    shown = current if current else ""
-    raw = input("%s [%s]: " % (label, shown)).strip()
-    if raw == "":
-        return None          # keep
-    if raw == "-":
-        return ""            # clear
-    return raw
-
-
-def _split(v, sep):
-    return [x.strip() for x in v.split(sep)] if v else []
-
-
-def cmd_edit(a):
-    book = EpubMeta(a.epub)
-    info = book.info()
-    print("EPUB %s (%s). Enter = keep, '-' = clear.\n" % (info["version"], info["metadata_style"]))
-    ns = argparse.Namespace()
-    v = _ask("Title(s) (separate with ';')", "; ".join(info["titles"]))
-    if v:
-        ns.title = _split(v, ";")
-    elif v == "":
-        print("  (a title is required; kept)")
-    if book.version == "3" or info["subtitle"]:
-        ns.subtitle = _ask("Subtitle", info["subtitle"])
-    ns.title_sort = _ask("Title sort name", info["title_sort"])
-    authors_now = "; ".join(
-        p["name"] + ("|" + p["file_as"] if p["file_as"] else "") for p in info["authors"])
-    v = _ask("Authors (separate with ';', optional 'Name|File As')", authors_now)
-    if v is not None:
-        ns.author = _split(v, ";")
-    contribs_now = "; ".join(
-        "|".join([p["name"], p["file_as"] or "", p["role"] or ""]).rstrip("|")
-        for p in info["contributors"])
-    v = _ask("Contributors ('Name|File As|role', separate with ';')", contribs_now)
-    if v is not None:
-        ns.contributor = _split(v, ";")
-    others = [i for i in info["identifiers"] if not i["unique"]]
-    ids_now = "; ".join(
-        ("%s:%s" % (i["scheme"], i["value"]) if i["scheme"] and not i["value"].lower().startswith("urn:")
-         else i["value"]) for i in others)
-    v = _ask("Other identifiers (e.g. isbn:978..., separate with ';')", ids_now)
-    if v is not None:
-        ns.identifier = _split(v, ";")
-    uniq = next((i["value"] for i in info["identifiers"] if i["unique"]), "")
-    ns.unique_id = _ask("Unique identifier (book identity - change with care)", uniq)
-    if ns.unique_id == "":
-        ns.unique_id = None
-    ns.publisher = _ask("Publisher", info["publisher"])
-    v = _ask("Language(s) (separate with ';')", "; ".join(info["language"]))
-    if v:
-        ns.language = _split(v, ";")
-    ns.date = _ask("Date", info["date"])
-    ns.rights = _ask("Rights", info["rights"])
-    ns.description = _ask("Description", (info["description"] or "")[:60])
-    v = _ask("Subjects (comma separated)", ", ".join(info["subjects"]))
-    if v is not None:
-        ns.subject = _split(v, ",")
-    for label, key, tag in (("Type", "types", "type"), ("Source", "sources", "source"),
-                            ("Relation", "relations", "relation"),
-                            ("Coverage", "coverage", "coverage"), ("Format", "formats", "format")):
-        v = _ask("%s (separate with ';')" % label, "; ".join(info[key]))
-        if v is not None:
-            setattr(ns, tag, _split(v, ";"))
-    s = info["series"] or {}
-    ns.series = _ask("Series", s.get("name"))
-    ns.series_index = _ask("Series index", s.get("index"))
-    ns.rating = _ask("Rating, 0-5 stars", info["rating"])
-    if book.version == "3":
-        ns.direction = _ask("Reading direction (ltr / rtl / default)", info["direction"])
-    ns.cover = _ask("New cover image path", info["cover"])
-    if ns.cover == "":
-        ns.cover = None
-    if book.version == "3" and input("Edit accessibility / rendition fields? [y/N]: ").strip().lower() == "y":
-        print("  (several values: separate with ';')")
-        for dest, (prop, _pf, multi, _ch, hint) in EM_PROPERTY_FIELDS.items():
-            cur = info["properties"].get(dest)
-            cur = "; ".join(cur) if isinstance(cur, list) else cur
-            v = _ask("%s  [%s]" % (prop, hint), cur)
-            if v is not None:
-                setattr(ns, dest, _split(v, ";") if multi else v)
-    if getattr(ns, "language", None) and input(
-            "Also set the language inside the content files (xml:lang / lang)? [y/N]: "
-            ).strip().lower() == "y":
-        ns.sync_content_language = True
-    if all(v is None for v in vars(ns).values()):
-        print("\nNothing changed.")
-        return
-    apply_changes(book, ns)
-    print("\nSaved:", book.save(backup=True))
 
 
 # ------------------------------------------------------------------ web UI
@@ -13306,31 +13191,31 @@ def _shell_quote(s, shell):
 
 
 def web_build_command(epub, changes, shell="bash"):
-    """Turn a validated changes dict into the equivalent command line(s)."""
+    """Turn a validated changes dict into the equivalent booktools command line(s)."""
     cont = {"bash": " \\\n  ", "powershell": " `\n  ", "cmd": " ^\n  "}.get(shell, " \\\n  ")
-    q = lambda s: _shell_quote(s, shell)
-    prog = "python epub_meta.py" if shell != "bash" else "python3 epub_meta.py"
-    set_parts, toc_parts = [], []
+    q = lambda s: _shell_quote(s, shell)    # noqa: E731
+    prog = ("python3" if shell == "bash" else "python") + " booktools.py"
+    set_parts, toc_parts, notes = [], [], []
     for k, v in changes.items():
-        if k in ("cover_b64",):
+        if k == "cover_b64":
             continue
         flag = "--" + k.replace("_", "-")
         target = toc_parts if k in WEB_TOC_KEYS else set_parts
         if k == "cover_name":
-            set_parts.append("--cover " + q(v))
+            target.append("--cover " + q(v))
         elif isinstance(v, bool):
             if v:
                 target.append(flag)
         elif isinstance(v, list):
-            if not v:
-                target.append(flag + ' ""' if shell == "cmd" else flag + " ''" if shell == "powershell" else flag + " ''")
-            for x in v:
-                target.append("%s %s" % (flag, q(x)))
+            if k in ("title", "language") and len(v) > 1:
+                notes.append(f"# only the first {k} can be set from the command line")
+                v = v[:1]
+            target.extend("%s %s" % (flag, q(x)) for x in v or [""])
         else:
             target.append("%s %s" % (flag, q(v)))
-    cmds = []
+    cmds = list(notes)
     if set_parts:
-        cmds.append(cont.join(["%s set %s" % (prog, q(epub))] + set_parts))
+        cmds.append(cont.join(["%s metadata %s" % (prog, q(epub))] + set_parts))
     if toc_parts:
         cmds.append(cont.join(["%s toc %s" % (prog, q(epub))] + toc_parts))
     return "\n".join(cmds)
@@ -13368,7 +13253,7 @@ def web_apply(path, changes, out=None, backup=True):
     finally:
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
-    msgs = [l.strip() for l in (err.getvalue() + outbuf.getvalue()).splitlines() if l.strip()]
+    msgs = [line.strip() for line in (err.getvalue() + outbuf.getvalue()).splitlines() if line.strip()]
     return saved, [m.replace("warning: ", "", 1) for m in msgs]
 
 
@@ -13424,22 +13309,21 @@ def _make_web_handler():
         def _fail(self, msg, code=400):
             self._json({"error": msg}, code)
 
-        def _guard(self, need_token=True):
+        def _guard(self):
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
             if host not in ("127.0.0.1", "localhost"):
                 self._fail("Forbidden host.", 403)
                 return False
-            if need_token:
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
-                if not secrets.compare_digest(tok, self.server.token):
-                    self._fail("Forbidden.", 403)
-                    return False
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
+            if not secrets.compare_digest(tok.encode("utf-8", "replace"), self.server.token.encode()):
+                self._fail("Forbidden.", 403)
+                return False
             return True
 
         def _body(self, limit):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > limit:
+            if n < 0 or n > limit:
                 raise EpubMetaError("File too large (limit %d MB)." % (limit // (1024 * 1024)))
             return self.rfile.read(n)
 
@@ -13447,7 +13331,7 @@ def _make_web_handler():
         def do_GET(self):
             route = urllib.parse.urlparse(self.path).path
             if route == "/":
-                if not self._guard(need_token=False):
+                if not self._guard():
                     return
                 page = WEB_HTML.replace("__TOKEN__", self.server.token)
                 return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
@@ -13557,7 +13441,7 @@ def cmd_web(a):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), _make_web_handler())
     srv.token = secrets.token_urlsafe(18)
     srv.sess = sess
-    url = "http://127.0.0.1:%d/" % srv.server_address[1]
+    url = "http://127.0.0.1:%d/?t=%s" % (srv.server_address[1], srv.token)
     print("EPUB metadata editor is running at", url, flush=True)
     print("Only this computer can reach it. Press Ctrl+C (or use Quit in the page) to stop.", flush=True)
     if not a.no_browser:
@@ -14235,119 +14119,6 @@ loadState().catch(e => toast(e.message, "err", 12000));
 </body>
 </html>
 """
-
-
-def build_parser():
-    p = argparse.ArgumentParser(description="View and edit EPUB 2 / EPUB 3 metadata.")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    s = sub.add_parser("show", help="print metadata")
-    s.add_argument("epub")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(func=cmd_show)
-
-    s = sub.add_parser("set", help="change metadata")
-    s.add_argument("epub")
-    s.add_argument("--title", action="append",
-                   help='repeatable; replaces the main title(s) by position ("" is refused)')
-    s.add_argument("--subtitle", help='EPUB 3 title-type=subtitle ("" removes it)')
-    s.add_argument("--title-sort", dest="title_sort",
-                   help="sort name for the main title (file-as / calibre:title_sort)")
-    s.add_argument("--author", action="append",
-                   help='repeatable; "Name" or "Name|File As". Use "" to clear all')
-    s.add_argument("--contributor", action="append",
-                   help='repeatable; "Name", "Name|File As" or "Name|File As|role" '
-                        '(role = MARC code: trl, edt, ill, pbl...). "" clears all')
-    s.add_argument("--identifier", action="append",
-                   help='repeatable; "isbn:978...", "doi:10.x/y", "urn:uuid:..." or a bare '
-                        'value. Replaces all identifiers except the unique one. "" clears them')
-    s.add_argument("--unique-id", dest="unique_id",
-                   help="change the package's unique identifier (this is the book's "
-                        "identity; some readers will treat the book as a new one)")
-    s.add_argument("--publisher")
-    s.add_argument("--language", action="append",
-                   help="repeatable, e.g. en, fr-CA; replaces the language list by position")
-    s.add_argument("--date")
-    s.add_argument("--date-event", dest="date_event",
-                   help="EPUB 2 opf:event of the date: publication, creation, modification")
-    s.add_argument("--modified", help="set dcterms:modified: 'now' or CCYY-MM-DDThh:mm:ssZ (EPUB 3)")
-    s.add_argument("--keep-modified", dest="keep_modified", action="store_true",
-                   help="don't refresh dcterms:modified on save")
-    for tag in EM_EXTRA_DC:
-        s.add_argument("--" + tag, action="append",
-                       help="repeatable; replaces all dc:%s values (\"\" clears)" % tag)
-    s.add_argument("--description")
-    s.add_argument("--rights")
-    s.add_argument("--subject", action="append", help="repeatable; replaces all subjects")
-    s.add_argument("--series", help='series name ("" to clear)')
-    s.add_argument("--series-index", dest="series_index")
-    s.add_argument("--meta", action="append", metavar="NAME=VALUE",
-                   help="free-form meta, written in the style the book uses")
-    s.add_argument("--cover", help="path to a jpg/png/gif/svg/webp image")
-    s.add_argument("--direction", help="reading direction: ltr, rtl or default (EPUB 3)")
-    for dest, (prop, _pf, multi, choices, hint) in EM_PROPERTY_FIELDS.items():
-        s.add_argument("--" + dest.replace("_", "-"), dest=dest,
-                       action="append" if multi else "store",
-                       help="%s (%s)%s" % (prop, hint, "; repeatable" if multi else "") + '; "" clears')
-    for dest, (prop, hint) in EM_CERTIFIER_FIELDS.items():
-        s.add_argument("--" + dest.replace("_", "-"), dest=dest,
-                       help="%s (%s); refines --certified-by" % (prop, hint))
-    s.add_argument("--rating", help="0-5 stars (stored as calibre:rating)")
-    s.add_argument("--timestamp", help="calibre:timestamp: 'now' or an ISO date/time")
-    s.add_argument("--user-meta", dest="user_meta", action="append", metavar="#COLUMN=VALUE",
-                   help="edit the value of an existing Calibre custom column")
-    s.add_argument("--add-meta", dest="add_meta", action="append", metavar="NAME=VALUE",
-                   help="add another meta entry without replacing existing ones")
-    s.add_argument("--remove-meta", dest="remove_meta", action="append", metavar="NAME[=VALUE]",
-                   help="remove every entry called NAME, or only the one with that VALUE")
-    s.add_argument("--sync-content-language", dest="sync_content_language", action="store_true",
-                   help="also write the book's language into the XHTML/NCX root elements "
-                        "(xml:lang, plus lang on EPUB 3)")
-    s.add_argument("-o", "--output", help="write to a new file instead of in place")
-    s.add_argument("--no-backup", action="store_true", help="don't keep book.epub.bak")
-    s.set_defaults(func=cmd_set)
-
-    s = sub.add_parser("toc", help="list or edit table of contents, landmarks, page list, guide")
-    s.add_argument("epub")
-    s.add_argument("--json", action="store_true", help="list as JSON")
-    s.add_argument("--rename", action="append", metavar="ID=TITLE",
-                   help='rename an entry; ids come from the listing (e.g. toc.3, landmarks.1, '
-                        'guide.2; a bare number means toc.N). Mirrored into the NCX by href.')
-    s.add_argument("--remove", action="append", metavar="ID",
-                   help="remove an entry (and its sub-entries)")
-    s.add_argument("--add-landmark", dest="add_landmark", action="append", metavar="TYPE|TITLE|HREF",
-                   help="EPUB 3 landmark, e.g. 'bodymatter|Start reading|ch1.xhtml'")
-    s.add_argument("--add-guide", dest="add_guide", action="append", metavar="TYPE|TITLE|HREF",
-                   help="EPUB 2 <guide> reference, e.g. 'cover|Cover|cover.xhtml'")
-    s.add_argument("-o", "--output", help="write to a new file instead of in place")
-    s.add_argument("--no-backup", action="store_true")
-    s.set_defaults(func=cmd_toc)
-
-    s = sub.add_parser("web", help="open a form-based editor in your browser (local only)")
-    s.add_argument("epub", nargs="?", help="book to edit; omit to choose or drop one in the page")
-    s.add_argument("--port", type=int, default=0, help="port to listen on (default: pick a free one)")
-    s.add_argument("--no-browser", dest="no_browser", action="store_true",
-                   help="don't open a browser window; just print the address")
-    s.set_defaults(func=cmd_web)
-
-    s = sub.add_parser("edit", help="interactive editor")
-    s.add_argument("epub")
-    s.set_defaults(func=cmd_edit)
-    return p
-
-
-def epub_meta_main(argv=None):
-    args = build_parser().parse_args(argv)
-    try:
-        args.func(args)
-    except EpubMetaError as exc:
-        sys.exit("error: %s" % exc)
-    except KeyboardInterrupt:
-        sys.exit(130)
-
-
-if __name__ == "__main__" and False:
-    epub_meta_main()
 
 
 class EditError(Exception):
@@ -15104,6 +14875,25 @@ def build_metadata_parser():
     parser.add_argument("--keep-modified", dest="keep_modified", action="store_true",
                         help="do not refresh dcterms:modified on save")
     parser.add_argument("--rating", help="Calibre rating 0-5 stars")
+    parser.add_argument("--date-event", dest="date_event",
+                        help="EPUB 2 kind of date: publication, creation, modification")
+    for tag in EM_EXTRA_DC:
+        parser.add_argument("--" + tag, action="append", help=f"EPUB dc:{tag}; repeatable, \"\" clears")
+    for dest, (prop, _prefix, multi, _choices, hint) in EM_PROPERTY_FIELDS.items():
+        parser.add_argument("--" + dest.replace("_", "-"), dest=dest, action="append" if multi else "store",
+                            help=f"EPUB {prop} ({hint})")
+    for dest, (prop, hint) in EM_CERTIFIER_FIELDS.items():
+        parser.add_argument("--" + dest.replace("_", "-"), dest=dest, help=f"EPUB {prop} ({hint})")
+    parser.add_argument("--timestamp", help="EPUB calibre:timestamp: 'now' or a date")
+    parser.add_argument("--meta", action="append", metavar="NAME=VALUE", help="EPUB: set any other detail")
+    parser.add_argument("--add-meta", dest="add_meta", action="append", metavar="NAME=VALUE",
+                        help="EPUB: add another entry without replacing")
+    parser.add_argument("--remove-meta", dest="remove_meta", action="append", metavar="NAME[=VALUE]",
+                        help="EPUB: remove entries")
+    parser.add_argument("--user-meta", dest="user_meta", action="append", metavar="#COLUMN=VALUE",
+                        help="EPUB: change a Calibre custom column")
+    parser.add_argument("--sync-content-language", dest="sync_content_language", action="store_true",
+                        help="EPUB: also write the book's language into its chapter files")
     parser.add_argument("--json", action="store_true", help="print details as JSON (show only)")
     parser.add_argument("--web", action="store_true",
                         help="open a local browser form to edit EPUB metadata (needs lxml)")
@@ -15214,8 +15004,11 @@ def toc_main(argv=None):
     parser.add_argument("--add-guide", dest="add_guide", action="append", metavar="TYPE|TITLE|HREF",
                         help="EPUB 2 guide reference")
     parser.add_argument("-o", "--output", help="write to a new file instead of in place")
-    parser.add_argument("--no-backup", action="store_true")
+    parser.add_argument("--no-backup", action="store_true", help='do not keep a safety copy "file.epub.bak"')
+    parser.add_argument("-f", "--force", action="store_true", help="overwrite the -o file if it exists")
     args = parser.parse_args(argv)
+    if args.output and os.path.exists(args.output) and not args.force and not same_file(args.output, args.epub):
+        parser.error(f"{args.output} already exists - choose another name with -o, or use --force")
     try:
         return cmd_toc(args) or 0
     except EpubMetaError as exc:
@@ -15223,113 +15016,51 @@ def toc_main(argv=None):
         return 1
 
 
-def _epub_meta_show(path, as_json=False):
-    book = EpubMeta(path)
-    info = book.info()
-    if as_json:
-        print(json.dumps(info, ensure_ascii=False, indent=2))
-        return
-    print_info(info)
+ADVANCED_DESTS = (("subtitle", "title_sort", "contributor", "identifier", "unique_id", "direction", "modified",
+                   "keep_modified", "rating", "date_event", "timestamp", "meta", "add_meta", "remove_meta",
+                   "user_meta", "sync_content_language")
+                  + EM_EXTRA_DC + tuple(EM_PROPERTY_FIELDS) + tuple(EM_CERTIFIER_FIELDS))
 
 
-def _epub_meta_apply(path, args, changes, mode):
-    """Apply basic + advanced metadata changes to one EPUB via EpubMeta. Returns True if saved."""
-    book = EpubMeta(path)
-    # Map booktools-style changes onto EpubMeta setters
-    if "title" in changes:
-        book.set_titles([changes["title"]] if isinstance(changes["title"], str) else changes["title"])
-    if "author" in changes:
-        specs = changes["author"] if isinstance(changes["author"], list) else [changes["author"]]
-        book.set_authors([s for s in specs if s is not None])
-    if "publisher" in changes:
-        book.set_single("publisher", changes["publisher"] or "")
-    if "language" in changes:
-        langs = changes["language"] if isinstance(changes["language"], list) else [changes["language"]]
-        book.set_list("language", [x for x in langs if x], required=True)
-    if "description" in changes:
-        book.set_single("description", changes["description"] or "")
-    if "date" in changes:
-        book.set_date(changes["date"] or "")
-    if "rights" in changes:
-        book.set_single("rights", changes["rights"] or "")
-    if "subject" in changes:
-        book.set_multi("subject", changes["subject"] or [])
-    if "series" in changes or "series_index" in changes:
-        name = changes.get("series", book.get_series() and book.get_series().get("name"))
-        idx = changes.get("series_index")
-        if "series" in changes and not changes["series"]:
-            book.set_series("")
-        else:
-            book.set_series(name or "", idx)
-    if "isbn" in changes:
-        if changes["isbn"]:
-            book.set_identifiers([f"isbn:{changes['isbn']}"])
-        else:
-            book.set_identifiers([])
-    # Advanced flags
-    if getattr(args, "subtitle", None) is not None:
-        book.set_subtitle(args.subtitle)
-    if getattr(args, "title_sort", None) is not None:
-        book.set_title_sort(args.title_sort)
-    if getattr(args, "contributor", None):
-        book.set_contributors(args.contributor)
-    if getattr(args, "identifier", None) is not None:
-        book.set_identifiers(args.identifier if args.identifier != [""] else [])
-    if getattr(args, "unique_id", None):
-        book.set_unique_identifier(args.unique_id)
-    if getattr(args, "direction", None) is not None:
-        book.set_direction(args.direction)
-    if getattr(args, "modified", None):
-        book.set_modified(args.modified)
-    if getattr(args, "keep_modified", False):
-        book.keep_modified()
-    if getattr(args, "rating", None) is not None:
-        book.set_rating(args.rating)
-    if args.cover:
-        book.set_cover(args.cover)
-    out = None
-    if args.output:
-        if args.output.lower().endswith(".epub"):
-            out = args.output
-        else:
-            os.makedirs(args.output, exist_ok=True)
-            out = os.path.join(args.output, os.path.basename(path))
-    if args.dry_run:
-        print(f"{path}")
-        print("  (preview only via advanced EPUB engine - nothing was saved)")
-        return True
-    saved = book.save(out, backup=not args.no_backup)
-    print(f"{path}: saved" + (f" as {saved}" if saved and saved != path else ""))
-    return True
+def advanced_changes(args):
+    """The extra EPUB details typed on the command line (an empty text still counts: it removes the detail)."""
+    given = {name: getattr(args, name, None) for name in ADVANCED_DESTS}
+    return {name: value for name, value in given.items() if value is not None and value is not False}
 
 
-def _advanced_epub_args(args):
-    """True when the user asked for an epub_meta feature that the basic path does not cover."""
-    for name in ("subtitle", "title_sort", "contributor", "identifier", "unique_id",
-                 "direction", "modified", "keep_modified", "rating", "json", "web"):
-        if getattr(args, name, None):
-            return True
-    return False
+def apply_advanced(path, advanced, date=None):
+    """Load the EPUB at `path` and make the extra changes in memory; returns the EpubMeta to save."""
+    if etree is None:
+        raise EditError(f"these details need lxml: {pip_command('lxml')}")
+    try:
+        book = EpubMeta(path)
+        values = argparse.Namespace(**advanced)
+        if "date_event" in advanced:
+            values.date = date
+        apply_changes(book, values)
+    except (EpubMetaError, ValueError, etree.LxmlError, *ZIP_READ_ERRORS) as exc:
+        raise EditError(str(exc))
+    return book
 
 
 def metadata_main(argv=None):
     parser = build_metadata_parser()
     args = parse_with_settings(parser, "metadata", argv)
     mode = answer_mode(args)
-    # Browser form for EPUB metadata (local only).
-    if getattr(args, "web", False):
-        _require_lxml()
-        class A:
-            pass
-        a = A()
-        a.epub = args.paths[0] if args.paths else None
-        a.port = 0
-        a.no_browser = False
-        if a.epub and not a.epub.lower().endswith(".epub"):
-            parser.error("--web only works with EPUB files")
-        return cmd_web(a) or 0
+    if args.web:
+        if etree is None:
+            parser.error(f"--web needs lxml: {pip_command('lxml')}")
+        if len(args.paths) > 1 or (args.paths and not args.paths[0].lower().endswith(".epub")):
+            parser.error("--web opens one EPUB file")
+        try:
+            return cmd_web(argparse.Namespace(epub=args.paths[0] if args.paths else None, port=0,
+                                              no_browser=False)) or 0
+        except (EpubMetaError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     changes = metadata_changes(args)
-    if args.edit and (changes or args.cover):
+    advanced = advanced_changes(args)
+    if args.edit and (changes or advanced or args.cover):
         parser.error("--edit asks for the details itself; do not combine it with --title, --author ... or --cover")
     ignore = Ignorer.from_args(args)
     targets = _compress_targets(args.paths, ignore)
@@ -15337,7 +15068,7 @@ def metadata_main(argv=None):
     if not targets:
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
-    changing = bool(changes or args.cover or args.edit or args.clean_names or _advanced_epub_args(args))
+    changing = bool(changes or advanced or args.cover or args.edit or args.clean_names)
     if args.cover and not os.path.isfile(args.cover):
         parser.error(f"the cover file {args.cover} was not found")
     if args.output and not changing:
@@ -15345,7 +15076,7 @@ def metadata_main(argv=None):
     if args.edit and (not sys.stdin or not sys.stdin.isatty()):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
-        names = ", ".join(sorted(set(changes) | ({"cover"} if args.cover else set()) | ({"clean-names"} if args.clean_names else set())))
+        names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -15376,24 +15107,8 @@ def metadata_main(argv=None):
 def metadata_one(path, kind, changes, args, mode, count):
     """Show, or change, the details of one file. True when the file was (or would be) changed."""
     passwords = args.password or []
-    changing = bool(changes or args.cover or args.edit or args.clean_names or _advanced_epub_args(args))
-    # Rich EPUB path (epub_meta engine) when lxml is available and useful
-    if kind == "epub" and etree is not None and (
-            _advanced_epub_args(args) or (not changing and getattr(args, "json", False))
-            or (changing and not args.edit and not args.clean_names)):
-        try:
-            if not changing:
-                _epub_meta_show(path, as_json=getattr(args, "json", False))
-                return False
-            if args.edit:
-                # Interactive edit via epub_meta's cmd_edit when advanced
-                class A: pass
-                a = A(); a.epub = path
-                cmd_edit(a)
-                return True
-            return _epub_meta_apply(path, args, changes, mode)
-        except EpubMetaError as exc:
-            raise EditError(str(exc))
+    advanced = advanced_changes(args)
+    changing = bool(changes or advanced or args.cover or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -15411,6 +15126,16 @@ def metadata_one(path, kind, changes, args, mode, count):
             raise EditError("this PDF has restrictions or a password, which changing it would remove; make an unlocked "
                             "copy first with unlock-pdfs (no password is needed if it opens without one)")
     if not changing:
+        if args.json:
+            if kind == "epub" and etree is not None:
+                try:
+                    full = EpubMeta(path).info()
+                except EpubMetaError as exc:
+                    raise EditError(str(exc))
+            else:
+                full = info
+            print(json.dumps(full, ensure_ascii=False, indent=2, default=str))
+            return False
         print(f"{path}")
         width = max(len(label) for label, _ in rows)
         for label, value in rows:
@@ -15454,6 +15179,14 @@ def metadata_one(path, kind, changes, args, mode, count):
             lines.append(f"  file names: {len(plan)} to rename ({sample}{', ...' if len(plan) > 3 else ''})")
         else:
             notes.append("every file name inside the book is already portable")
+    if advanced and kind == "pdf":
+        notes.append(f"not available for PDFs, skipped: {', '.join(sorted(advanced))}")
+        advanced = {}
+    for name, value in advanced.items():
+        shown = "; ".join(value) if isinstance(value, list) else "yes" if value is True else str(value)
+        lines.append(f"  {name}: {show_text(shown, 80) or '(removed)'}")
+    if advanced:
+        apply_advanced(path, advanced, todo.get("date"))     # refuses bad values before anything is written
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
@@ -15477,7 +15210,19 @@ def metadata_one(path, kind, changes, args, mode, count):
     note_old_leftovers(os.path.dirname(os.path.abspath(tmp)))
     try:
         if kind == "epub":
-            done = edit_epub(path, tmp, todo, cover, mode, clean_names=clean)
+            if todo or cover or clean:
+                done = edit_epub(path, tmp, todo, cover, mode, clean_names=clean)
+            else:
+                shutil.copyfile(path, tmp)
+                done = []
+            if advanced:
+                book = apply_advanced(tmp, advanced, todo.get("date"))
+                try:
+                    book.save(backup=False)
+                except EpubMetaError as exc:
+                    raise EditError(str(exc))
+                if book.skipped_unsafe:
+                    done.append(f"{len(book.skipped_unsafe)} unsafe file name(s) inside the book were not copied")
             try:
                 _verify_epub(path, tmp)
             except CompressError as exc:
