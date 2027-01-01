@@ -83,6 +83,54 @@ class FirstPicture(unittest.TestCase):
         self.assertEqual(booktools.picture_dimensions(io.BytesIO(b"junk").getvalue()), (0, 0))
 
 
+NCX = ('<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>%s<navPoint id="b" playOrder="1"><navLabel>'
+       '<text>Chapter 2: Two</text></navLabel><content src="a.html"/></navPoint></navMap></ncx>')
+GLUED = ('<p class="c">Translated by Someone <a id="p3"></a><b class="b">Chapter 1: One</b></p>'
+         '<p><b>Chapter 10: Ten</b></p>')
+
+
+class FirstChapter(unittest.TestCase):
+    def book(self, folder, body, entry=""):
+        path = os.path.join(folder, "b.epub")
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("a.html", PAGE % body)
+            zf.writestr("toc.ncx", NCX % entry)
+        return path
+
+    def read(self, path, name):
+        with zipfile.ZipFile(path) as zf:
+            return zf.read(name).decode()
+
+    def test_heading_gets_its_own_line_and_a_contents_entry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.book(folder, GLUED)
+            self.assertEqual(booktools.fix_first_chapter(booktools.Path(path)), "Chapter 1: One")
+            self.assertIn('<p class="c">Translated by Someone</p>', self.read(path, "a.html"))
+            self.assertIn('<p id="first-chapter" class="c"><a id="p3"></a><b', self.read(path, "a.html"))
+            ncx = self.read(path, "toc.ncx")
+            self.assertLess(ncx.index("Chapter 1: One"), ncx.index("Chapter 2: Two"))
+            self.assertIn('src="a.html#first-chapter"', ncx)
+            self.assertIsNone(booktools.fix_first_chapter(path))
+
+    def test_a_messy_entry_is_renamed_not_doubled(self):
+        entry = ('<navPoint id="a" playOrder="0"><navLabel><text>Saga Translated Chapter 1: One He walked</text>'
+                 '</navLabel><content src="a.html"/></navPoint>')
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.book(folder, GLUED, entry)
+            booktools.fix_first_chapter(path)
+            ncx = self.read(path, "toc.ncx")
+            self.assertIn("<text>Chapter 1: One</text>", ncx)
+            self.assertEqual(ncx.count("Chapter 1"), 1)
+
+    def test_a_clean_book_is_left_alone(self):
+        entry = ('<navPoint id="a" playOrder="0"><navLabel><text>Chapter 1: One</text></navLabel>'
+                 '<content src="a.html"/></navPoint>')
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.book(folder, '<p id="x"><b>Chapter 1: One</b></p>', entry)
+            self.assertIsNone(booktools.fix_first_chapter(path))
+
+
 @unittest.skipUnless(shutil.which("pdftoppm") and booktools.importlib.util.find_spec("PIL"), "needs pdftoppm, Pillow")
 class PageCover(unittest.TestCase):
     def test_first_page_is_rendered(self):

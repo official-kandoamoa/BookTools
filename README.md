@@ -206,6 +206,17 @@ python booktools.py merge my_series --cover all -o series.epub
 
 The first option takes the first large JPEG or PNG in the text. In a PDF made of page pictures that is page 1; in a text PDF it may be another illustration, so look at the preview.
 
+### A messy "Chapter 1" title
+
+Calibre's clean-up sometimes glues the first chapter heading to the credits or title lines before it. `convert` and `pdf2epub` now put it back on its own line. For books you already have:
+
+```
+python booktools.py metadata my_series --fix-first-chapter --dry-run
+python booktools.py metadata my_series --fix-first-chapter
+```
+
+It looks only for a bold "Chapter 1" (or "Ch. 1") heading. If the book lists Chapter 2 in its contents but not Chapter 1, the entry is added.
+
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
 

@@ -4023,6 +4023,137 @@ def pdf_page_cover(pdf, folder):
     return None
 
 
+# "Chapter 1" (not 10, not 1.5) in bold, with the page anchors in front of it
+FIRST_CHAPTER = re.compile(r"((?:<a\b[^<>]*(?:/>|></a>)\s*)*)<(b|strong)\b([^<>]*)>\s*((?:chapter|ch\.)\s*0*1(?![\d.])[^<]*)</\2>",
+                           re.I)
+CHAPTER_ONE = re.compile(r"\b(?:chapter|ch\.)\s*0*1(?![\d.])", re.I)
+CHAPTER_TWO = re.compile(r"\s*(?:chapter|ch\.)\s*0*2(?![\d.])", re.I)
+
+
+def _balanced(fragment):
+    """True when every tag opened in this piece of a paragraph is also closed in it."""
+    depth = []
+    for closing, name, alone in re.findall(r"<(/?)([A-Za-z0-9:]+)\b[^<>]*?(/?)>", fragment):
+        if alone or name.lower() in ("br", "img", "hr"):
+            continue
+        if not closing:
+            depth.append(name)
+        elif not depth or depth.pop() != name:
+            return False
+    return not depth
+
+
+def _split_first_chapter(text):
+    """(new text, heading, id of its paragraph) with the Chapter 1 heading on a line of its own, or None."""
+    for paragraph in re.finditer(r"<p\b([^<>]*)>(.*?)</p>", text, re.S):
+        attrs, inner = paragraph.groups()
+        found = FIRST_CHAPTER.search(inner)
+        if not found:
+            continue
+        before, after = inner[:found.start()].strip(), inner[found.end():].strip()
+        if not (_balanced(before) and _balanced(after)):
+            return None
+        heading = " ".join(html.unescape(found.group(4)).split())
+        glued = bool(re.sub(r"<[^<>]*>|\s", "", before + after))
+        own_id = re.search(r"""\sid\s*=\s*["']([^"']+)["']""", attrs)
+        plain = re.sub(r"""\sid\s*=\s*["'][^"']*["']""", "", attrs)
+        if not glued:                       # already on its own line; it may only be missing from the contents
+            if own_id:
+                return text, heading, own_id.group(1)
+            new = f'<p id="first-chapter"{attrs}>{inner}</p>'
+            anchor = "first-chapter"
+        else:
+            visible = bool(re.sub(r"<[^<>]*>|\s", "", before))
+            anchor = "first-chapter" if visible or not own_id else own_id.group(1)
+            parts = [f"<p{attrs}>{before}</p>"] if visible else []
+            core = (before + " " if not visible else "") + inner[found.start():found.end()]
+            parts.append(f'<p id="{anchor}"{plain}>{core.strip()}</p>')
+            if after:
+                parts.append(f"<p{plain}>{after}</p>")
+            new = "\n".join(parts)
+        return text[:paragraph.start()] + new + text[paragraph.end():], heading, anchor
+    return None
+
+
+def _first_chapter_contents(text, is_ncx, href, heading):
+    """The contents list with a clean "Chapter 1" entry: a messy one is renamed, a missing one is added."""
+    label = r"(<text>)([^<]*)(</text>)" if is_ncx else r"(<a\b[^<>]*>)([^<]*)(</a>)"
+    seen = []
+
+    def rename(match):
+        words = " ".join(html.unescape(match.group(2)).split())
+        if not CHAPTER_ONE.search(words):
+            return match.group(0)
+        seen.append(words)
+        return match.group(1) + html.escape(heading, quote=False) + match.group(3) if words != heading else match.group(0)
+
+    new = re.sub(label, rename, text)
+    if seen:
+        return new
+    entry = (r"<navPoint\b[^<>]*>\s*<navLabel>\s*<text>([^<]*)</text>" if is_ncx
+             else r"<li\b[^<>]*>\s*<a\b[^<>]*>([^<]*)</a>")
+    for match in re.finditer(entry, new):
+        if CHAPTER_TWO.match(html.unescape(match.group(1))):
+            words, link = html.escape(heading, quote=False), html.escape(href)
+            added = (f'<navPoint id="first-chapter-entry" playOrder="0"><navLabel><text>{words}</text></navLabel>'
+                     f'<content src="{link}"/></navPoint>\n' if is_ncx else f'<li><a href="{link}">{words}</a></li>\n')
+            new = new[:match.start()] + added + new[match.start():]
+            if is_ncx:
+                numbers = iter(range(1, new.count("playOrder=") + 1))
+                new = re.sub(r'playOrder="\d+"', lambda _m: f'playOrder="{next(numbers)}"', new)
+            break
+    return new
+
+
+def fix_first_chapter(path):
+    """Put a glued "Chapter 1" heading on its own line and give the contents list a clean entry for it.
+    Changes `path` itself; returns the heading when something changed, else None."""
+    path, changes = os.fspath(path), {}
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        contents = [n for n in names if n.lower().endswith(".ncx") or posixpath.basename(n).lower() == "nav.xhtml"]
+        for name in names:
+            if not name.lower().endswith((".html", ".xhtml", ".htm")) or name in contents:
+                continue
+            text = zf.read(name).decode("utf-8", "surrogateescape")
+            found = _split_first_chapter(text)
+            if not found:
+                continue
+            new, heading, anchor = found
+            if new != text:
+                changes[name] = new.encode("utf-8", "surrogateescape")
+            for listing in contents:
+                old = zf.read(listing).decode("utf-8", "surrogateescape")
+                href = posixpath.relpath(name, posixpath.dirname(listing) or ".") + "#" + anchor
+                fixed = _first_chapter_contents(old, listing.lower().endswith(".ncx"), href, heading)
+                if fixed != old:
+                    changes[listing] = fixed.encode("utf-8", "surrogateescape")
+            break
+        else:
+            return None
+    if not changes:
+        return None
+    new_path = path + ".chapter.part"
+    try:
+        rewrite_zip(path, new_path, changes)
+        os.replace(new_path, path)
+    finally:
+        if os.path.exists(new_path):
+            os.remove(new_path)
+    return heading
+
+
+def tidy_first_chapter(path):
+    """After a PDF conversion. Never makes a good conversion fail."""
+    try:
+        heading = fix_first_chapter(path)
+    except Exception as exc:
+        warn(f"could not check the first chapter title ({type(exc).__name__}: {exc})")
+        return
+    if heading:
+        print(f'  Tidied the first chapter title: "{show_text(heading, 60)}"')
+
+
 def convert_book(tool, book, target, args, work, timeout):
     """Convert (or only repair) one book into `target`. None on success, otherwise (reason, details)."""
     source, reason = convert_prepare(book, work, timeout, args)
@@ -4049,6 +4180,8 @@ def convert_book(tool, book, target, args, work, timeout):
     if not problem and args.to == "epub" and (book.suffix.lower() == ".pdf" or args.fix) \
             and not args.keep_blank_pictures:
         clean_converted_epub(target)
+    if not problem and args.to == "epub" and book.suffix.lower() == ".pdf":
+        tidy_first_chapter(target)
     return problem
 
 
@@ -4692,6 +4825,7 @@ def pdf2epub_whole(args, source, output, calibre):
             return 1
         if not args.keep_blank_pictures:
             clean_converted_epub(result)
+        tidy_first_chapter(result)
         os.replace(result, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     return 0
@@ -4770,6 +4904,7 @@ def pdf2epub_run(args, source, output, calibre):
             book.zf.close()
     if not args.keep_blank_pictures:
         clean_converted_epub(partial)
+    tidy_first_chapter(partial)
     os.replace(partial, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     if not args.keep_pieces:
@@ -15000,6 +15135,9 @@ def build_metadata_parser():
     parser.add_argument("--cover-first-picture", dest="cover_first_picture", action="store_true",
                         help="EPUB: make the first large picture in the text the cover (for books converted from "
                              "PDF, where Calibre drew its own)")
+    parser.add_argument("--fix-first-chapter", dest="fix_first_chapter", action="store_true",
+                        help='EPUB: put a "Chapter 1" heading that is stuck to other text on its own line, and tidy '
+                             "its entry in the contents")
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
     parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
     parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
@@ -15165,7 +15303,8 @@ def metadata_main(argv=None):
     if not targets:
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
-    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.edit or args.clean_names)
+    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
+                    or args.edit or args.clean_names)
     if args.cover_first_picture and (args.cover or args.edit):
         parser.error("--cover-first-picture picks the cover itself; do not combine it with --cover or --edit")
     if args.cover and not os.path.isfile(args.cover):
@@ -15175,7 +15314,8 @@ def metadata_main(argv=None):
     if args.edit and (not sys.stdin or not sys.stdin.isatty()):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
-        names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set()) | ({"clean-names"} if args.clean_names else set())))
+        names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set())
+                       | ({"first chapter title"} if args.fix_first_chapter else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -15207,7 +15347,8 @@ def metadata_one(path, kind, changes, args, mode, count):
     """Show, or change, the details of one file. True when the file was (or would be) changed."""
     passwords = args.password or []
     advanced = advanced_changes(args)
-    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.edit or args.clean_names)
+    changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
+                    or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -15302,6 +15443,19 @@ def metadata_one(path, kind, changes, args, mode, count):
         lines.append(f"  {name}: {show_text(shown, 80) or '(removed)'}")
     if advanced:
         apply_advanced(path, advanced, todo.get("date"))     # refuses bad values before anything is written
+    chapter = None
+    if args.fix_first_chapter and kind == "epub":
+        with tempfile.TemporaryDirectory(prefix="booktools-chapter-") as folder:
+            trial = os.path.join(folder, "book.epub")
+            shutil.copyfile(path, trial)
+            try:
+                chapter = fix_first_chapter(trial)
+            except (KeyError, *ZIP_READ_ERRORS) as exc:
+                raise EditError(f"not a readable EPUB ({exc})")
+        if chapter:
+            lines.append(f"  first chapter title tidied: {show_text(chapter, 80)}")
+        else:
+            notes.append("no Chapter 1 title that needs tidying was found")
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
@@ -15337,6 +15491,8 @@ def metadata_one(path, kind, changes, args, mode, count):
             else:
                 shutil.copyfile(path, tmp)
                 done = []
+            if chapter:
+                fix_first_chapter(tmp)
             if advanced:
                 book = apply_advanced(tmp, advanced, todo.get("date"))
                 try:
