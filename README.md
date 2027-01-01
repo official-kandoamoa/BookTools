@@ -1,6 +1,6 @@
 # booktools
 
-Fourteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
+Fifteen small tools for ebooks and PDFs, all in one file (`booktools.py`).
 
 | Command | What it does |
 |---|---|
@@ -541,6 +541,18 @@ python booktools.py metadata Saga -y --publisher "Acme"               # every bo
 - Details you can set: `--title --author --publisher --language --description --date --subject --rights --series --series-index --isbn --cover`, and `--clear DETAIL` removes one. Repeat `--author` / `--subject` for several.
 - With nothing to change, the details are only shown. A change is saved in the file itself after a safety copy `name.epub.bak` is made next to it (`--no-backup` skips it; `-o` saves a changed copy instead; `--dry-run` only shows what would change). Pictures, text and layout are never touched. Changing several files at once asks once first (`-y` skips that).
 - PDFs: `--description` is the PDF's Subject and `--subject` its keywords; `--creator` and `--producer` exist only for PDFs, while publisher, date, rights, series, ISBN and cover are EPUB-only and are skipped with a note. A locked PDF is not changed (use `unlock-pdfs` first) but can be shown with `--password`.
+
+#### More EPUB details and the table of contents (need `pip install lxml`)
+
+```
+python booktools.py metadata book.epub --subtitle "A tale" --contributor "Jane Roe|Roe, Jane|trl"
+python booktools.py metadata book.epub --a11y-hazard none --access-mode textual
+python booktools.py metadata book.epub --web                    # a form in your browser
+python booktools.py toc book.epub                               # list the contents and their ids
+python booktools.py toc book.epub --rename "toc.3=The Storm"
+```
+
+`python booktools.py help metadata` lists every option; `""` removes a detail. The web form prints an address with a secret key in it: open that exact address, and don't share it.
 
 ### Moving chapters and books around (`reorder`)
 ```

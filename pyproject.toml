@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "booktools"
 version = "1.0.0"
-description = "Fourteen small tools for ebooks and PDFs in one file"
+description = "Fifteen small tools for ebooks and PDFs in one file"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"
@@ -68,8 +68,3 @@ Repository = "https://github.com/official-kandoamoa/BookTools"
 
 [tool.setuptools]
 py-modules = ["booktools"]
-
-[tool.ruff]
-# Keep the existing ruff.toml behaviour; this section is only a hint for tools
-# that look at pyproject.toml.
-line-length = 120
