@@ -3596,6 +3596,8 @@ def convert_shorten(text, limit):
 
 def convert_reason(reason, details):
     """Put what is wrong with the book, in plain words, beside a tool's own long error."""
+    if is_epub3_bug(details):
+        return EPUB3_CALIBRE_BUG
     for signs, meaning in (
             (("Incorrect password",), "the PDF needs a password; make an unlocked copy with unlock-pdfs first"),
             (("DRMError",), "the book is DRM protected, so it cannot be converted"),
@@ -4003,6 +4005,20 @@ def clean_converted_epub(path):
 PAGE_COVER_TYPES = ("epub", "azw3", "mobi", "fb2")
 
 
+EPUB3_CALIBRE_BUG = ("this Calibre has a bug that stops it from making EPUB 3. Update it (python booktools.py install "
+                     "latest), or leave out --epub-version 3")
+
+
+def is_epub3_bug(log):
+    """The crash of Calibre 7.6 as packaged by Ubuntu and Debian when it writes EPUB 3."""
+    return "upgrade_to_epub3" in log and "expected str instance, bytes found" in log
+
+
+def has_cover_option(options):
+    """True when the user's own Calibre options already name a cover."""
+    return any(option == "--cover" or option.startswith("--cover=") for option in options)
+
+
 def pdf_page_cover(pdf, folder):
     """Page 1 of `pdf` as a JPEG in `folder`, to be the book's cover; None (with a warning) if that fails."""
     target = os.path.join(str(folder), "page-cover.jpg")
@@ -4171,8 +4187,10 @@ def convert_book(tool, book, target, args, work, timeout):
         shutil.move(str(source), str(target))
         return None
     extra = args.extra
+    if args.epub_version and args.to == "epub":
+        extra = ["--epub-version", args.epub_version, *extra]   # one typed after -- comes later and wins
     if (book.suffix.lower() == ".pdf" and args.to in PAGE_COVER_TYPES and not args.calibre_cover
-            and not any(option == "--cover" or option.startswith("--cover=") for option in extra)):
+            and not has_cover_option(extra)):
         cover = pdf_page_cover(book, work)
         if cover:
             extra = [*extra, "--cover", cover]
@@ -4370,6 +4388,8 @@ def build_convert_parser():
                         help="keep tiny single-colour pictures (dots) that PDFs leave in an EPUB")
     parser.add_argument("--calibre-cover", action="store_true",
                         help="from a PDF: let Calibre draw its own cover instead of using page 1")
+    parser.add_argument("--epub-version", choices=("2", "3"),
+                        help="which EPUB to make (default: Calibre's choice, 2); other Calibre options go after --")
     parser.add_argument("--no-heuristics", action="store_true",
                         help="skip Calibre's extra clean-up of PDF and TXT (much faster for huge books)")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
@@ -4707,6 +4727,7 @@ examples:
   python booktools.py pdf2epub book.pdf --pages 500
 
 Page 1 of the PDF becomes the cover (--calibre-cover keeps the one Calibre draws).
+Options after -- go to Calibre:  python booktools.py pdf2epub book.pdf -- --base-font-size 12
   python booktools.py pdf2epub book.pdf --pages 200 -o "My Book.epub" -a "Jane Doe"
 """
 
@@ -4731,6 +4752,8 @@ def build_pdf2epub_parser():
                         help="Calibre's extra clean-up of the text (much slower)")
     parser.add_argument("--calibre-cover", action="store_true",
                         help="let Calibre draw its own cover instead of using page 1 of the PDF")
+    parser.add_argument("--epub-version", choices=("2", "3"),
+                        help="which EPUB to make (default: Calibre's choice, 2); other Calibre options go after --")
     parser.add_argument("--timeout", type=float, default=0, metavar="MINUTES",
                         help="stop a piece after this long (default: no limit)")
     parser.add_argument("--keep-pieces", action="store_true", help="do not delete the pieces afterwards")
@@ -4741,8 +4764,14 @@ def build_pdf2epub_parser():
 
 
 def pdf2epub_main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    extra = []
+    if "--" in argv:                    # everything after -- belongs to Calibre
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
     parser = build_pdf2epub_parser()
     args = parse_with_settings(parser, "pdf2epub", argv)
+    args.extra = extra
     if len(args.inputs) != 1:
         parser.error("name one PDF to convert")
     source = args.inputs[0]
@@ -4799,6 +4828,8 @@ def pdf2epub_command(args, calibre, source, target, title):
     command = [calibre, source, target, "--title", title, "--chapter", heading, "--level1-toc", heading]
     if args.heuristics:
         command += ["--enable-heuristics", "--disable-dehyphenate"]
+    if args.epub_version:
+        command += ["--epub-version", args.epub_version]
     return command
 
 
@@ -4813,13 +4844,18 @@ def pdf2epub_whole(args, source, output, calibre):
         command = pdf2epub_command(args, calibre, os.path.abspath(source), result, title)
         if args.author:
             command += ["--authors", args.author]
-        cover = None if args.calibre_cover else pdf_page_cover(source, temp)
+        cover = None if args.calibre_cover or has_cover_option(args.extra) else pdf_page_cover(source, temp)
         if cover:
             command += ["--cover", cover]
+        command += args.extra
         reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
         if reason or not zipfile.is_zipfile(result):
             with open(log_path, encoding="utf-8", errors="replace") as log:
-                print(convert_shorten(log.read(), 20), file=sys.stderr)
+                text = log.read()
+            if is_epub3_bug(text):
+                print(f"error: {EPUB3_CALIBRE_BUG}", file=sys.stderr)
+                return 1
+            print(convert_shorten(text, 20), file=sys.stderr)
             print(f"error: {reason or 'the result is damaged'}. For a very big PDF, try --pages 500",
                   file=sys.stderr)
             return 1
@@ -4844,6 +4880,8 @@ def pdf2epub_run(args, source, output, calibre):
     # A changed PDF or changed settings get a new folder, so old pieces are never mixed in.
     info = os.stat(source)
     stamp = f"{info.st_size}|{info.st_mtime_ns}|{args.pages}|{args.heuristics}|{args.chapter}"
+    if args.epub_version or args.extra:
+        stamp += f"|{args.epub_version}|{args.extra}"
     work = os.path.splitext(output)[0] + ".pieces-" + sha1_for_labels(stamp.encode("utf-8")).hexdigest()[:8]
     os.makedirs(work, exist_ok=True)
     starts = range(0, total, args.pages)
@@ -4870,16 +4908,21 @@ def pdf2epub_run(args, source, output, calibre):
         with open(pdf_part, "wb") as handle:
             writer.write(handle)
         command = pdf2epub_command(args, calibre, pdf_part, epub_part, name)
-        if not args.calibre_cover:      # page 1 of the whole PDF is the cover; other pieces need none
+        if not args.calibre_cover and not has_cover_option(args.extra):
+            # page 1 of the whole PDF is the cover; other pieces need none
             cover = pdf_page_cover(source, work) if number == 1 else None
             if cover:
                 command += ["--cover", cover]
             elif number > 1:
                 command += ["--no-default-epub-cover"]
+        command += args.extra
         reason = run_tool(command, log_path, args.timeout * 60 if args.timeout > 0 else None)
         if reason or not zipfile.is_zipfile(epub_part):
             print(f"FAILED: {reason or 'the result is damaged'}", flush=True)
             print(f"error: Calibre could not convert these pages; its messages are in {log_path}", file=sys.stderr)
+            with open(log_path, encoding="utf-8", errors="replace") as log:
+                if is_epub3_bug(log.read()):
+                    print(f"error: {EPUB3_CALIBRE_BUG}", file=sys.stderr)
             return 1
         os.replace(epub_part, piece)
         os.remove(pdf_part)

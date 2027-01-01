@@ -217,6 +217,16 @@ python booktools.py metadata my_series --fix-first-chapter
 
 It looks only for a bold "Chapter 1" (or "Ch. 1") heading. If the book lists Chapter 2 in its contents but not Chapter 1, the entry is added.
 
+### Sending options to Calibre
+
+```
+python booktools.py convert book.pdf -t epub --epub-version 3
+python booktools.py pdf2epub book.pdf --epub-version 3
+python booktools.py pdf2epub book.pdf -- --base-font-size 12 --publisher "Me"
+```
+
+Everything after `--` goes to Calibre unchanged, so booktools options must come before it. `ebook-convert book.pdf book.epub --help` lists what Calibre accepts. To use EPUB 3 every time, set `epub_version` in your settings file.
+
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
 

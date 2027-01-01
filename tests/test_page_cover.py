@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+from unittest import mock
 
 import booktools
 from tests.test_extras import CONTAINER, run
@@ -140,6 +141,45 @@ class PageCover(unittest.TestCase):
             Image.new("RGB", (600, 900), "red").save(pdf)
             with Image.open(booktools.pdf_page_cover(pdf, folder)) as cover:
                 self.assertEqual(cover.height, 1600)
+
+
+
+class CalibreOptions(unittest.TestCase):
+    def command(self, *argv):
+        """The Calibre command pdf2epub builds, with Calibre itself replaced."""
+        seen = []
+
+        def fake(command, log_path, timeout):
+            seen.append(command)
+            with zipfile.ZipFile(command[2], "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+
+        with tempfile.TemporaryDirectory() as folder:
+            pdf = os.path.join(folder, "b.pdf")
+            open(pdf, "wb").close()
+            with mock.patch.object(booktools, "run_tool", fake), \
+                    mock.patch.object(booktools, "find_ebook_convert", return_value="ebook-convert"), \
+                    mock.patch.object(booktools, "calibre_problem", return_value=None), \
+                    mock.patch.object(booktools, "pdf_page_cover", return_value="page.jpg"):
+                code, _, err = run("pdf2epub", pdf, "--no-config", *argv)
+        self.assertEqual(code, 0, err)
+        return seen[0]
+
+    def test_options_reach_calibre(self):
+        command = self.command("--epub-version", "3", "--", "--base-font-size", "12")
+        self.assertEqual(command[command.index("--epub-version") + 1], "3")
+        self.assertEqual(command[-2:], ["--base-font-size", "12"])
+        self.assertIn("page.jpg", command)
+
+    def test_own_cover_wins(self):
+        self.assertNotIn("page.jpg", self.command("--", "--cover", "mine.jpg"))
+
+    def test_the_calibre_epub3_crash_is_explained(self):
+        log = "in upgrade_to_epub3\nTypeError: sequence item 1: expected str instance, bytes found"
+        self.assertIn("Update it", booktools.convert_reason("exit code 1", log))
+
+    def test_nothing_extra_by_default(self):
+        self.assertNotIn("--epub-version", self.command())
 
 
 if __name__ == "__main__":
