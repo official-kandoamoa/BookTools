@@ -4039,11 +4039,16 @@ def pdf_page_cover(pdf, folder):
     return None
 
 
-# "Chapter 1" (not 10, not 1.5) in bold, with the page anchors in front of it
-FIRST_CHAPTER = re.compile(r"((?:<a\b[^<>]*(?:/>|></a>)\s*)*)<(b|strong)\b([^<>]*)>\s*((?:chapter|ch\.)\s*0*1(?![\d.])[^<]*)</\2>",
-                           re.I)
-CHAPTER_ONE = re.compile(r"\b(?:chapter|ch\.)\s*0*1(?![\d.])", re.I)
-CHAPTER_TWO = re.compile(r"\s*(?:chapter|ch\.)\s*0*2(?![\d.])", re.I)
+# "Chapter 1" (not 10, not 1.5), also written "Ch. 1", "Chapter One" or "Chapter I"
+_ONE = r"(?:chapter|ch\.)\s*(?:0*1(?![\d]|[.,]\d)|one\b|i\b(?!['\u2019]))"
+CHAPTER_ONE = re.compile(r"\b" + _ONE, re.I)
+CHAPTER_TWO = re.compile(r"\s*(?:chapter|ch\.)\s*(?:0*2(?![\d]|[.,]\d)|two\b|ii\b)", re.I)
+# the heading inside a block, with the tags and page anchors that open it
+FIRST_CHAPTER = re.compile(r"((?:<a\b[^<>]*(?:/>|></a>)\s*|<(?:b|strong|i|em|span)\b[^<>]*>\s*)*)\b(" + _ONE + r")", re.I)
+TEXT_BLOCK = re.compile(r"<(p|h[1-6]|div)\b([^<>]*)>((?:(?!<(?:p|h[1-6]|div|ul|ol|table)\b).)*?)</\1>", re.S)
+# words after which "chapter 1" is part of a sentence, not a heading
+IN_A_SENTENCE = re.compile(r"\b(?:a|an|the|in|of|to|at|on|for|from|with|see|and|or|since|until|after|before|this|that|"
+                           r"read|reading|into|about)\s*$", re.I)
 
 
 def _balanced(fragment):
@@ -4059,36 +4064,100 @@ def _balanced(fragment):
     return not depth
 
 
+def _visible(fragment):
+    return " ".join(html.unescape(re.sub(r"<[^<>]*>", "", re.sub(r"<br\b[^<>]*>", " ", fragment))).split())
+
+
+def _open_tags(fragment):
+    """The tags left open at the end of a piece of a block, outermost first, as (name, opening tag)."""
+    opened = []
+    for match in re.finditer(r"<(/?)([A-Za-z0-9:]+)\b[^<>]*?(/?)>", fragment):
+        closing, name, alone = match.groups()
+        if alone or name.lower() in ("br", "img", "hr"):
+            continue
+        if not closing:
+            opened.append((name, match.group(0)))
+        elif opened and opened[-1][0] == name:
+            opened.pop()
+    return opened
+
+
 def _split_first_chapter(text):
-    """(new text, heading, id of its paragraph) with the Chapter 1 heading on a line of its own, or None."""
-    for paragraph in re.finditer(r"<p\b([^<>]*)>(.*?)</p>", text, re.S):
-        attrs, inner = paragraph.groups()
+    """(new text, heading, id of its block) with the Chapter 1 heading starting its own block, or None."""
+    for block in TEXT_BLOCK.finditer(text):
+        tag, attrs, inner = block.groups()
         found = FIRST_CHAPTER.search(inner)
         if not found:
             continue
-        before, after = inner[:found.start()].strip(), inner[found.end():].strip()
-        if not (_balanced(before) and _balanced(after)):
-            return None
-        heading = " ".join(html.unescape(found.group(4)).split())
-        glued = bool(re.sub(r"<[^<>]*>|\s", "", before + after))
+        before, rest = inner[:found.start()].rstrip(), inner[found.start():]
+        lead, after_word = _visible(before), _visible(inner[found.end():])
+        starts_ok = not lead or not IN_A_SENTENCE.search(lead)
+        marked = bool(found.group(1).strip()) or tag.startswith("h")
+        # a heading is followed by nothing, a separator or a capital letter: "Chapter 1 was long" is prose
+        ends_ok = not after_word or after_word[0] in ":.-\u2013\u2014|" or after_word[0].isupper()
+        if not (starts_ok and ends_ok and (marked or not lead or after_word[:1] in (":", "", "-", "\u2014", "\u2013"))):
+            continue
+        # the heading ends where its bold or other inner element ends, else with the block
+        closers = re.search(r"</(?:b|strong|i|em|span)>(?:\s*</(?:b|strong|i|em|span)>)*", rest)
+        cut = closers.end() if found.group(1).strip() and closers else len(rest)
+        core, after = rest[:cut].strip(), rest[cut:].strip()
+        outer = _open_tags(before)          # e.g. one <span> around the credits and the heading
+        shut = "".join(f"</{name}>" for name, _tag in reversed(outer))
+        reopen = "".join(opening for _name, opening in outer)
+        before, core = before + shut, reopen + core
+        if after:
+            core, after = core + shut, reopen + after
+        if not (_balanced(before) and _balanced(core) and _balanced(after)):
+            continue
+        heading = _visible(core)
+        if not heading or len(heading) > 150:
+            continue
+        glued = bool(lead or _visible(after))
         own_id = re.search(r"""\sid\s*=\s*["']([^"']+)["']""", attrs)
         plain = re.sub(r"""\sid\s*=\s*["'][^"']*["']""", "", attrs)
+        plain_title = re.sub(r"""\stitle\s*=\s*["'][^"']*["']""", "", plain)
         if not glued:                       # already on its own line; it may only be missing from the contents
             if own_id:
                 return text, heading, own_id.group(1)
-            new = f'<p id="first-chapter"{attrs}>{inner}</p>'
-            anchor = "first-chapter"
+            anchor, new = "first-chapter", f'<{tag} id="first-chapter"{attrs}>{inner}</{tag}>'
         else:
-            visible = bool(re.sub(r"<[^<>]*>|\s", "", before))
-            anchor = "first-chapter" if visible or not own_id else own_id.group(1)
-            parts = [f"<p{attrs}>{before}</p>"] if visible else []
-            core = (before + " " if not visible else "") + inner[found.start():found.end()]
-            parts.append(f'<p id="{anchor}"{plain}>{core.strip()}</p>')
-            if after:
-                parts.append(f"<p{plain}>{after}</p>")
+            anchor = "first-chapter" if lead or not own_id else own_id.group(1)
+            parts = [f"<p{plain_title}>{before}</p>"] if lead else []
+            parts.append(f'<{tag} id="{anchor}"{plain_title}>{core}</{tag}>')
+            if _visible(after):
+                parts.append(f"<p{plain_title}>{after}</p>")
             new = "\n".join(parts)
-        return text[:paragraph.start()] + new + text[paragraph.end():], heading, anchor
+        return text[:block.start()] + new + text[block.end():], heading, anchor
     return None
+
+
+def _is_listing(text):
+    """A contents page: it names three or more different chapters."""
+    return len(set(re.findall(r"(?:chapter|ch\.)\s*(\d+)", _visible(text), re.I))) >= 3 and len(_visible(text)) < 5000
+
+
+def describe_first_chapter(path):
+    """What the book says about Chapter 1, to show when nothing was changed."""
+    lines, mentions = [], 0
+    with zipfile.ZipFile(path) as zf:
+        names = sorted(zf.namelist())
+        for name in names:
+            if name.lower().endswith(".ncx"):
+                labels = re.findall(r"<text>([^<]*)</text>", zf.read(name).decode("utf-8", "replace"))
+                lines.append("contents begin: " + " | ".join(show_text(html.unescape(x), 50) for x in labels[:5]))
+        for name in names:
+            if not name.lower().endswith((".html", ".xhtml", ".htm")) or posixpath.basename(name) == "nav.xhtml":
+                continue
+            for block in TEXT_BLOCK.finditer(zf.read(name).decode("utf-8", "replace")):
+                words = _visible(block.group(3))
+                hit = CHAPTER_ONE.search(words)
+                if hit and mentions < 4:
+                    mentions += 1
+                    lines.append(f"{name} <{block.group(1)}>: {show_text(words[max(0, hit.start() - 60):hit.end() + 60], 140)}")
+    if not mentions:
+        lines.append('there is no "Chapter 1" text in this book. Calibre 9 may have removed it as a page header: '
+                     "convert the PDF again with  -- --pdf-header-skip 0")
+    return lines
 
 
 def _first_chapter_contents(text, is_ncx, href, heading):
@@ -4132,7 +4201,7 @@ def fix_first_chapter(path):
             if not name.lower().endswith((".html", ".xhtml", ".htm")) or name in contents:
                 continue
             text = zf.read(name).decode("utf-8", "surrogateescape")
-            found = _split_first_chapter(text)
+            found = None if _is_listing(text) else _split_first_chapter(text)
             if not found:
                 continue
             new, heading, anchor = found
@@ -4157,6 +4226,24 @@ def fix_first_chapter(path):
         if os.path.exists(new_path):
             os.remove(new_path)
     return heading
+
+
+def warn_if_heading_removed(pdf, epub):
+    """Say so when the PDF's first pages have "Chapter 1" and the EPUB has none (needs pdftotext)."""
+    program = shutil.which("pdftotext")
+    if not program:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError, *ZIP_READ_ERRORS):
+        found = subprocess.run([program, "-l", "60", os.path.abspath(str(pdf)), "-"], capture_output=True, timeout=120)
+        if not CHAPTER_ONE.search(found.stdout.decode("utf-8", "replace")):
+            return
+        with zipfile.ZipFile(epub) as zf:
+            for name in zf.namelist():
+                if name.lower().endswith((".html", ".xhtml", ".htm")):
+                    if CHAPTER_ONE.search(_visible(zf.read(name).decode("utf-8", "replace"))):
+                        return
+        warn('the PDF has a "Chapter 1" heading but the book does not: Calibre probably removed it as a page '
+             "header. Convert again with  -- --pdf-header-skip 0")
 
 
 def tidy_first_chapter(path):
@@ -4200,6 +4287,7 @@ def convert_book(tool, book, target, args, work, timeout):
         clean_converted_epub(target)
     if not problem and args.to == "epub" and book.suffix.lower() == ".pdf":
         tidy_first_chapter(target)
+        warn_if_heading_removed(book, target)
     return problem
 
 
@@ -4862,6 +4950,7 @@ def pdf2epub_whole(args, source, output, calibre):
         if not args.keep_blank_pictures:
             clean_converted_epub(result)
         tidy_first_chapter(result)
+        warn_if_heading_removed(source, result)
         os.replace(result, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     return 0
@@ -4948,6 +5037,7 @@ def pdf2epub_run(args, source, output, calibre):
     if not args.keep_blank_pictures:
         clean_converted_epub(partial)
     tidy_first_chapter(partial)
+    warn_if_heading_removed(source, partial)
     os.replace(partial, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
     if not args.keep_pieces:
@@ -15498,7 +15588,11 @@ def metadata_one(path, kind, changes, args, mode, count):
         if chapter:
             lines.append(f"  first chapter title tidied: {show_text(chapter, 80)}")
         else:
-            notes.append("no Chapter 1 title that needs tidying was found")
+            notes.append("no Chapter 1 title that needs tidying was found. What the book has:")
+            try:
+                notes.extend("  " + line for line in describe_first_chapter(path))
+            except ZIP_READ_ERRORS:
+                pass
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")

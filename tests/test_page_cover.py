@@ -124,6 +124,32 @@ class FirstChapter(unittest.TestCase):
             self.assertIn("<text>Chapter 1: One</text>", ncx)
             self.assertEqual(ncx.count("Chapter 1"), 1)
 
+    def test_headings_without_bold_in_other_shapes(self):
+        for body, heading in (
+                ('<p>Translated by Someone Chapter 1: One</p>', "Chapter 1: One"),
+                ('<h2 title="Volume 1, Chapter 1">Volume 1 Chapter 1 - One</h2>', "Chapter 1 - One"),
+                ('<p><span class="x">www.site.com Chapter One: The Start</span></p>', "Chapter One: The Start")):
+            with self.subTest(body), tempfile.TemporaryDirectory() as folder:
+                path = self.book(folder, body)
+                self.assertEqual(booktools.fix_first_chapter(path), heading)
+                booktools.ET.fromstring(self.read(path, "a.html"))       # still well formed
+
+    def test_sentences_are_not_headings(self):
+        for body in ("<p>As I said in Chapter 1: nothing.</p>", "<p>He wrote Chapter 1 was too long.</p>"):
+            with self.subTest(body), tempfile.TemporaryDirectory() as folder:
+                self.assertIsNone(booktools.fix_first_chapter(self.book(folder, body)))
+
+    def test_a_contents_page_is_passed_over(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.book(folder, "<p>Chapter 1: One</p><p>Chapter 2: Two</p><p>Chapter 3: Three</p>")
+            self.assertIsNone(booktools.fix_first_chapter(path))
+            self.assertTrue(any("Chapter 1: One" in line for line in booktools.describe_first_chapter(path)))
+
+    def test_a_missing_heading_is_said_so(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.book(folder, "<p>Nothing here.</p>")
+            self.assertIn("--pdf-header-skip 0", "".join(booktools.describe_first_chapter(path)))
+
     def test_a_clean_book_is_left_alone(self):
         entry = ('<navPoint id="a" playOrder="0"><navLabel><text>Chapter 1: One</text></navLabel>'
                  '<content src="a.html"/></navPoint>')
