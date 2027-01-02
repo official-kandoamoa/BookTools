@@ -150,6 +150,32 @@ class FirstChapter(unittest.TestCase):
             path = self.book(folder, "<p>Nothing here.</p>")
             self.assertIn("--pdf-header-skip 0", "".join(booktools.describe_first_chapter(path)))
 
+    def test_a_missing_heading_can_be_added(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "b.epub")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", CONTAINER)
+                zf.writestr("c.opf", OPF.replace('href="titlepage.xhtml"', 'href="t.xhtml"')
+                            .replace('href="index.html"', 'href="a.html"'))
+                zf.writestr("a.html", PAGE % '<p>Front.</p><p id="s">\u2014It\u2019s  a problem.</p>'
+                                             '<h2 id="two">Chapter 2: Two</h2>')
+                zf.writestr("toc.ncx", (NCX % "").replace('src="a.html"', 'src="a.html#two"'))
+            with open(path, "rb") as handle:
+                before = handle.read()
+            code, out, err = run("metadata", path, "--add-heading", "Chapter 1: One=-it's a problem",
+                                 "--dry-run", "--no-config")
+            with open(path, "rb") as handle:
+                self.assertEqual((code, handle.read()), (0, before), err)
+            code, out, err = run("metadata", path, "--add-heading", "Chapter 1: One=-it's a problem",
+                                 "--add-heading", "Lost=no such words", "--no-config")
+            self.assertEqual(code, 0, err)
+            self.assertIn("not in the book", out)
+            page, ncx = self.read(path, "a.html"), self.read(path, "toc.ncx")
+            self.assertLess(page.index("Chapter 1: One</h2>"), page.index('<p id="s">'))
+            self.assertLess(ncx.index("Chapter 1: One"), ncx.index("Chapter 2: Two"))
+            booktools.ET.fromstring(page)
+
     def test_a_clean_book_is_left_alone(self):
         entry = ('<navPoint id="a" playOrder="0"><navLabel><text>Chapter 1: One</text></navLabel>'
                  '<content src="a.html"/></navPoint>')

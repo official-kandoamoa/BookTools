@@ -245,6 +245,16 @@ python booktools.py pdf2epub book.pdf -- --base-font-size 12 --publisher "Me"
 
 Everything after `--` goes to Calibre unchanged, so booktools options must come before it. `ebook-convert book.pdf book.epub --help` lists what Calibre accepts. To use EPUB 3 every time, set `epub_version` in your settings file.
 
+### A chapter heading is missing altogether
+
+If a heading is not in the book at all (it may have been a drawing in the PDF, or removed by the converter), add it yourself. Give the title, `=`, and a few words from the chapter's first line:
+
+```
+python booktools.py metadata book.epub --add-heading "Chapter 1: My Title=first words of the chapter" --dry-run
+```
+
+Remove `--dry-run` to apply it. The option can be repeated, for example once for a prologue and once for Chapter 1.
+
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
 Needs Calibre; `--pages` also needs `pip install pypdf`. Use it for big PDFs that you want to be able to resume.
 

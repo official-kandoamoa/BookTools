@@ -4246,6 +4246,96 @@ def warn_if_heading_removed(pdf, epub):
              "header. Convert again with  -- --pdf-header-skip 0")
 
 
+def _loose(text):
+    """Text for comparing what someone typed with the book: quotes, dashes, spaces and case do not matter."""
+    for old, new in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2014", "-"),
+                     ("\u2013", "-"), ("\u00ad", "")):
+        text = text.replace(old, new)
+    return " ".join(text.split()).casefold()
+
+
+def add_headings(path, wanted):
+    """Put a heading before the first paragraph containing the given words, with an entry in the contents.
+    `wanted` is [(title, words)]; changes `path`; returns (what was added, what was not found)."""
+    path, added, missing, changes = os.fspath(path), [], [], {}
+    with zipfile.ZipFile(path) as zf:
+        opf_path, _raw, root = epub_package(zf)
+        base, names = posixpath.dirname(opf_path), zf.namelist()
+        items = {e.get("id"): e.get("href") for e in root.iter() if local(e.tag) == "item" and e.get("href")}
+        spine = [posixpath.normpath(posixpath.join(base, unquote(items[e.get("idref")])))
+                 for e in root.iter() if local(e.tag) == "itemref" and e.get("idref") in items]
+        spine = [n for n in spine if n in names]
+        contents = [n for n in names if n.lower().endswith(".ncx") or posixpath.basename(n).lower() == "nav.xhtml"]
+
+        def read(name):
+            return (changes[name] if name in changes else zf.read(name)).decode("utf-8", "surrogateescape")
+
+        def position(target, listing):
+            """(place in reading order, place in that page) that a contents link points to."""
+            link, _, anchor = html.unescape(target).partition("#")
+            name = posixpath.normpath(posixpath.join(posixpath.dirname(listing), unquote(link)))
+            if name not in spine:
+                return None
+            where = re.search(r"""\sid\s*=\s*["']%s["']""" % re.escape(anchor), read(name)) if anchor else None
+            return spine.index(name), where.start() if where else 0
+
+        for number, (title, words) in enumerate(wanted, 1):
+            goal = _loose(words)
+            for name in spine:
+                if name in contents:
+                    continue
+                text = read(name)
+                block = next((b for b in TEXT_BLOCK.finditer(text) if goal in _loose(_visible(b.group(3)))), None)
+                if block:
+                    break
+            else:
+                missing.append(words)
+                continue
+            anchor = f"added-heading-{number}"
+            while f'"{anchor}"' in text:
+                anchor += "x"
+            heading = f'<h2 class="chapter" id="{anchor}">{html.escape(title, quote=False)}</h2>\n'
+            changes[name] = (text[:block.start()] + heading + text[block.start():]).encode("utf-8", "surrogateescape")
+            here = (spine.index(name), block.start() + 1)
+            for listing in contents:
+                old = read(listing)
+                is_ncx = listing.lower().endswith(".ncx")
+                link = html.escape(posixpath.relpath(name, posixpath.dirname(listing) or ".") + "#" + anchor)
+                shown = html.escape(title, quote=False)
+                if is_ncx:
+                    entry = (f'<navPoint id="{anchor}-entry" playOrder="0"><navLabel><text>{shown}</text></navLabel>'
+                             f'<content src="{link}"/></navPoint>\n')
+                    points = re.finditer(r"""<navPoint\b(?:(?!<navPoint\b).)*?<content\s+src=["']([^"']+)["']""",
+                                         old, re.S)
+                    end = old.rfind("</navMap>")
+                else:
+                    entry = f'<li><a href="{link}">{shown}</a></li>\n'
+                    points = re.finditer(r"""<li\b[^<>]*>\s*<a\b[^<>]*?href=["']([^"']+)["']""", old)
+                    end = old.find("</ol>")
+                for point in points:
+                    at = position(point.group(1), listing)
+                    if at and at > here:
+                        end = point.start()
+                        break
+                if end < 0:
+                    continue
+                new = old[:end] + entry + old[end:]
+                if is_ncx:
+                    order = iter(range(1, new.count("playOrder=") + 1))
+                    new = re.sub(r'playOrder="\d+"', lambda _m: f'playOrder="{next(order)}"', new)
+                changes[listing] = new.encode("utf-8", "surrogateescape")
+            added.append((title, _visible(block.group(3))))
+    if changes:
+        new_path = path + ".heading.part"
+        try:
+            rewrite_zip(path, new_path, changes)
+            os.replace(new_path, path)
+        finally:
+            if os.path.exists(new_path):
+                os.remove(new_path)
+    return added, missing
+
+
 def tidy_first_chapter(path):
     """After a PDF conversion. Never makes a good conversion fail."""
     try:
@@ -15271,6 +15361,9 @@ def build_metadata_parser():
     parser.add_argument("--fix-first-chapter", dest="fix_first_chapter", action="store_true",
                         help='EPUB: put a "Chapter 1" heading that is stuck to other text on its own line, and tidy '
                              "its entry in the contents")
+    parser.add_argument("--add-heading", dest="add_heading", action="append", metavar="TITLE=FIRST WORDS",
+                        help="EPUB: put a missing chapter heading before the paragraph with these words, and list it "
+                             "in the contents; repeatable")
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
     parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
     parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
@@ -15437,7 +15530,11 @@ def metadata_main(argv=None):
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
     changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
-                    or args.edit or args.clean_names)
+                    or args.add_heading or args.edit or args.clean_names)
+    headings = [tuple(part.strip() for part in item.partition("=")[::2]) for item in args.add_heading or []]
+    if any(not title or not words for title, words in headings):
+        parser.error('--add-heading needs  "Title=first words of the chapter"')
+    args.headings = headings
     if args.cover_first_picture and (args.cover or args.edit):
         parser.error("--cover-first-picture picks the cover itself; do not combine it with --cover or --edit")
     if args.cover and not os.path.isfile(args.cover):
@@ -15448,7 +15545,8 @@ def metadata_main(argv=None):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
         names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set())
-                       | ({"first chapter title"} if args.fix_first_chapter else set()) | ({"clean-names"} if args.clean_names else set())))
+                       | ({"first chapter title"} if args.fix_first_chapter else set())
+                       | ({"new headings"} if args.add_heading else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -15481,7 +15579,7 @@ def metadata_one(path, kind, changes, args, mode, count):
     passwords = args.password or []
     advanced = advanced_changes(args)
     changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
-                    or args.edit or args.clean_names)
+                    or args.add_heading or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -15593,6 +15691,19 @@ def metadata_one(path, kind, changes, args, mode, count):
                 notes.extend("  " + line for line in describe_first_chapter(path))
             except ZIP_READ_ERRORS:
                 pass
+    added = []
+    if args.add_heading and kind == "epub":
+        with tempfile.TemporaryDirectory(prefix="booktools-heading-") as folder:
+            trial = os.path.join(folder, "book.epub")
+            shutil.copyfile(path, trial)
+            try:
+                added, missing = add_headings(trial, args.headings)
+            except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
+                raise EditError(f"not a readable EPUB ({exc})")
+        for title, paragraph in added:
+            lines.append(f'  new heading "{show_text(title, 60)}" before: {show_text(paragraph, 60)}')
+        for words in missing:
+            notes.append(f'these words are not in the book: "{show_text(words, 60)}"')
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
@@ -15630,6 +15741,8 @@ def metadata_one(path, kind, changes, args, mode, count):
                 done = []
             if chapter:
                 fix_first_chapter(tmp)
+            if added:
+                add_headings(tmp, args.headings)
             if advanced:
                 book = apply_advanced(tmp, advanced, todo.get("date"))
                 try:
