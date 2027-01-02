@@ -168,7 +168,7 @@ class FirstChapter(unittest.TestCase):
             with open(path, "rb") as handle:
                 self.assertEqual((code, handle.read()), (0, before), err)
             code, out, err = run("metadata", path, "--add-heading", "Chapter 1: One=-it's a problem",
-                                 "--add-heading", "Lost=no such words", "--no-config")
+                                 "--add-heading", "Lost=no such words", "-y", "--no-config")
             self.assertEqual(code, 0, err)
             self.assertIn("not in the book", out)
             page, ncx = self.read(path, "a.html"), self.read(path, "toc.ncx")

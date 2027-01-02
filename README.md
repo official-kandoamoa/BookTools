@@ -259,6 +259,8 @@ A chapter known only by its name (no "Chapter 1" in it) needs just the name. It 
 python booktools.py metadata book.epub --add-heading "The Quiet Morning" --add-heading "The Road North"
 ```
 
+**Your OK is needed.** Every chapter fix (`--fix-first-chapter`, `--add-heading`, the first-chapter search, and the repairs offered after converting a PDF) is shown first and applied only if you answer `y`. If you refuse a find from your list, the next line is tried. `-y` accepts every fix without asking, `-n` refuses them, and where nobody can be asked (a script) nothing is changed unless `-y` is given. `--dry-run` only previews.
+
 **Finding the first chapter from a list.** Put every possible first chapter in a text file, one per line. Each is tried in turn until one is found, so one file can serve a whole series:
 
 ```text

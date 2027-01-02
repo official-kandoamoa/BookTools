@@ -400,6 +400,15 @@ def ask_yes_no(question, default, mode=None):
         print("Please answer y or n.", file=sys.stderr)
 
 
+def consent_to_fix(what, mode):
+    """Show a chapter fix and apply it only if the person agrees (-y agrees, -n refuses)."""
+    print(what)
+    answer = ask_yes_no("  Apply this fix?", False, mode)
+    if answer is None:
+        print("  (not applied: a fix needs your OK; add -y to accept fixes without being asked)")
+    return bool(answer)
+
+
 class _Tee:
     """Writes to the screen and to a file at once (the file does not get the one-line progress updates)."""
 
@@ -4587,23 +4596,39 @@ def read_chapter_list(path):
     return [(name, words) for name, words in wanted if name or words]
 
 
-def add_first_chapter(path, candidates, markers, title=None):
-    """Try each listed chapter in turn, then each marker line, until one is found. Changes `path`.
+def add_first_chapter(path, candidates, markers, title=None, confirm=None):
+    """Try each listed chapter in turn, then each marker line, until one is found and accepted. Changes `path`.
 
-    `candidates` is [(name, first words)]. Returns (what was added as [(title, text)], how it was found)."""
+    `candidates` is [(name, first words)]. `confirm(added, how)` may refuse a find; the next one is then tried.
+    Returns (what was added as [(title, text)], how it was found, (candidates, markers) that repeat it)."""
+    with open(path, "rb") as handle:
+        original = handle.read()
+    seen = []
+
+    def accept(added, how):
+        if added not in seen:
+            seen.append(added)
+            if confirm is None or confirm(added, how):
+                return True
+        with open(path, "wb") as handle:
+            handle.write(original)
+        return False
+
     for name, words in candidates:
         added, _missing = add_headings(path, [(name or title or "Chapter 1", words)])
-        if added:
-            return added, f"found from your list: {name or words}"
+        how = f"found from your list: {name or words}"
+        if added and accept(added, how):
+            return added, how, ([(name, words)], [])
     for marker in markers:
         with zipfile.ZipFile(path) as zf:
             found = _block_after(_reading_order_pages(zf), marker)
         if found:
             page, place, heading = found
             added, _missing = add_headings(path, [(title or heading or "Chapter 1", (page, place))])
-            if added:
-                return added, f"found after: {marker}"
-    return [], None
+            how = f"found after: {marker}"
+            if added and accept(added, how):
+                return added, how, ([], [marker])
+    return [], None, ([], [])
 
 
 def add_headings(path, wanted):
@@ -4711,18 +4736,22 @@ def add_headings(path, wanted):
     return added, missing
 
 
-def tidy_first_chapter(path):
-    """After a PDF conversion. Never makes a good conversion fail."""
+def tidy_first_chapter(path, mode=None):
+    """After a PDF conversion: offer to repair chapter headings. Never makes a good conversion fail."""
     try:
-        listing = fix_contents_page(path)
-        heading = fix_first_chapter(path)
+        with tempfile.TemporaryDirectory(prefix="booktools-tidy-") as folder:
+            trial = os.path.join(folder, "book.epub")
+            shutil.copyfile(path, trial)
+            if fix_contents_page(trial):
+                if consent_to_fix("  The printed contents page has lines taken for chapters: make them plain text.", mode):
+                    shutil.copyfile(trial, path)
+                else:
+                    shutil.copyfile(path, trial)
+            heading = fix_first_chapter(trial)
+            if heading and consent_to_fix(f'  The first chapter title can be tidied: "{show_text(heading, 60)}"', mode):
+                shutil.copyfile(trial, path)
     except Exception as exc:
         warn(f"could not check the first chapter title ({type(exc).__name__}: {exc})")
-        return
-    if listing:
-        print("  Tidied the printed contents page (its lines had been taken for chapters)")
-    if heading:
-        print(f'  Tidied the first chapter title: "{show_text(heading, 60)}"')
 
 
 def convert_book(tool, book, target, args, work, timeout):
@@ -4754,7 +4783,7 @@ def convert_book(tool, book, target, args, work, timeout):
             and not args.keep_blank_pictures:
         clean_converted_epub(target)
     if not problem and args.to == "epub" and book.suffix.lower() == ".pdf":
-        tidy_first_chapter(target)
+        tidy_first_chapter(target, answer_mode(args))
         warn_if_heading_removed(book, target)
     return problem
 
@@ -5417,7 +5446,7 @@ def pdf2epub_whole(args, source, output, calibre):
             return 1
         if not args.keep_blank_pictures:
             clean_converted_epub(result)
-        tidy_first_chapter(result)
+        tidy_first_chapter(result, answer_mode(args))
         warn_if_heading_removed(source, result)
         os.replace(result, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
@@ -5504,7 +5533,7 @@ def pdf2epub_run(args, source, output, calibre):
             book.zf.close()
     if not args.keep_blank_pictures:
         clean_converted_epub(partial)
-    tidy_first_chapter(partial)
+    tidy_first_chapter(partial, answer_mode(args))
     warn_if_heading_removed(source, partial)
     os.replace(partial, output)
     print(f"Saved {output} ({os.path.getsize(output) / 1024:.0f} KB)")
@@ -15940,7 +15969,9 @@ def metadata_main(argv=None):
         parser.error("-o saves changed copies, but nothing was asked to change")
     if args.edit and (not sys.stdin or not sys.stdin.isatty()):
         parser.error("--edit asks questions, so it needs a terminal; type the details with --title, --author ... instead")
-    if changing and len(targets) > 1 and not args.edit and not args.dry_run:
+    asked_one_by_one = not (changes or advanced_changes(args) or args.cover or args.cover_first_picture
+                            or args.clean_names)
+    if changing and len(targets) > 1 and not args.edit and not args.dry_run and not asked_one_by_one:
         names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set())
                        | ({"first chapter title"} if args.fix_first_chapter else set())
                        | ({"new headings"} if args.add_heading else set())
@@ -16074,20 +16105,31 @@ def metadata_one(path, kind, changes, args, mode, count):
     if advanced:
         apply_advanced(path, advanced, todo.get("date"))     # refuses bad values before anything is written
     chapter = listing = None
+
+    def agreed(what):
+        return args.dry_run or consent_to_fix(f"{path}\n{what}", mode)
+
     if args.fix_first_chapter and kind == "epub":
         with tempfile.TemporaryDirectory(prefix="booktools-chapter-") as folder:
             trial = os.path.join(folder, "book.epub")
             shutil.copyfile(path, trial)
             try:
-                listing = fix_contents_page(trial)
+                listing = found = fix_contents_page(trial)
+                if listing and not agreed("  the printed contents page: make it plain text and remove its false "
+                                          "chapter entries"):
+                    listing = False
+                    shutil.copyfile(path, trial)
                 chapter = fix_first_chapter(trial)
+                found = found or bool(chapter)
+                if chapter and not agreed(f"  first chapter title to tidy: {show_text(chapter, 80)}"):
+                    chapter = None
             except (KeyError, *ZIP_READ_ERRORS) as exc:
                 raise EditError(f"not a readable EPUB ({exc})")
         if listing:
             lines.append("  the printed contents page: made plain text, its false chapter entries removed")
         if chapter:
             lines.append(f"  first chapter title tidied: {show_text(chapter, 80)}")
-        elif not listing:
+        if not found:
             notes.append("no Chapter 1 title that needs tidying was found. What the book has:")
             try:
                 notes.extend("  " + line for line in describe_first_chapter(path))
@@ -16102,25 +16144,35 @@ def metadata_one(path, kind, changes, args, mode, count):
                 added, missing = add_headings(trial, args.headings)
             except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
                 raise EditError(f"not a readable EPUB ({exc})")
-        for title, paragraph in added:
-            lines.append(f'  new heading "{show_text(title, 60)}" before: {show_text(paragraph, 60)}')
+        shown = [f'  new heading "{show_text(title, 60)}" before: {show_text(text, 60)}' for title, text in added]
+        if added and agreed("\n".join(shown)):
+            lines.extend(shown)
+        else:
+            added = []
         for words in missing:
             notes.append(f'not found in the book: "{show_text(words, 60)}" (if the chapter name is not in the book, '
                          'write "Name=first words of the chapter")')
-    first = []
+    first, choice = [], ([], [])
     if (args.chapters or args.first_chapter_after) and kind == "epub":
+        offered = []
+
+        def confirm(found_here, how):
+            offered.append(how)
+            return agreed("\n".join([f"  first chapter {show_text(how, 80)}", *(
+                f'  new heading "{show_text(title, 60)}" before: {show_text(text, 60)}' for title, text in found_here)]))
+
         with tempfile.TemporaryDirectory(prefix="booktools-first-") as folder:
             trial = os.path.join(folder, "book.epub")
             shutil.copyfile(path, trial)
             try:
-                first, how = add_first_chapter(trial, args.chapters, args.first_chapter_after or [],
-                                               args.first_chapter_title)
+                first, how, choice = add_first_chapter(trial, args.chapters, args.first_chapter_after or [],
+                                                       args.first_chapter_title, confirm)
             except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
                 raise EditError(f"not a readable EPUB ({exc})")
         if first:
             lines.append(f"  first chapter {show_text(how, 80)}")
             lines.extend(f'  new heading "{show_text(title, 60)}" before: {show_text(text, 60)}' for title, text in first)
-        else:
+        elif not offered:
             notes.append("no first chapter was found: nothing in your list or marker text is in this book")
     print(f"{path}")
     for note in notes:
@@ -16164,7 +16216,7 @@ def metadata_one(path, kind, changes, args, mode, count):
             if added:
                 add_headings(tmp, args.headings)
             if first:
-                add_first_chapter(tmp, args.chapters, args.first_chapter_after or [], args.first_chapter_title)
+                add_first_chapter(tmp, *choice, args.first_chapter_title)
             if advanced:
                 book = apply_advanced(tmp, advanced, todo.get("date"))
                 try:
