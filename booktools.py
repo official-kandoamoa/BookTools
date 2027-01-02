@@ -4087,7 +4087,7 @@ def _split_first_chapter(text):
     for block in TEXT_BLOCK.finditer(text):
         tag, attrs, inner = block.groups()
         found = FIRST_CHAPTER.search(inner)
-        if not found:
+        if not found or _is_list_line(_visible(inner)):
             continue
         before, rest = inner[:found.start()].rstrip(), inner[found.start():]
         lead, after_word = _visible(before), _visible(inner[found.end():])
@@ -4131,9 +4131,19 @@ def _split_first_chapter(text):
     return None
 
 
+def _is_list_line(line):
+    """Chapter names run together: three or more chapters with next to no text for each."""
+    chapters = len(set(CHAPTER_NUMBER.findall(line)))
+    return chapters >= 3 and len(line) < 150 * chapters
+
+
 def _is_listing(text):
-    """A contents page: it names three or more different chapters."""
-    return len(set(re.findall(r"(?:chapter|ch\.)\s*(\d+)", _visible(text), re.I))) >= 3 and len(_visible(text)) < 5000
+    """A contents page: it names three or more different chapters and holds no paragraphs of story."""
+    if len(set(CHAPTER_NUMBER.findall(_visible(text)))) < 3 or len(_visible(text)) >= 5000:
+        return False
+    blocks = (_visible(b.group(3)) for b in TEXT_BLOCK.finditer(text))
+    # a long line is story, unless it is a whole list run together
+    return not any(len(block) > 400 and not _is_list_line(block) for block in blocks)
 
 
 def describe_first_chapter(path):
@@ -4190,6 +4200,163 @@ def _first_chapter_contents(text, is_ncx, href, heading):
     return new
 
 
+CHAPTER_NUMBER = re.compile(r"(?:chapter|ch\.)\s*(\d+)", re.I)
+
+
+def _plain_listing(text):
+    """The text of a printed contents page with every chapter on its own plain line."""
+    def line(block):
+        tag, attrs, inner = block.groups()
+        if not CHAPTER_NUMBER.search(_visible(inner)) and not tag.startswith("h"):
+            return block.group(0)
+        cuts = [m.start() for m in CHAPTER_NUMBER.finditer(inner)][1:]
+        parts = [inner[a:b].strip() for a, b in zip([0, *cuts], [*cuts, len(inner)])]
+        if not all(_balanced(part) for part in parts):
+            parts = [inner]
+        first = f"<p{attrs}>{parts[0]}</p>"
+        bare = re.sub(r"""\sid\s*=\s*["'][^"']*["']""", "", attrs)
+        return "\n".join([first, *(f"<p{bare}>{part}</p>" for part in parts[1:])])
+
+    return TEXT_BLOCK.sub(line, text)
+
+
+def _without_entries(text, is_ncx, points_into):
+    """The contents list with the entries for one page reduced to a single "Contents" entry."""
+    entry = (r"<navPoint\b(?:(?!<navPoint\b|</navPoint>).)*?</navPoint>\s*" if is_ncx
+             else r"<li\b[^<>]*>\s*<a\b[^<>]*>[^<]*</a>\s*</li>\s*")
+    link = r"""<content\s+src=["']([^"']+)["']""" if is_ncx else r"""href=["']([^"']+)["']"""
+    kept = []
+
+    def one(match):
+        target = re.search(link, match.group(0))
+        if not target or not points_into(target.group(1)):
+            return match.group(0)
+        if kept:
+            return ""
+        kept.append(True)
+        label = r"(<text>)[^<]*(</text>)" if is_ncx else r"(<a\b[^<>]*>)[^<]*(</a>)"
+        return re.sub(label, r"\g<1>Contents\g<2>", match.group(0), count=1)
+
+    new = re.sub(entry, one, text, flags=re.S)
+    if is_ncx and new != text:
+        order = iter(range(1, new.count("playOrder=") + 1))
+        new = re.sub(r'playOrder="\d+"', lambda _m: f'playOrder="{next(order)}"', new)
+    return new
+
+
+def _chapter_headings(text):
+    return {m.group(1) for b in TEXT_BLOCK.finditer(text) if b.group(1).startswith("h")
+            for m in [CHAPTER_NUMBER.match(_visible(b.group(3)))] if m}
+
+
+def _contents_pages(pages):
+    """The files that together hold a printed contents page. `pages` is {name: text} in reading order.
+
+    Calibre starts a new file at every heading, so one contents page can be spread over several short files.
+    They are a run of files with only short lines, naming three or more chapters that get headings later on."""
+    names = list(pages)
+    runs, run, listed = [], [], set()
+    for name in names:
+        blocks = [_visible(b.group(3)) for b in TEXT_BLOCK.finditer(pages[name])]
+        numbers = set(CHAPTER_NUMBER.findall(" ".join(blocks)))
+        short = sum(map(len, blocks)) < 1500 and all(len(block) <= 150 for block in blocks)
+        # A chapter number seen again means the list is over and the chapters themselves have begun.
+        again = bool(_chapter_headings(pages[name]) & listed)
+        if short and not again:
+            run.append(name)
+            listed |= numbers
+        else:
+            runs.append((run, listed))
+            run, listed = [], set()
+    runs.append((run, listed))
+    for run, listed in runs:
+        if len(listed) < 3:
+            continue
+        after = names[names.index(run[-1]) + 1:]
+        if len(listed & set().union(*(_chapter_headings(pages[n]) for n in after), set())) < 2:
+            continue
+        with_numbers = [i for i, n in enumerate(run) if CHAPTER_NUMBER.search(_visible(pages[n]))]
+        start = with_numbers[0]
+        if start and any(b.group(1).startswith("h") for b in TEXT_BLOCK.finditer(pages[run[start - 1]])):
+            start -= 1  # the page with the list's own heading, or its "Prologue" line
+        return run[start:with_numbers[-1] + 1]
+    return []
+
+
+def _stray_line(pages, listing_pages):
+    """The list's last line, when it starts the file that holds the following text: (name, block) or None."""
+    names = list(pages)
+    position = names.index(listing_pages[-1]) + 1
+    if position >= len(names):
+        return None
+    name = names[position]
+    first = next((b for b in TEXT_BLOCK.finditer(pages[name]) if _visible(b.group(3))), None)
+    number = CHAPTER_NUMBER.match(_visible(first.group(3))) if first else None
+    if not number or not first.group(1).startswith("h"):
+        return None
+    if any(number.group(1) in _chapter_headings(pages[n]) for n in names[position + 1:]):
+        return name, first
+    return None
+
+
+def _reading_order_pages(zf):
+    """{name: text} for the book's pages in reading order; empty when the package can't be read."""
+    names = set(zf.namelist())
+    try:
+        opf_path, _raw, root = epub_package(zf)
+        items = {e.get("id"): e.get("href") for e in root.iter() if local(e.tag) == "item" and e.get("href")}
+        order = [posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), unquote(items[e.get("idref")])))
+                 for e in root.iter() if local(e.tag) == "itemref" and e.get("idref") in items]
+    except (KeyError, ValueError, ET.ParseError, EditError):
+        return {}
+    return {n: zf.read(n).decode("utf-8", "surrogateescape") for n in order
+            if n in names and posixpath.basename(n).lower() != "nav.xhtml"}
+
+
+def fix_contents_page(path):
+    """Calibre can take the lines of a printed contents page for real chapter headings. When the same chapters
+    have headings later in the book, make the page plain text and take its false entries out of the contents.
+    Changes `path`; returns True when something changed."""
+    path, changes = os.fspath(path), {}
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        contents = [n for n in names if n.lower().endswith(".ncx") or posixpath.basename(n).lower() == "nav.xhtml"]
+        pages = _reading_order_pages(zf)
+        listing_pages = _contents_pages(pages)
+        if not listing_pages:
+            return False
+        for name in listing_pages:
+            new = _plain_listing(pages[name])
+            if new != pages[name]:
+                changes[name] = new.encode("utf-8", "surrogateescape")
+        stray = _stray_line(pages, listing_pages)
+        if stray:
+            name, block = stray
+            text = pages[name]
+            changes[name] = (text[:block.start()] + _plain_listing(block.group(0))
+                             + text[block.end():]).encode("utf-8", "surrogateescape")
+            listing_pages = [*listing_pages, name]
+        for listing in contents:
+            old = zf.read(listing).decode("utf-8", "surrogateescape")
+
+            def points_into(target, folder=posixpath.dirname(listing)):
+                return posixpath.normpath(posixpath.join(folder, unquote(target.split("#")[0]))) in listing_pages
+
+            fixed = _without_entries(old, listing.lower().endswith(".ncx"), points_into)
+            if fixed != old:
+                changes[listing] = fixed.encode("utf-8", "surrogateescape")
+    if not changes:
+        return False
+    new_path = path + ".contents.part"
+    try:
+        rewrite_zip(path, new_path, changes)
+        os.replace(new_path, path)
+    finally:
+        if os.path.exists(new_path):
+            os.remove(new_path)
+    return True
+
+
 def fix_first_chapter(path):
     """Put a glued "Chapter 1" heading on its own line and give the contents list a clean entry for it.
     Changes `path` itself; returns the heading when something changed, else None."""
@@ -4197,8 +4364,9 @@ def fix_first_chapter(path):
     with zipfile.ZipFile(path) as zf:
         names = zf.namelist()
         contents = [n for n in names if n.lower().endswith(".ncx") or posixpath.basename(n).lower() == "nav.xhtml"]
+        listed = set(_contents_pages(_reading_order_pages(zf)))
         for name in names:
-            if not name.lower().endswith((".html", ".xhtml", ".htm")) or name in contents:
+            if not name.lower().endswith((".html", ".xhtml", ".htm")) or name in contents or name in listed:
                 continue
             text = zf.read(name).decode("utf-8", "surrogateescape")
             found = None if _is_listing(text) else _split_first_chapter(text)
@@ -4339,10 +4507,13 @@ def add_headings(path, wanted):
 def tidy_first_chapter(path):
     """After a PDF conversion. Never makes a good conversion fail."""
     try:
+        listing = fix_contents_page(path)
         heading = fix_first_chapter(path)
     except Exception as exc:
         warn(f"could not check the first chapter title ({type(exc).__name__}: {exc})")
         return
+    if listing:
+        print("  Tidied the printed contents page (its lines had been taken for chapters)")
     if heading:
         print(f'  Tidied the first chapter title: "{show_text(heading, 60)}"')
 
@@ -15674,18 +15845,21 @@ def metadata_one(path, kind, changes, args, mode, count):
         lines.append(f"  {name}: {show_text(shown, 80) or '(removed)'}")
     if advanced:
         apply_advanced(path, advanced, todo.get("date"))     # refuses bad values before anything is written
-    chapter = None
+    chapter = listing = None
     if args.fix_first_chapter and kind == "epub":
         with tempfile.TemporaryDirectory(prefix="booktools-chapter-") as folder:
             trial = os.path.join(folder, "book.epub")
             shutil.copyfile(path, trial)
             try:
+                listing = fix_contents_page(trial)
                 chapter = fix_first_chapter(trial)
             except (KeyError, *ZIP_READ_ERRORS) as exc:
                 raise EditError(f"not a readable EPUB ({exc})")
+        if listing:
+            lines.append("  the printed contents page: made plain text, its false chapter entries removed")
         if chapter:
             lines.append(f"  first chapter title tidied: {show_text(chapter, 80)}")
-        else:
+        elif not listing:
             notes.append("no Chapter 1 title that needs tidying was found. What the book has:")
             try:
                 notes.extend("  " + line for line in describe_first_chapter(path))
@@ -15739,6 +15913,8 @@ def metadata_one(path, kind, changes, args, mode, count):
             else:
                 shutil.copyfile(path, tmp)
                 done = []
+            if listing:
+                fix_contents_page(tmp)
             if chapter:
                 fix_first_chapter(tmp)
             if added:

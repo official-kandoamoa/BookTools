@@ -21,7 +21,7 @@ CALIBRE = booktools.find_ebook_convert()
 TITLES = ("A Quiet Morning", "The Road North", "Fire", "Old Friends Return", "Home")
 
 
-def make_pdf(path, titles=TITLES):
+def make_pdf(path, titles=TITLES, with_contents=False):
     """A small novel: a picture on page 1, short title and credit lines, then one page per chapter."""
     def text(lines):
         return "".join(f"BT /{font} {size} Tf {x} {y} Td ({line}) Tj ET\n" for font, size, x, y, line in lines).encode()
@@ -30,6 +30,9 @@ def make_pdf(path, titles=TITLES):
                 text([("F1", 11, 130, 450 - n * 30, line) for n, line in enumerate(
                     ("My Great Saga", "Volume 1", "Translated by Someone", "www.example-site.com"))])]
     body = "He walked down the long road and thought about the day that"
+    if with_contents:
+        listed = ["Prologue"] + [f"Chapter {n}: {title}" for n, title in enumerate(titles, 1)]
+        contents.insert(1, text([("F1", 11, 50, 550 - n * 18, line) for n, line in enumerate(listed)]))
     for number, title in enumerate(titles, 1):
         contents.append(text([("F2", 18, 50, 550, f"Chapter {number}: {title}")]
                              + [("F1", 11, 50, 515 - n * 18, body) for n in range(25)]))
@@ -131,6 +134,24 @@ class RealCalibre(unittest.TestCase):
             self.skipTest("this older Calibre does not remove headers by itself, and has no such option")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(len(re.findall(r"Chapter \d:", self.pages(target))), 5)
+
+    def test_a_printed_contents_page_gives_no_false_chapters(self):
+        pdf = os.path.join(self.dir, "listed.pdf")
+        make_pdf(pdf, with_contents=True)
+        target = os.path.join(self.dir, "listed.epub")
+        code, out, err = run("convert", pdf, "-t", "epub", "-o", target, "--no-config")
+        self.assertEqual(code, 0, out + err)
+        with zipfile.ZipFile(target) as zf:
+            labels = re.findall(r"<text>([^<]*)</text>", zf.read("toc.ncx").decode())
+            text = "".join(zf.read(n).decode() for n in zf.namelist() if n.endswith("html"))
+        # Calibre versions differ in how much they call a heading, so check what must hold for all of them.
+        named = [re.findall(r"Chapter (\d+)", label) for label in labels]
+        self.assertTrue(all(len(found) <= 1 for found in named), labels)
+        numbered = [found[0] for found in named if found]
+        self.assertEqual(len(numbered), len(set(numbered)), labels)
+        # the real heading stands on its own, directly before the story, and is not the printed list
+        self.assertRegex(text, r"Chapter 1: A Quiet Morning(?:</[^>]*>|\s)*</(?:p|h[1-3])>\s*(?:<[^>]*>\s*)*He walked")
+        self.assertNotRegex(text, r'id="first-chapter"[^>]*>[^<]*Chapter 2')
 
     def test_calibre_draws_its_own_cover_when_asked(self):
         self.assertNotEqual(self.cover_shape(self.make("convert", "own.epub", "--calibre-cover")), 0.67)
