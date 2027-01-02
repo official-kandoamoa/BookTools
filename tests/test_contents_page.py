@@ -1,6 +1,7 @@
 """A printed contents page must not be taken for the chapters themselves (no Calibre needed)."""
 
 import os
+import re
 import tempfile
 import unittest
 import zipfile
@@ -82,6 +83,44 @@ class ContentsPage(unittest.TestCase):
         text = " ".join(f"<b>Chapter {n}: Dawn</b> {story}" for n in range(1, 6))
         make_epub(self.book, [f"<p>Translated by someone {text}</p>"], [("Start", 0)])
         self.assertEqual(booktools.fix_first_chapter(self.book), "Chapter 1: Dawn")
+
+    def test_chapters_are_found_by_name_alone(self):
+        story = "He walked down the long road and kept thinking. " * 8
+        pages = ["<h1>Contents</h1><p>The Quiet Morning</p><p>The Road North</p><p>Home</p>",
+                 f"<p>The Quiet Morning</p><p>{story}</p>",
+                 f"<p>He went home. The Road North was long.</p><p><a id=\"p9\"></a><b>The Road North</b> {story}</p>",
+                 f"<p>Home \u201cAt last,\u201d he said. {story}</p>"]
+        make_epub(self.book, pages, [("Start", 0)])
+        wanted = [("The Quiet Morning", ""), ("The Road North", ""), ("Home", ""), ("Nowhere", "")]
+        added, missing = booktools.add_headings(self.book, wanted)
+        self.assertEqual([title for title, _text in added], ["The Quiet Morning", "The Road North", "Home"])
+        self.assertEqual(missing, ["Nowhere"])
+        self.assertIn("<p>Home</p>", self.read("p0.html"))  # the printed list stays as it was
+        self.assertRegex(self.read("p1.html"), r'<h2 class="chapter" id="added-heading-1">The Quiet Morning</h2><p>He')
+        second = self.read("p2.html")
+        self.assertIn("The Road North was long.</p>", second)  # a mention in a sentence is left alone
+        self.assertRegex(second, r'<h2 [^>]*><a id="p9"></a>The Road North</h2>\s*<p>He walked')
+        self.assertRegex(self.read("p3.html"), r">Home</h2>\s*<p>\u201cAt last")
+        labels = re.findall(r"<text>([^<]*)</text>", self.read("toc.ncx"))
+        self.assertEqual(labels, ["Start", "The Quiet Morning", "The Road North", "Home"])
+
+    def test_a_name_left_at_the_end_of_the_page_before(self):
+        story = "He walked down the long road and kept thinking. " * 8
+        make_epub(self.book, [f"<p>{story} about the day that <b>The Road North</b></p>", f"<p>{story}</p>"],
+                  [("Start", 0)])
+        added, missing = booktools.add_headings(self.book, [("The Road North", "")])
+        self.assertEqual((len(added), missing), (1, []))
+        self.assertRegex(self.read("p0.html"), r"about the day that </p>|about the day that</p>")
+        self.assertIn(">The Road North</h2>", self.read("p0.html"))
+
+    def test_a_title_already_there_is_not_written_twice(self):
+        story = "He walked down the long road and kept thinking."
+        make_epub(self.book, [f"<p>The End</p><p>{story}</p>"], [("The End", 0)])
+        booktools.add_headings(self.book, [("The End", "He walked down")])
+        page = self.read("p0.html")
+        self.assertEqual(page.count("The End"), 1)
+        self.assertIn(">The End</h2>", page)
+        self.assertEqual(self.read("toc.ncx").count("<text>The End</text>"), 1)
 
 
 if __name__ == "__main__":

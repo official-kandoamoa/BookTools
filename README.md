@@ -253,6 +253,12 @@ If a heading is not in the book at all (it may have been a drawing in the PDF, o
 python booktools.py metadata book.epub --add-heading "Chapter 1: My Title=first words of the chapter" --dry-run
 ```
 
+A chapter known only by its name (no "Chapter 1" in it) needs just the name. It is found whether it stands on its own line or is stuck to other text, and it is not written twice. Repeat the option for each chapter:
+
+```sh
+python booktools.py metadata book.epub --add-heading "The Quiet Morning" --add-heading "The Road North"
+```
+
 Remove `--dry-run` to apply it. The option can be repeated, for example once for a prologue and once for Chapter 1.
 
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces
