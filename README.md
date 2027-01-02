@@ -215,7 +215,7 @@ python booktools.py metadata my_series --fix-first-chapter --dry-run
 python booktools.py metadata my_series --fix-first-chapter
 ```
 
-It looks for a "Chapter 1", "Ch. 1", "Chapter One" or "Chapter I" heading that is stuck to other text, and passes over contents pages. When it changes nothing, it prints what the book has about Chapter 1. If the book lists Chapter 2 in its contents but not Chapter 1, the entry is added.
+It also tidies a printed contents page whose lines Calibre took for chapters. It looks for a "Chapter 1", "Ch. 1", "Chapter One" or "Chapter I" heading that is stuck to other text, and passes over contents pages. When it changes nothing, it prints what the book has about Chapter 1. If the book lists Chapter 2 in its contents but not Chapter 1, the entry is added.
 
 ### Chapter headings missing? (Calibre 9)
 
