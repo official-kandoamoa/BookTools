@@ -139,7 +139,7 @@ class RealCalibre(unittest.TestCase):
         pdf = os.path.join(self.dir, "listed.pdf")
         make_pdf(pdf, with_contents=True)
         target = os.path.join(self.dir, "listed.epub")
-        code, out, err = run("convert", pdf, "-t", "epub", "-o", target, "--no-config")
+        code, out, err = run("convert", pdf, "-t", "epub", "-o", target, "-y", "--no-config")
         self.assertEqual(code, 0, out + err)
         with zipfile.ZipFile(target) as zf:
             labels = re.findall(r"<text>([^<]*)</text>", zf.read("toc.ncx").decode())
@@ -158,10 +158,10 @@ class RealCalibre(unittest.TestCase):
         pdf = os.path.join(self.dir, "named.pdf")
         make_pdf(pdf, names, with_contents=True, numbered=False)
         target = os.path.join(self.dir, "named.epub")
-        code, out, err = run("convert", pdf, "-t", "epub", "-o", target, "--no-config")
+        code, out, err = run("convert", pdf, "-t", "epub", "-o", target, "-y", "--no-config")
         self.assertEqual(code, 0, out + err)
         options = [part for name in names for part in ("--add-heading", name)]
-        code, out, err = run("metadata", target, *options, "--no-config")
+        code, out, err = run("metadata", target, *options, "-y", "--no-config")
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("not found", out + err)
         with zipfile.ZipFile(target) as zf:

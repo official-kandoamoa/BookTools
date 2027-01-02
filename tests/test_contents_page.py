@@ -1,10 +1,13 @@
 """A printed contents page must not be taken for the chapters themselves (no Calibre needed)."""
 
+import contextlib
+import io
 import os
 import re
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import booktools
 
@@ -128,19 +131,19 @@ class ContentsPage(unittest.TestCase):
                  "<p>This book is a work of fiction.</p><p>Insert</p><p>\u201cRun.\u201d</p>",
                  f"<p>{story}</p><p>The end of the beginning.</p><p>\u2014Not again.</p><p>{story}</p>"]
         make_epub(self.book, pages, [("Start", 0)])
-        added, how = booktools.add_first_chapter(self.book, [("No Such Name", ""), ("", "Not again")], ["Insert"])
+        added, how, _choice = booktools.add_first_chapter(self.book, [("No Such Name", ""), ("", "Not again")], ["Insert"])
         self.assertEqual((added[0][0], how), ("Chapter 1", "found from your list: Not again"))
         self.assertIn('Chapter 1</h2>\n<p>\u2014Not again.', self.read("p2.html"))
 
         make_epub(self.book, pages, [("Start", 0)])
-        added, how = booktools.add_first_chapter(self.book, [("No Such Name", "")], ["Table of Contents"])
+        added, how, _choice = booktools.add_first_chapter(self.book, [("No Such Name", "")], ["Table of Contents"])
         self.assertEqual(how, "found after: Table of Contents")
         self.assertIn('Chapter 1</h2>\n<p>\u201cRun.', self.read("p1.html"))  # past the notices
 
         make_epub(self.book, pages, [("Start", 0)])
         booktools.add_first_chapter(self.book, [], ["the end of the beginning."], "The Return")
         self.assertIn('The Return</h2>\n<p>\u2014Not again.', self.read("p2.html"))
-        self.assertEqual(booktools.add_first_chapter(self.book, [("Nowhere", "")], ["nor here"]), ([], None))
+        self.assertEqual(booktools.add_first_chapter(self.book, [("Nowhere", "")], ["nor here"]), ([], None, ([], [])))
 
     def test_a_notice_wrapped_over_several_lines_is_skipped_whole(self):
         notice = ["<p>Yen Press, LLC supports the right to free expression and the value of copyright. The</p>",
@@ -156,9 +159,38 @@ class ContentsPage(unittest.TestCase):
             handle.write("# comment\n\nNo Such Name\nDawn = He walked down\n")
         self.assertEqual(booktools.read_chapter_list(listing), [("No Such Name", ""), ("Dawn", "He walked down")])
         make_epub(self.book, ["<p>He walked down the road.</p>"], [("Start", 0)])
-        code = booktools.metadata_main(["metadata", self.book, "--first-chapter-list", listing, "--no-config"][1:])
+        code = booktools.metadata_main(["metadata", self.book, "--first-chapter-list", listing, "-y", "--no-config"][1:])
         self.assertFalse(code)
         self.assertIn(">Dawn</h2>", self.read("p0.html"))
+
+
+    def run_metadata(self, *options):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            booktools.metadata_main([self.book, "--no-config", *options])
+        return out.getvalue()
+
+    def test_a_fix_is_only_applied_with_consent(self):
+        pages = ["<p>He walked down the road.</p><p>Night fell.</p>"]
+        make_epub(self.book, pages, [("Start", 0)])
+        before = self.read("p0.html")
+        for options in (["--add-heading", "Dawn=He walked"], ["--add-heading", "Dawn=He walked", "-n"]):
+            with mock.patch("sys.stdin", io.StringIO()):
+                self.run_metadata(*options)
+            self.assertEqual(self.read("p0.html"), before, options)
+        self.run_metadata("--add-heading", "Dawn=He walked", "-y")
+        self.assertIn(">Dawn</h2>", self.read("p0.html"))
+
+    def test_a_refused_find_moves_on_to_the_next(self):
+        make_epub(self.book, ["<p>He walked down the road.</p><p>Night fell.</p>"], [("Start", 0)])
+        listing = self.book + ".txt"
+        with open(listing, "w", encoding="utf-8") as handle:
+            handle.write("One=He walked\nTwo=Night fell\n")
+        with mock.patch("booktools.ask_yes_no", side_effect=[False, True]) as ask:
+            self.run_metadata("--first-chapter-list", listing)
+        self.assertEqual(ask.call_count, 2)
+        page = self.read("p0.html")
+        self.assertNotIn(">One</h2>", page)
+        self.assertIn(">Two</h2>", page)
 
 
 if __name__ == "__main__":
