@@ -4422,9 +4422,111 @@ def _loose(text):
     return " ".join(text.split()).casefold()
 
 
+def _name_pattern(name):
+    """A regex finding this name in a block's markup: spacing, tags, case and quote or dash style may differ."""
+    marks = {"'": "['\u2018\u2019]", '"': '["\u201c\u201d]', "-": "[-\u2013\u2014]"}
+    words = []
+    for word in _loose(name).split():
+        words.append("".join(marks.get(c) or re.escape(html.escape(c, quote=False)) for c in word))
+    inline = r"(?:a|b|strong|i|em|span|br)"
+    gap = r"(?:\s|</?%s\b[^<>]*>)+" % inline
+    return re.compile(r"((?:<%s\b[^<>]*>\s*(?:</a>\s*)?)*)(?<!\w)%s(?!\w)((?:\s*</%s>)*)"
+                      % (inline, gap.join(words), inline), re.I)
+
+
+def _name_in_block(block, name):
+    """How this block holds the name: "own" line, "glued" to other text, or None for an ordinary mention."""
+    inner, goal = block.group(3), _loose(name)
+    if _loose(_visible(inner)) == goal:
+        return "own"
+    found = _name_pattern(name).search(inner)
+    if not found:
+        return None
+    lead, rest = _visible(inner[:found.start()]), _visible(inner[found.end():])
+    if found.group(1).strip() and found.group(2).strip():  # it has its own bold or other markup
+        # At the very end of a paragraph it is a heading left on the page before; elsewhere a capital follows it.
+        if not rest:
+            return "glued"
+        return "glued" if rest[:1].isupper() or rest[:1] in ('"', "\u201c", "\u2014") else None
+    follows = rest[:1] in ('"', "\u201c", "\u2014", "-", ":") or rest[:1].isupper()
+    return "glued" if not lead and follows else None
+
+
+def _as_heading(text, block, name, anchor):
+    """(new text, place of the heading, its id, the text after it) with the name in `block` made a heading."""
+    tag, attrs, inner = block.groups()
+    own_id = re.search(r"""\sid\s*=\s*["']([^"']+)["']""", attrs)
+    shown = html.escape(name, quote=False)
+    if _loose(_visible(inner)) == _loose(name):
+        after = _visible(text[block.end():block.end() + 2000])
+        if tag.startswith("h") and own_id:
+            return text, block.start(), own_id.group(1), after
+        anchor = own_id.group(1) if own_id else anchor
+        pictures = "".join(re.findall(r"<a\b[^<>]*(?:/>|></a>)|<img\b[^<>]*>", inner))
+        plain = re.sub(r"""\s(?:id|class)\s*=\s*["'][^"']*["']""", "", attrs)
+        level = tag if tag.startswith("h") else "h2"
+        new = f'<{level} class="chapter" id="{anchor}"{plain}>{pictures}{shown}</{level}>'
+        return text[:block.start()] + new + text[block.end():], block.start(), anchor, after
+    found = _name_pattern(name).search(inner)
+    before, upto = inner[:found.start()].rstrip(), inner[:found.end()]
+    before += "".join(f"</{n}>" for n, _opening in reversed(_open_tags(before)))
+    after = "".join(opening for _n, opening in _open_tags(upto)) + inner[found.end():].lstrip()
+    if not (_balanced(before) and _balanced(after)):
+        return None
+    pictures = "".join(re.findall(r"<a\b[^<>]*(?:/>|></a>)", found.group(0)))
+    heading = f'<h2 class="chapter" id="{anchor}">{pictures}{shown}</h2>'
+    lead = bool(_visible(before) or "<img" in before)
+    parts = [f"<{tag}{attrs}>{before}</{tag}>"] if lead else [before] if before else []
+    plain = re.sub(r"""\sid\s*=\s*["'][^"']*["']""", "", attrs) if lead else attrs
+    parts.append(heading)
+    if _visible(after):
+        parts.append(f"<{tag}{plain}>{after}</{tag}>")
+    new = "\n".join(parts)
+    return (text[:block.start()] + new + text[block.end():], block.start() + new.index(heading), anchor,
+            _visible(after))
+
+
+def _find_named_chapter(pages, name):
+    """(page, block) where the chapter with this name starts, or None. `pages` is {name: text} in reading order."""
+    skip = set(_contents_pages(pages))
+    blocks = [(page, b) for page, text in pages.items() for b in TEXT_BLOCK.finditer(text) if _visible(b.group(3))]
+    found = []
+    for index, (page, block) in enumerate(blocks):
+        kind = None if page in skip or _is_listing(pages[page]) else _name_in_block(block, name)
+        if not kind:
+            continue
+        match = None if kind == "own" else _name_pattern(name).search(block.group(3))
+        following = _visible(block.group(3)[match.end():]) if match else ""
+        if len(following) < 150 and index + 1 < len(blocks):
+            following = _visible(blocks[index + 1][1].group(3))
+        found.append((len(following) >= 150, block.group(1).startswith("h"), page, block))
+    # Prefer places where the story follows (a printed list has only more names), then real headings.
+    for wanted in ([f for f in found if f[0] and f[1]], [f for f in found if f[0]], found):
+        if wanted:
+            # the first of two is usually the printed list; with more, the later ones are page headers
+            best = wanted[-1] if len(wanted) <= 2 else wanted[1]
+            return best[2], best[3]
+    return None
+
+
+def _without_label(text, is_ncx, title):
+    """The contents list without an earlier entry of exactly this name, so it is not listed twice."""
+    entry = (r"<navPoint\b(?:(?!<navPoint\b|</navPoint>).)*?</navPoint>\s*" if is_ncx
+             else r"<li\b[^<>]*>\s*<a\b[^<>]*>[^<]*</a>\s*</li>\s*")
+    label = r"<text>([^<]*)</text>" if is_ncx else r"<a\b[^<>]*>([^<]*)</a>"
+
+    def one(match):
+        shown = re.search(label, match.group(0))
+        return "" if shown and _loose(html.unescape(shown.group(1))) == _loose(title) else match.group(0)
+
+    return re.sub(entry, one, text, flags=re.S)
+
+
 def add_headings(path, wanted):
-    """Put a heading before the first paragraph containing the given words, with an entry in the contents.
-    `wanted` is [(title, words)]; changes `path`; returns (what was added, what was not found)."""
+    """Give chapters a heading and an entry in the contents. `wanted` is [(title, words)].
+
+    With words, the heading goes before the first paragraph containing them. Without, the title itself is
+    looked for in the book and made the heading. Changes `path`; returns (what was added, what was not found)."""
     path, added, missing, changes = os.fspath(path), [], [], {}
     with zipfile.ZipFile(path) as zf:
         opf_path, _raw, root = epub_package(zf)
@@ -4448,26 +4550,42 @@ def add_headings(path, wanted):
             return spine.index(name), where.start() if where else 0
 
         for number, (title, words) in enumerate(wanted, 1):
-            goal = _loose(words)
-            for name in spine:
-                if name in contents:
-                    continue
-                text = read(name)
-                block = next((b for b in TEXT_BLOCK.finditer(text) if goal in _loose(_visible(b.group(3)))), None)
-                if block:
-                    break
+            pages = {name: read(name) for name in spine if name not in contents}
+            block = named = None
+            if words:
+                goal = _loose(words)
+                for name, text in pages.items():
+                    blocks = [b for b in TEXT_BLOCK.finditer(text) if _visible(b.group(3))]
+                    at = next((i for i, b in enumerate(blocks) if goal in _loose(_visible(b.group(3)))), None)
+                    if at is not None:
+                        block = blocks[at]
+                        # the title may already be there, at the start of that line or on the line before
+                        named = next((b for b in (block, blocks[at - 1] if at else None)
+                                      if b and _name_in_block(b, title)), None)
+                        break
             else:
-                missing.append(words)
+                found = _find_named_chapter(pages, title)
+                if found:
+                    name, block = found
+                    named, text = block, pages[name]
+            if not block:
+                missing.append(words or title)
                 continue
             anchor = f"added-heading-{number}"
             while f'"{anchor}"' in text:
                 anchor += "x"
-            heading = f'<h2 class="chapter" id="{anchor}">{html.escape(title, quote=False)}</h2>\n'
-            changes[name] = (text[:block.start()] + heading + text[block.start():]).encode("utf-8", "surrogateescape")
-            here = (spine.index(name), block.start() + 1)
+            made = _as_heading(text, named, title, anchor) if named else None
+            if made:
+                new_text, place, anchor, paragraph = made
+            else:
+                heading = f'<h2 class="chapter" id="{anchor}">{html.escape(title, quote=False)}</h2>\n'
+                new_text, place = text[:block.start()] + heading + text[block.start():], block.start()
+                paragraph = _visible(block.group(3))
+            changes[name] = new_text.encode("utf-8", "surrogateescape")
+            here = (spine.index(name), place + 1)
             for listing in contents:
-                old = read(listing)
                 is_ncx = listing.lower().endswith(".ncx")
+                old = _without_label(read(listing), is_ncx, title)
                 link = html.escape(posixpath.relpath(name, posixpath.dirname(listing) or ".") + "#" + anchor)
                 shown = html.escape(title, quote=False)
                 if is_ncx:
@@ -4492,7 +4610,7 @@ def add_headings(path, wanted):
                     order = iter(range(1, new.count("playOrder=") + 1))
                     new = re.sub(r'playOrder="\d+"', lambda _m: f'playOrder="{next(order)}"', new)
                 changes[listing] = new.encode("utf-8", "surrogateescape")
-            added.append((title, _visible(block.group(3))))
+            added.append((title, paragraph))
     if changes:
         new_path = path + ".heading.part"
         try:
@@ -15532,9 +15650,9 @@ def build_metadata_parser():
     parser.add_argument("--fix-first-chapter", dest="fix_first_chapter", action="store_true",
                         help='EPUB: put a "Chapter 1" heading that is stuck to other text on its own line, and tidy '
                              "its entry in the contents")
-    parser.add_argument("--add-heading", dest="add_heading", action="append", metavar="TITLE=FIRST WORDS",
-                        help="EPUB: put a missing chapter heading before the paragraph with these words, and list it "
-                             "in the contents; repeatable")
+    parser.add_argument("--add-heading", dest="add_heading", action="append", metavar="NAME[=FIRST WORDS]",
+                        help="EPUB: make this chapter name a heading and list it in the contents; if the book does not "
+                             "have the name, add =first words of the chapter to say where it goes; repeatable")
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
     parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
     parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
@@ -15703,8 +15821,8 @@ def metadata_main(argv=None):
     changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
                     or args.add_heading or args.edit or args.clean_names)
     headings = [tuple(part.strip() for part in item.partition("=")[::2]) for item in args.add_heading or []]
-    if any(not title or not words for title, words in headings):
-        parser.error('--add-heading needs  "Title=first words of the chapter"')
+    if any(not title or ("=" in item and not words) for item, (title, words) in zip(args.add_heading or [], headings)):
+        parser.error('--add-heading needs  "Chapter name"  or  "Title=first words of the chapter"')
     args.headings = headings
     if args.cover_first_picture and (args.cover or args.edit):
         parser.error("--cover-first-picture picks the cover itself; do not combine it with --cover or --edit")
@@ -15877,7 +15995,8 @@ def metadata_one(path, kind, changes, args, mode, count):
         for title, paragraph in added:
             lines.append(f'  new heading "{show_text(title, 60)}" before: {show_text(paragraph, 60)}')
         for words in missing:
-            notes.append(f'these words are not in the book: "{show_text(words, 60)}"')
+            notes.append(f'not found in the book: "{show_text(words, 60)}" (if the chapter name is not in the book, '
+                         'write "Name=first words of the chapter")')
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
