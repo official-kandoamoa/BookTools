@@ -122,6 +122,44 @@ class ContentsPage(unittest.TestCase):
         self.assertIn(">The End</h2>", page)
         self.assertEqual(self.read("toc.ncx").count("<text>The End</text>"), 1)
 
+    def test_the_list_is_tried_in_order_then_the_marker(self):
+        story = "He walked down the long road and kept thinking. " * 8
+        pages = ["<h2>Table of Contents</h2><p>Yen Newsletter</p><p>Copyright Page</p>",
+                 "<p>This book is a work of fiction.</p><p>Insert</p><p>\u201cRun.\u201d</p>",
+                 f"<p>{story}</p><p>The end of the beginning.</p><p>\u2014Not again.</p><p>{story}</p>"]
+        make_epub(self.book, pages, [("Start", 0)])
+        added, how = booktools.add_first_chapter(self.book, [("No Such Name", ""), ("", "Not again")], ["Insert"])
+        self.assertEqual((added[0][0], how), ("Chapter 1", "found from your list: Not again"))
+        self.assertIn('Chapter 1</h2>\n<p>\u2014Not again.', self.read("p2.html"))
+
+        make_epub(self.book, pages, [("Start", 0)])
+        added, how = booktools.add_first_chapter(self.book, [("No Such Name", "")], ["Table of Contents"])
+        self.assertEqual(how, "found after: Table of Contents")
+        self.assertIn('Chapter 1</h2>\n<p>\u201cRun.', self.read("p1.html"))  # past the notices
+
+        make_epub(self.book, pages, [("Start", 0)])
+        booktools.add_first_chapter(self.book, [], ["the end of the beginning."], "The Return")
+        self.assertIn('The Return</h2>\n<p>\u2014Not again.', self.read("p2.html"))
+        self.assertEqual(booktools.add_first_chapter(self.book, [("Nowhere", "")], ["nor here"]), ([], None))
+
+    def test_a_notice_wrapped_over_several_lines_is_skipped_whole(self):
+        notice = ["<p>Yen Press, LLC supports the right to free expression and the value of copyright. The</p>",
+                  "<p>purpose of copyright is to encourage writers and artists to produce the creative</p>",
+                  "<p>works that enrich our culture.</p>"]
+        make_epub(self.book, ["<h2>Contents</h2>" + "".join(notice) + "<p>\u201cRun.\u201d</p>"], [("Start", 0)])
+        booktools.add_first_chapter(self.book, [], ["Contents"])
+        self.assertIn('Chapter 1</h2>\n<p>\u201cRun.', self.read("p0.html"))
+
+    def test_the_list_file_and_the_command(self):
+        listing = self.book + ".txt"
+        with open(listing, "w", encoding="utf-8-sig") as handle:
+            handle.write("# comment\n\nNo Such Name\nDawn = He walked down\n")
+        self.assertEqual(booktools.read_chapter_list(listing), [("No Such Name", ""), ("Dawn", "He walked down")])
+        make_epub(self.book, ["<p>He walked down the road.</p>"], [("Start", 0)])
+        code = booktools.metadata_main(["metadata", self.book, "--first-chapter-list", listing, "--no-config"][1:])
+        self.assertFalse(code)
+        self.assertIn(">Dawn</h2>", self.read("p0.html"))
+
 
 if __name__ == "__main__":
     unittest.main()

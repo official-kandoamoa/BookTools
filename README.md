@@ -259,6 +259,21 @@ A chapter known only by its name (no "Chapter 1" in it) needs just the name. It 
 python booktools.py metadata book.epub --add-heading "The Quiet Morning" --add-heading "The Road North"
 ```
 
+**Finding the first chapter from a list.** Put every possible first chapter in a text file, one per line. Each is tried in turn until one is found, so one file can serve a whole series:
+
+```text
+# chapters.txt
+The Quiet Morning
+Chapter 1: The Road North
+=He woke before sunrise and
+```
+
+A line is a chapter name, `Name=first words`, or `=first words` (the heading is then "Chapter 1"). If nothing in the list is found, `--first-chapter-after "TEXT"` starts the chapter at the first line of story after that exact line, skipping pictures, short lines and copyright notices:
+
+```sh
+python booktools.py metadata *.epub --first-chapter-list chapters.txt --first-chapter-after "Table of Contents" --dry-run
+```
+
 Remove `--dry-run` to apply it. The option can be repeated, for example once for a prologue and once for Chapter 1.
 
 ### `pdf2epub`: a PDF to EPUB, whole or in pieces

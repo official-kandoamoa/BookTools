@@ -4522,6 +4522,90 @@ def _without_label(text, is_ncx, title):
     return re.sub(entry, one, text, flags=re.S)
 
 
+# publisher's matter between a contents page and the story
+BOILERPLATE = re.compile(r"copyright|\u00a9|\bisbn\b|all rights reserved|work of fiction|resemblance to actual|www\.|https?://|"
+                         r"\.com\b|published by|yen press|yen on\b|newsletter|library of congress|translation by|"
+                         r"cover art by|without permission|first yen|e-?book edition|intellectual property|author.s rights|"
+                         r"contact the publisher", re.I)
+
+
+def _is_story(text):
+    """A line of the story rather than a title, a list entry or the publisher's notices."""
+    ends = text.rstrip()[-1:] in ('.', '!', '?', '"', "'", "\u201d", "\u2019", "\u2014", "\u2026")
+    return bool(ends or len(text) >= 150) and not BOILERPLATE.search(text)
+
+
+def _paragraphs(blocks):
+    """(index of the first block, text, is a heading) for each paragraph, rejoining lines a PDF wrapped."""
+    index = 0
+    while index < len(blocks):
+        start, block = index, blocks[index][1]
+        line, heading = _visible(block.group(3)), block.group(1).startswith("h")
+        index += 1
+        # a long line with no end punctuation carries on into the next one
+        last = line
+        while (not heading and index < len(blocks) and len(last) >= 60 and last[-1:] not in '.!?"\u201d\u2019\u2014\u2026'
+               and not blocks[index][1].group(1).startswith("h")):
+            last = _visible(blocks[index][1].group(3))
+            line += " " + last
+            index += 1
+        yield start, line, heading
+
+
+def _block_after(pages, marker):
+    """(page, place, heading text or None) of the chapter that follows the line `marker`, or None.
+
+    `pages` is {name: text} in reading order."""
+    goal = _loose(marker)
+    blocks = [(page, b) for page, text in pages.items() for b in TEXT_BLOCK.finditer(text) if _visible(b.group(3))]
+    words = [_loose(_visible(b.group(3))) for _page, b in blocks]
+    same = [i for i, line in enumerate(words) if line == goal]
+    titles = [i for i in same if blocks[i][1].group(1).startswith("h")]
+    inside = [i for i, line in enumerate(words) if goal in line]
+    if not inside:
+        return None
+    after = titles[-1] if titles else same[-1] if same else inside[0]
+    paragraphs = list(_paragraphs(blocks[after + 1:]))
+    for number, (start, line, heading) in enumerate(paragraphs):
+        page, block = blocks[after + 1 + start]
+        if heading:
+            # a real heading has story under it; a line of a printed list does not
+            follows = paragraphs[number + 1][1] if number + 1 < len(paragraphs) else ""
+            if _is_story(follows) and not BOILERPLATE.search(line):
+                return page, block.start(), line
+        elif _is_story(line):
+            return page, block.start(), None
+    return None
+
+
+def read_chapter_list(path):
+    """[(name, first words)] from a text file: one "Name", "Name=first words" or "=first words" per line."""
+    with open(path, encoding="utf-8-sig") as handle:
+        lines = [line.strip() for line in handle]
+    wanted = [tuple(part.strip() for part in line.partition("=")[::2]) for line in lines
+              if line and not line.startswith("#")]
+    return [(name, words) for name, words in wanted if name or words]
+
+
+def add_first_chapter(path, candidates, markers, title=None):
+    """Try each listed chapter in turn, then each marker line, until one is found. Changes `path`.
+
+    `candidates` is [(name, first words)]. Returns (what was added as [(title, text)], how it was found)."""
+    for name, words in candidates:
+        added, _missing = add_headings(path, [(name or title or "Chapter 1", words)])
+        if added:
+            return added, f"found from your list: {name or words}"
+    for marker in markers:
+        with zipfile.ZipFile(path) as zf:
+            found = _block_after(_reading_order_pages(zf), marker)
+        if found:
+            page, place, heading = found
+            added, _missing = add_headings(path, [(title or heading or "Chapter 1", (page, place))])
+            if added:
+                return added, f"found after: {marker}"
+    return [], None
+
+
 def add_headings(path, wanted):
     """Give chapters a heading and an entry in the contents. `wanted` is [(title, words)].
 
@@ -4552,7 +4636,12 @@ def add_headings(path, wanted):
         for number, (title, words) in enumerate(wanted, 1):
             pages = {name: read(name) for name in spine if name not in contents}
             block = named = None
-            if words:
+            if isinstance(words, tuple):  # a place already found: (page, where its line starts)
+                name, start = words
+                text = pages[name]
+                block = TEXT_BLOCK.match(text, start)
+                named = block if block and _name_in_block(block, title) else None
+            elif words:
                 goal = _loose(words)
                 for name, text in pages.items():
                     blocks = [b for b in TEXT_BLOCK.finditer(text) if _visible(b.group(3))]
@@ -15653,6 +15742,14 @@ def build_metadata_parser():
     parser.add_argument("--add-heading", dest="add_heading", action="append", metavar="NAME[=FIRST WORDS]",
                         help="EPUB: make this chapter name a heading and list it in the contents; if the book does not "
                              "have the name, add =first words of the chapter to say where it goes; repeatable")
+    parser.add_argument("--first-chapter-list", metavar="FILE",
+                        help="EPUB: a text file of possible first chapters, one per line (Name, Name=first words, or "
+                             "=first words); each is tried until one is found")
+    parser.add_argument("--first-chapter-after", action="append", metavar="TEXT",
+                        help="EPUB: the first chapter is what follows this exact line, such as a contents title or the "
+                             "prologue's last sentence; used when the list finds nothing; repeatable")
+    parser.add_argument("--first-chapter-title", metavar="NAME",
+                        help='EPUB: what to call the chapter when no name is listed (default "Chapter 1")')
     parser.add_argument("--creator", help="program that made the PDF (PDF)")
     parser.add_argument("--producer", help="program that wrote the PDF file (PDF)")
     parser.add_argument("--clear", action="append", choices=METADATA_CLEARABLE, metavar="DETAIL",
@@ -15819,11 +15916,22 @@ def metadata_main(argv=None):
         print("No .epub or .pdf files found.", file=sys.stderr)
         return 2
     changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
-                    or args.add_heading or args.edit or args.clean_names)
+                    or args.add_heading or args.first_chapter_list or args.first_chapter_after
+                    or args.edit or args.clean_names)
     headings = [tuple(part.strip() for part in item.partition("=")[::2]) for item in args.add_heading or []]
     if any(not title or ("=" in item and not words) for item, (title, words) in zip(args.add_heading or [], headings)):
         parser.error('--add-heading needs  "Chapter name"  or  "Title=first words of the chapter"')
     args.headings = headings
+    args.chapters = []
+    if args.first_chapter_list:
+        try:
+            args.chapters = read_chapter_list(args.first_chapter_list)
+        except (OSError, UnicodeError) as exc:
+            parser.error(f"cannot read the chapter list {args.first_chapter_list} ({exc})")
+        if not args.chapters:
+            parser.error(f"the chapter list {args.first_chapter_list} has no chapters in it")
+    if args.first_chapter_after and not all(marker.strip() for marker in args.first_chapter_after):
+        parser.error("--first-chapter-after needs the text to look for")
     if args.cover_first_picture and (args.cover or args.edit):
         parser.error("--cover-first-picture picks the cover itself; do not combine it with --cover or --edit")
     if args.cover and not os.path.isfile(args.cover):
@@ -15835,7 +15943,8 @@ def metadata_main(argv=None):
     if changing and len(targets) > 1 and not args.edit and not args.dry_run:
         names = ", ".join(sorted(set(changes) | set(advanced) | ({"cover"} if args.cover or args.cover_first_picture else set())
                        | ({"first chapter title"} if args.fix_first_chapter else set())
-                       | ({"new headings"} if args.add_heading else set()) | ({"clean-names"} if args.clean_names else set())))
+                       | ({"new headings"} if args.add_heading else set())
+                       | ({"first chapter"} if args.first_chapter_list or args.first_chapter_after else set()) | ({"clean-names"} if args.clean_names else set())))
         answer = ask_yes_no(f"Change {names} in all {len(targets)} files?", True, mode)
         if answer is None:
             parser.error("this changes several files, so it asks first: use -y to go ahead without asking")
@@ -15868,7 +15977,8 @@ def metadata_one(path, kind, changes, args, mode, count):
     passwords = args.password or []
     advanced = advanced_changes(args)
     changing = bool(changes or advanced or args.cover or args.cover_first_picture or args.fix_first_chapter
-                    or args.add_heading or args.edit or args.clean_names)
+                    or args.add_heading or args.first_chapter_list or args.first_chapter_after
+                    or args.edit or args.clean_names)
     reader = None
     if kind == "epub":
         try:
@@ -15997,6 +16107,21 @@ def metadata_one(path, kind, changes, args, mode, count):
         for words in missing:
             notes.append(f'not found in the book: "{show_text(words, 60)}" (if the chapter name is not in the book, '
                          'write "Name=first words of the chapter")')
+    first = []
+    if (args.chapters or args.first_chapter_after) and kind == "epub":
+        with tempfile.TemporaryDirectory(prefix="booktools-first-") as folder:
+            trial = os.path.join(folder, "book.epub")
+            shutil.copyfile(path, trial)
+            try:
+                first, how = add_first_chapter(trial, args.chapters, args.first_chapter_after or [],
+                                               args.first_chapter_title)
+            except (KeyError, ET.ParseError, *ZIP_READ_ERRORS) as exc:
+                raise EditError(f"not a readable EPUB ({exc})")
+        if first:
+            lines.append(f"  first chapter {show_text(how, 80)}")
+            lines.extend(f'  new heading "{show_text(title, 60)}" before: {show_text(text, 60)}' for title, text in first)
+        else:
+            notes.append("no first chapter was found: nothing in your list or marker text is in this book")
     print(f"{path}")
     for note in notes:
         print(f"  ({note})")
@@ -16038,6 +16163,8 @@ def metadata_one(path, kind, changes, args, mode, count):
                 fix_first_chapter(tmp)
             if added:
                 add_headings(tmp, args.headings)
+            if first:
+                add_first_chapter(tmp, args.chapters, args.first_chapter_after or [], args.first_chapter_title)
             if advanced:
                 book = apply_advanced(tmp, advanced, todo.get("date"))
                 try:
